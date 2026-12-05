@@ -3,6 +3,7 @@ import { applyAction, type HeaderValue } from '../corruptions/apply.js';
 import { matchRule } from '../corruptions/match.js';
 import type { CorruptionRule } from '../corruptions/schema.js';
 import { ensureCa } from './ca.js';
+import { installMockttpNoiseFilter } from './mockttp-noise.js';
 
 export interface RequestLogEntry {
   method: string;
@@ -209,7 +210,13 @@ export async function startProxy(opts: {
   await server.on('response', (res) => flushLeft(res.id, res.statusCode));
   await server.on('abort', (req) => flushLeft(req.id, 0));
 
-  await server.start(opts.port);
+  const removeNoiseFilter = installMockttpNoiseFilter();
+  try {
+    await server.start(opts.port);
+  } catch (e) {
+    removeNoiseFilter();
+    throw e;
+  }
 
   return {
     port: server.port,
@@ -230,7 +237,11 @@ export async function startProxy(opts: {
       if (stopped) return;
       stopped = true;
       for (const done of [...pendingDelays]) done();
-      await server.stop();
+      try {
+        await server.stop();
+      } finally {
+        removeNoiseFilter();
+      }
     },
   };
 }
