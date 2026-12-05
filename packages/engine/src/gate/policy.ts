@@ -89,6 +89,6 @@ export function resolveStandAuth(
 ): { header: string; value: string } | undefined {
   if (!policy.stand_auth) return undefined;
   const value = env[secretEnvName(policy.stand_auth.secret)];
-  if (value === undefined) throw new Error(`Не задан секрет "${policy.stand_auth.secret}" для gate.stand_auth`);
+  if (value === undefined || value === '') throw new Error(`Не задан секрет "${policy.stand_auth.secret}" для gate.stand_auth`);
   return { header: policy.stand_auth.header, value };
 }

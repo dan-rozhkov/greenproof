@@ -34,8 +34,10 @@ export function matchTargets(changedFiles: string[], tests: { id: string; file: 
   for (const t of tests) {
     const f = key(t.file);
     if (f === '') continue;
+    // junit с абсолютным путём вне корня набора (симлинки, /private/tmp): совпадение по суффиксу уже с его стороны
+    const absolute = f.startsWith('/') || /^[a-z]:\//.test(f);
     for (const c of changed) {
-      if (c.k === f || c.k.endsWith(`/${f}`)) {
+      if (c.k === f || c.k.endsWith(`/${f}`) || (absolute && f.endsWith(`/${c.k}`))) {
         targetIds.add(t.id);
         if (!byTest.has(t.id)) byTest.set(t.id, c.path);
         used.add(c.path);

@@ -40,6 +40,10 @@ describe('matchTargets', () => {
   it('не путает суффикс без границы каталога', () => {
     expect(matchTargets(['mycheckout.spec.ts'], tests).targetIds.size).toBe(0);
   });
+  it('junit с абсолютным путём вне корня набора: суффикс со стороны junit', () => {
+    const m = matchTargets(['tests/plan.test.mjs'], [{ id: 'a', file: '/private/tmp/x/tests/plan.test.mjs' }, { id: 'b', file: '/private/tmp/x/tests/other.test.mjs' }]);
+    expect([...m.targetIds]).toEqual(['a']);
+  });
   it('два файла PR на один file — тест берётся', () => {
     const m = matchTargets(['a/checkout.spec.ts', 'b/checkout.spec.ts'], tests);
     expect(m.targetIds.has('checkout.spec.ts::a')).toBe(true);
