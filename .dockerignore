@@ -1,0 +1,11 @@
+node_modules
+**/node_modules
+.git
+.superpowers
+.github
+docs
+captured
+**/dist
+**/*.tsbuildinfo
+**/.env
+**/.env.*

@@ -21,6 +21,8 @@ export interface RunOptions {
   workDir: string;
   now?: () => Date;
   proxyPort?: number;
+  /** Upstream-прокси для исходящего трафика (GREENPROOF_EGRESS_PROXY; читает CLI). */
+  egressProxy?: string;
   caDir?: string;
   /** Отмена: убивает активные прогоны, останавливает прокси, бросает ошибку 'aborted'. */
   signal?: AbortSignal;
@@ -105,7 +107,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
   try {
     const caDir = opts.caDir ?? join(opts.workDir, 'ca');
     try {
-      proxies.push(await startProxy({ upstream: cfg.app.base_url, caDir, ...(cfg.app.insecure_tls ? { insecureUpstream: true } : {}), ...(opts.proxyPort !== undefined ? { port: opts.proxyPort } : {}) }));
+      proxies.push(await startProxy({ upstream: cfg.app.base_url, caDir, ...(cfg.app.insecure_tls ? { insecureUpstream: true } : {}), ...(opts.proxyPort !== undefined ? { port: opts.proxyPort } : {}), ...(opts.egressProxy ? { egressProxy: opts.egressProxy } : {}) }));
     } catch (e) {
       return unavailable(`proxy-failed: ${e instanceof Error ? e.message : String(e)}`);
     }

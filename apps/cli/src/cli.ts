@@ -209,6 +209,7 @@ program
       throw new UserError(`Стенд недоступен: ${safeBaseUrl(url)}. Укажите доступный base_url или запустите агента в CI (модель B)`);
     }
     const proxyPort = parsePort(process.env.GREENPROOF_PROXY_PORT);
+    const egressProxy = process.env.GREENPROOF_EGRESS_PROXY?.trim() || undefined;
     const workDir = await mkdtemp(join(tmpdir(), 'greenproof-run-'));
     const ac = new AbortController();
     let killedBy: NodeJS.Signals | undefined;
@@ -226,7 +227,7 @@ program
     process.on('SIGINT', onInt);
     process.on('SIGTERM', onTerm);
     try {
-      const report = await runSensitivity({ dir, config, workDir, signal: ac.signal, ...(proxyPort !== undefined ? { proxyPort } : {}) });
+      const report = await runSensitivity({ dir, config, workDir, signal: ac.signal, ...(proxyPort !== undefined ? { proxyPort } : {}), ...(egressProxy ? { egressProxy } : {}) });
       const out = await writeReport(resolve(o.out), report);
       console.log(o.json ? JSON.stringify(report, null, 2) : summary(report, out.html));
       if (upload && !killedBy) {

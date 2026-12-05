@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer as createHttps, type Server } from 'node:https';
 import { createServer as createHttp } from 'node:http';
+import { connect as netConnect, type AddressInfo } from 'node:net';
 import { gzipSync } from 'node:zlib';
 import { generateCACertificate } from 'mockttp';
 import { ProxyAgent, fetch as ufetch } from 'undici';
@@ -287,5 +288,47 @@ describe('proxy review fixes', () => {
     const b = await startProxy({ upstream: app!.url, caDir: dir });
     expect(await readFile(b.caCertPath, 'utf8')).toBe(c1);
     await b.stop();
+  });
+});
+
+describe('upstream (egress) proxy', () => {
+  it('sends upstream traffic through the configured proxy (CONNECT tunnel)', async () => {
+    const seen: string[] = [];
+    const egress = createHttp();
+    egress.on('connect', (req, client, head) => {
+      seen.push(`CONNECT ${req.url}`);
+      const [host, port] = req.url!.split(':');
+      const up = netConnect(Number(port), host!, () => {
+        client.write('HTTP/1.1 200 OK\r\n\r\n');
+        if (head.length) up.write(head);
+        up.pipe(client);
+        client.pipe(up);
+      });
+      up.on('error', () => client.destroy());
+      client.on('error', () => up.destroy());
+    });
+    await new Promise<void>((r) => egress.listen(0, '127.0.0.1', r));
+    extra.push(egress);
+    const egressUrl = `http://127.0.0.1:${(egress.address() as AddressInfo).port}`;
+    await proxy!.stop();
+    proxy = await startProxy({ upstream: app!.url, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')), egressProxy: egressUrl });
+    const r = await fetch(`${base()}/api/plan`, { headers: auth });
+    expect(await r.json()).toEqual({ plan: 'pro', seats: 5 });
+    expect(seen).toEqual([`CONNECT ${new URL(app!.url).host}`]);
+  });
+
+  it('does not forward requests addressed to the egress proxy host through itself', async () => {
+    const seen: string[] = [];
+    const egress = createHttp((req, res) => { seen.push(`${req.method} ${req.url}`); res.end('egress-direct'); });
+    egress.on('connect', (req, client) => { seen.push(`CONNECT ${req.url}`); client.destroy(); });
+    await new Promise<void>((r) => egress.listen(0, '127.0.0.1', r));
+    extra.push(egress);
+    const egressHost = `127.0.0.1:${(egress.address() as AddressInfo).port}`;
+    await proxy!.stop();
+    // upstream = сам egress-хост: ответ приходит напрямую, без CONNECT через самого себя
+    proxy = await startProxy({ upstream: `http://${egressHost}`, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')), egressProxy: `http://${egressHost}` });
+    const r = await fetch(`${base()}/x`);
+    expect(await r.text()).toBe('egress-direct');
+    expect(seen).toEqual(['GET /x']);
   });
 });

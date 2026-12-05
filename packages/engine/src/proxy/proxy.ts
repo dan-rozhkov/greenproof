@@ -40,6 +40,8 @@ export async function startProxy(opts: {
   caDir: string;
   /** Не проверять TLS-сертификаты upstream (по умолчанию false). */
   insecureUpstream?: boolean;
+  /** Upstream-прокси (egress) для всего исходящего трафика движка; сам его хост не проксируется повторно. */
+  egressProxy?: string;
 }): Promise<GreenproofProxy> {
   const ca = await ensureCa(opts.caDir);
   const server = getLocal({ https: { certPath: ca.certPath, keyPath: ca.keyPath } });
@@ -84,7 +86,9 @@ export async function startProxy(opts: {
     return { u, direct, thirdParty };
   }
 
+  const egress = opts.egressProxy ? new URL(opts.egressProxy) : undefined;
   await server.forAnyRequest().thenPassThrough({
+    ...(egress ? { proxyConfig: { proxyUrl: opts.egressProxy!, noProxy: [egress.host] } } : {}),
     ...(opts.insecureUpstream ? { ignoreHostHttpsErrors: true } : {}),
     beforeRequest: async (req) => {
       const { u, direct, thirdParty } = classify(req, server.port);
