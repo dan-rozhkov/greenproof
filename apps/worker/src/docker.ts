@@ -137,8 +137,7 @@ export function runRunner(cfg: WorkerConfig, runId: string, attempt: number, o: 
   let closed = false;
   let killing: Promise<void> | undefined;
   // docker kill с повтором до закрытия клиента (контейнер мог ещё не успеть создаться), затем убиваем и сам клиент
-  const kill = (): Promise<void> => (killing ??= (async () => {
-    killed = true;
+  const killContainer = (): Promise<void> => (killing ??= (async () => {
     const deadline = Date.now() + 30_000;
     while (!closed && Date.now() < deadline) {
       await docker(cfg, ['kill', n.runner]);
@@ -146,7 +145,9 @@ export function runRunner(cfg: WorkerConfig, runId: string, attempt: number, o: 
     }
     if (!closed) child.kill('SIGKILL');
   })());
-  const timer = setTimeout(() => { timedOut = true; void kill(); }, o.timeoutSec * 1000);
+  // killed — только внешняя остановка (потеря аренды, SIGTERM); таймаут помечается timedOut
+  const kill = (): Promise<void> => { killed = true; return killContainer(); };
+  const timer = setTimeout(() => { timedOut = true; void killContainer(); }, o.timeoutSec * 1000);
   const done = new Promise<Awaited<RunnerHandle['done']>>((resolve) => {
     const fin = (code: number) => { closed = true; clearTimeout(timer); resolve({ code, stdout, stderr, timedOut, killed, stdoutTruncated }); };
     child.on('error', (e) => { stderr += `\n${e.message}`; fin(1); });

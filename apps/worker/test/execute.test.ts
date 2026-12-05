@@ -4,7 +4,7 @@ import type { FinishInput } from '@greenproof/api';
 import { WorkerApiError, type ClaimResponse, type WorkerApi } from '../src/api-client.js';
 import { loadWorkerConfig } from '../src/config.js';
 import { writeEnvFile } from '../src/docker.js';
-import { executeRun } from '../src/execute.js';
+import { createLogBuffer, executeRun } from '../src/execute.js';
 
 const RUN = '11111111-1111-4111-8111-111111111111';
 const cfg = loadWorkerConfig({ GREENPROOF_API_URL: 'http://127.0.0.1:1', GREENPROOF_WORKER_TOKEN: 'worker-token-0123456789' });
@@ -83,5 +83,21 @@ describe('writeEnvFile', () => {
       e.dispose();
     }
     expect(() => statSync(e.path)).toThrow();
+  });
+});
+
+describe('createLogBuffer', () => {
+  it('секрет на границе обрезки не просачивается даже частично', () => {
+    const secret = 'SUPERSECRETVALUE123';
+    const mask = (t: string) => t.split(secret).join('***');
+    const limit = 100;
+    for (let pad = 0; pad < 60; pad++) {
+      const b = createLogBuffer(mask, limit);
+      b.append('x'.repeat(limit * 2 - 5 - pad));
+      b.append(secret.slice(0, 7));
+      b.append(secret.slice(7) + 'y'.repeat(pad + 150));
+      const out = b.get();
+      for (let i = 0; i + 8 <= secret.length; i++) expect(out).not.toContain(secret.slice(i, i + 8));
+    }
   });
 });

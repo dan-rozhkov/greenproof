@@ -31,6 +31,24 @@ function maskAll(text: string, secrets: string[]): string {
   return out;
 }
 
+/**
+ * Журнал: копится сырым, при переполнении СНАЧАЛА маскируется целиком, потом обрезается с головы
+ * (обрезка не может разрезать секрет); при выдаче маскируется ещё раз (секрет, разорванный границей чанков).
+ */
+export function createLogBuffer(mask: (t: string) => string, limit: number): { append(t: string): void; get(): string } {
+  let raw = '';
+  return {
+    append(t) {
+      raw += t;
+      if (raw.length > limit * 2) raw = mask(raw).slice(-limit * 2);
+    },
+    get() {
+      const m = mask(raw);
+      return m.length > limit ? `…(начало журнала обрезано)\n${m.slice(-limit)}` : m;
+    },
+  };
+}
+
 class Fail extends Error {
   constructor(public code: string, message: string) { super(message); }
 }
@@ -50,16 +68,9 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
   const mask = (t: string) => maskAll(t, maskList);
   const wlog = (line: string) => deps.log?.(mask(`[${runId}] ${line}`));
 
-  // Журнал копится сырым и маскируется целиком при выдаче: секрет, разорванный границей чанков stderr, не проскочит.
-  let rawLog = '';
-  const append = (text: string) => {
-    rawLog += text;
-    if (rawLog.length > LOG_LIMIT * 2) rawLog = rawLog.slice(-LOG_LIMIT * 2);
-  };
-  const currentLog = () => {
-    const m = mask(rawLog);
-    return m.length > LOG_LIMIT ? `…(начало журнала обрезано)\n${m.slice(-LOG_LIMIT)}` : m;
-  };
+  const logBuf = createLogBuffer(mask, LOG_LIMIT);
+  const append = logBuf.append;
+  const currentLog = logBuf.get;
   const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
   let lost = false;
