@@ -1,0 +1,58 @@
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+const sh = promisify(execFile);
+const root = fileURLToPath(new URL('../../../', import.meta.url));
+
+interface PackInfo { files: { path: string }[]; filename: string }
+async function pack(workspace: string, dest?: string): Promise<PackInfo> {
+  const args = ['pack', '-w', workspace, '--json', ...(dest ? ['--pack-destination', dest] : ['--dry-run'])];
+  const { stdout } = await sh('npm', args, { cwd: root, maxBuffer: 32 * 1024 * 1024 });
+  return (JSON.parse(stdout) as PackInfo[])[0]!;
+}
+
+describe('упаковка npm', () => {
+  let tmp: string;
+  beforeAll(async () => {
+    execFileSync('npx', ['tsc', '-b'], { cwd: root, stdio: 'inherit' });
+    tmp = await mkdtemp(join(tmpdir(), 'gp-pack-'));
+  }, 180_000);
+  afterAll(async () => { if (tmp) await rm(tmp, { recursive: true, force: true }); });
+
+  it('cli: dist и bin внутри, тестов и исходников нет', { timeout: 60_000 }, async () => {
+    const paths = (await pack('@greenproof/cli')).files.map((f) => f.path);
+    expect(paths).toContain('dist/cli.js');
+    expect(paths).toContain('bin/greenproof.js');
+    expect(paths.filter((p) => /^(test|src)\//.test(p))).toEqual([]);
+  });
+
+  it('engine: dist внутри, тестов и исходников нет', { timeout: 60_000 }, async () => {
+    const paths = (await pack('@greenproof/engine')).files.map((f) => f.path);
+    expect(paths).toContain('dist/index.js');
+    expect(paths.filter((p) => /^(test|src)\//.test(p))).toEqual([]);
+  });
+
+  // Требует сети: npm тянет зависимости из реестра. Без сети падение установки пропускает тест.
+  it('установка из tarball-ов: greenproof --help работает', { timeout: 300_000 }, async (ctx) => {
+    const e = await pack('@greenproof/engine', tmp);
+    const c = await pack('@greenproof/cli', tmp);
+    expect((await readdir(tmp)).sort()).toEqual([c.filename, e.filename].sort());
+    const proj = join(tmp, 'proj');
+    await sh('mkdir', [proj]);
+    await writeFile(join(proj, 'package.json'), '{"name":"t","private":true}');
+    try {
+      await sh('npm', ['install', '--no-audit', '--no-fund', '--ignore-scripts', join(tmp, e.filename), join(tmp, c.filename)], { cwd: proj, timeout: 240_000 });
+    } catch (err) {
+      const msg = String((err as { stderr?: string }).stderr ?? err);
+      if (/ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|network/i.test(msg)) ctx.skip('нет доступа к реестру npm');
+      throw err;
+    }
+    const { stdout } = await sh('npx', ['--no-install', 'greenproof', '--help'], { cwd: proj });
+    expect(stdout).toContain('Отчёт о доверии');
+  });
+});

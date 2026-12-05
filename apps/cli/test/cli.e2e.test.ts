@@ -1,7 +1,9 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
 import { createServer as createHttps } from 'node:https';
-import { createServer, type Server } from 'node:net';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
+import { connect as netConnect, createServer, type AddressInfo, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -72,6 +74,44 @@ describe('greenproof CLI', () => {
     const r = await run(['report', input, '--out', out2]);
     expect(r.code, r.stderr).toBe(0);
     expect(await readFile(join(out2, 'index.html'), 'utf8')).toContain('<html');
+  });
+
+  it('app.expect не совпал: exit 2, stand_mismatch, прогон не начат', async () => {
+    const dir = join(tmp, 'suite-expect');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'greenproof.yml'),
+      'app:\n  base_url: http://127.0.0.1:1\n  expect: { path: /api/health, contains: needle-not-there }\nrun:\n  command: node -e "require(\'fs\').writeFileSync(\'ran\',\'1\')"\n');
+    const r = await run(['run', dir, '--base-url', app.url, '--out', join(tmp, 'out-mismatch')]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('отвечает не то приложение');
+    expect(r.stderr).toContain('needle-not-there');
+    expect(existsSync(join(dir, 'ran'))).toBe(false);
+    expect(existsSync(join(tmp, 'out-mismatch', 'report.json'))).toBe(false);
+  });
+
+  it('app.expect: неверный статус — то же', async () => {
+    const dir = join(tmp, 'suite-expect2');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'greenproof.yml'), 'app:\n  base_url: http://127.0.0.1:1\n  expect: { path: /nope, status: 200 }\nrun:\n  command: "true"\n');
+    const r = await run(['run', dir, '--base-url', app.url, '--out', join(tmp, 'out-mismatch2')]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/статус 404, ожидался 200/);
+  });
+
+  it('чужой сервер без app.expect: в сводке жёлтая строка про stand-suspect', { timeout: 120_000 }, async () => {
+    const foreign = createHttpServer((_q, s) => { s.writeHead(404); s.end('x'); });
+    await new Promise<void>((r) => foreign.listen(0, '127.0.0.1', r));
+    const dir = join(tmp, 'suite-foreign');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'greenproof.yml'), 'app:\n  base_url: http://127.0.0.1:1\nrun:\n  command: "true"\n');
+    try {
+      const r = await run(['run', dir, '--base-url', `http://127.0.0.1:${(foreign.address() as AddressInfo).port}`, '--out', join(tmp, 'out-foreign')]);
+      expect(r.code, r.stderr).toBe(0);
+      expect(r.stdout).toContain('Похоже, на http://127.0.0.1:');
+      expect(r.stdout).toContain('отвечает не то приложение');
+    } finally {
+      await new Promise<void>((r) => foreign.close(() => r()));
+    }
   });
 
   it('unreachable stand: exit 2, mentions model B, no run starts', async () => {
@@ -191,5 +231,104 @@ describe('greenproof CLI', () => {
     expect(await exit).toBe(130);
     expect(pgrep()).toBe(false);
     expect(await readdir(tmpRoot)).toEqual([]);
+  });
+});
+
+describe('GREENPROOF_EGRESS_PROXY', () => {
+  it.each([['nonsense'], ['ftp://x:1'], ['socks5://x:1']])('rejects invalid value %j with exit 2', async (bad) => {
+    const r = await run(['run', suite, '--base-url', app.url], { GREENPROOF_EGRESS_PROXY: bad });
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('GREENPROOF_EGRESS_PROXY');
+  });
+
+  it('stand probe, engine traffic and --upload all go through the egress proxy', { timeout: 300_000 }, async () => {
+    const appPort = Number(new URL(app.url).port);
+    const api = createHttpServer((req, res) => {
+      req.resume();
+      req.on('end', () => { res.writeHead(201, { 'content-type': 'application/json' }); res.end(JSON.stringify({ url: 'http://reports.invalid/r/1/tok' })); });
+    });
+    await new Promise<void>((r) => api.listen(0, '127.0.0.1', r));
+    const apiPort = (api.address() as AddressInfo).port;
+    // единственный путь к *.invalid — через этот прокси; он отображает всё на 127.0.0.1
+    const seen = new Set<string>();
+    const egress = createHttpServer((req, res) => {
+      const u = new URL(req.url!);
+      seen.add(u.hostname);
+      const fwd = httpRequest({ host: '127.0.0.1', port: Number(u.port), method: req.method, path: u.pathname + u.search, headers: { ...req.headers, host: u.host } }, (ur) => { res.writeHead(ur.statusCode!, ur.headers); ur.pipe(res); });
+      fwd.on('error', () => { res.writeHead(502); res.end(); });
+      req.pipe(fwd);
+    });
+    egress.on('connect', (req, client, head) => {
+      const [host, port] = req.url!.split(':');
+      seen.add(host!);
+      const up = netConnect(Number(port), '127.0.0.1', () => { client.write('HTTP/1.1 200 OK\r\n\r\n'); if (head.length) up.write(head); up.pipe(client); client.pipe(up); });
+      up.on('error', () => client.destroy());
+      client.on('error', () => up.destroy());
+    });
+    await new Promise<void>((r) => egress.listen(0, '127.0.0.1', r));
+    const egressPort = (egress.address() as AddressInfo).port;
+    try {
+      const out = join(tmp, 'out-egress');
+      const r = await run(['run', suite, '--base-url', `http://stand.invalid:${appPort}`, '--catalog', catalog, '--out', out, '--upload'], {
+        GREENPROOF_EGRESS_PROXY: `http://127.0.0.1:${egressPort}`,
+        GREENPROOF_API_URL: `http://api.invalid:${apiPort}`,
+        GREENPROOF_TOKEN: 'gp_00000000000000000000000000000000',
+      });
+      expect(r.code, r.stderr).toBe(0);
+      expect(r.stdout).toContain('http://reports.invalid/r/1/tok');
+      expect(seen.has('stand.invalid')).toBe(true);
+      expect(seen.has('api.invalid')).toBe(true);
+    } finally {
+      egress.closeAllConnections();
+      await new Promise<void>((r) => egress.close(() => r()));
+      api.closeAllConnections();
+      await new Promise<void>((r) => api.close(() => r()));
+    }
+  });
+
+  async function denyingProxy(denyHost: string, seen: string[]) {
+    const egress = createHttpServer((req, res) => {
+      const u = new URL(req.url!);
+      seen.push(u.hostname);
+      if (u.hostname === denyHost) { res.writeHead(403, { 'x-greenproof-egress': 'denied' }); res.end('denied'); return; }
+      const fwd = httpRequest({ host: '127.0.0.1', port: Number(u.port), method: req.method, path: u.pathname + u.search, headers: { ...req.headers, host: u.host } }, (ur) => { res.writeHead(ur.statusCode!, ur.headers); ur.pipe(res); });
+      fwd.on('error', () => { res.writeHead(502); res.end(); });
+      req.pipe(fwd);
+    });
+    egress.on('connect', (req, client, head) => {
+      const [host, port] = req.url!.split(':');
+      seen.push(host!);
+      if (host === denyHost) { client.end('HTTP/1.1 403 Forbidden\r\nx-greenproof-egress: denied\r\ncontent-length: 0\r\n\r\n'); return; }
+      const up = netConnect(Number(port), '127.0.0.1', () => { client.write('HTTP/1.1 200 OK\r\n\r\n'); if (head.length) up.write(head); up.pipe(client); client.pipe(up); });
+      up.on('error', () => client.destroy());
+      client.on('error', () => up.destroy());
+    });
+    await new Promise<void>((r) => egress.listen(0, '127.0.0.1', r));
+    return { port: (egress.address() as AddressInfo).port, close: async () => { egress.closeAllConnections(); await new Promise<void>((r) => egress.close(() => r())); } };
+  }
+
+  it('probe: a denial from the egress proxy (403 + marker) means stand unavailable', async () => {
+    const seen: string[] = [];
+    const eg = await denyingProxy('stand.invalid', seen);
+    try {
+      const r = await run(['run', suite, '--base-url', 'http://stand.invalid:80', '--out', join(tmp, 'out-deny')], { GREENPROOF_EGRESS_PROXY: `http://127.0.0.1:${eg.port}` });
+      expect(r.code).toBe(2);
+      expect(r.stderr).toContain('Стенд недоступен');
+    } finally { await eg.close(); }
+  });
+
+  it('upload: a denial from the egress proxy fails with an upload error naming egress', { timeout: 300_000 }, async () => {
+    const seen: string[] = [];
+    const eg = await denyingProxy('api.invalid', seen);
+    try {
+      const appPort = Number(new URL(app.url).port);
+      const r = await run(['run', suite, '--base-url', `http://stand.invalid:${appPort}`, '--catalog', catalog, '--out', join(tmp, 'out-deny-up'), '--upload'], {
+        GREENPROOF_EGRESS_PROXY: `http://127.0.0.1:${eg.port}`,
+        GREENPROOF_API_URL: 'http://api.invalid:80',
+        GREENPROOF_TOKEN: 'gp_00000000000000000000000000000000',
+      });
+      expect(r.code).toBe(3);
+      expect(r.stderr).toMatch(/egress/i);
+    } finally { await eg.close(); }
   });
 });

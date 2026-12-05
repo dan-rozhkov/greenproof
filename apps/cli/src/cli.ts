@@ -1,78 +1,114 @@
 #!/usr/bin/env node
-import http from 'node:http';
-import https from 'node:https';
 import { rmSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Command } from 'commander';
 import pc from 'picocolors';
+import { ProxyAgent, fetch as undiciFetch } from 'undici';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import {
   ReportSchema,
   corruptionRuleSchema,
+  checkStand,
   loadConfig,
+  parseStandTarget,
   uniqueCorruptionIds,
   killAllActive,
   runSensitivity,
   safeBaseUrl,
   writeReport,
   type Report,
+  type StandCheck,
 } from '@greenproof/engine';
 
 /** Ошибка конфигурации или стенда: код выхода 2. */
 class UserError extends Error {}
 
-const MODES = ['base_url', 'system', 'both'] as const;
+/** Не удалось загрузить отчёт в API: код выхода 3, локальный отчёт остаётся. */
+class UploadError extends Error {}
 
-type Probe = { ok: true } | { ok: false; tls?: string };
+interface UploadEnv { apiUrl: string; token: string; repo?: string; commitSha?: string; ref?: string }
 
-/** Разбирает base_url для зондирования; битое percent-кодирование в userinfo — ошибка конфигурации. */
-function probeTarget(raw: string): { url: URL; authorization?: string } {
-  let u: URL;
+/** GREENPROOF_EGRESS_PROXY: http(s)-адрес upstream-прокси; через него идут и зонд стенда, и выгрузка отчёта, и трафик движка. */
+function egressProxyEnv(): string | undefined {
+  const raw = process.env.GREENPROOF_EGRESS_PROXY?.trim();
+  if (!raw) return undefined;
   try {
-    u = new URL(raw);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('protocol');
-    if (u.username || u.password) {
-      const authorization = `Basic ${Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString('base64')}`;
-      u.username = '';
-      u.password = '';
-      return { url: u, authorization };
-    }
+    const u = new URL(raw);
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) throw new Error('protocol');
   } catch {
-    throw new UserError('Некорректный base_url');
+    throw new UserError('GREENPROOF_EGRESS_PROXY: ожидается адрес http(s), например http://egress:3128');
   }
-  return { url: u };
+  return raw;
 }
 
-const TLS_ERROR = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|ERR_TLS|ERR_SSL|HOSTNAME_MISMATCH/;
+function uploadEnv(): UploadEnv {
+  const apiUrl = process.env.GREENPROOF_API_URL?.trim();
+  const token = process.env.GREENPROOF_TOKEN?.trim();
+  if (!apiUrl || !token) throw new UserError('--upload: задайте GREENPROOF_API_URL и GREENPROOF_TOKEN');
+  try {
+    const u = new URL(apiUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('protocol');
+  } catch {
+    throw new UserError('--upload: GREENPROOF_API_URL должен быть адресом http(s)');
+  }
+  const opt = (v: string | undefined) => (v && v.trim() !== '' ? v.trim() : undefined);
+  const env: UploadEnv = { apiUrl: apiUrl.replace(/\/+$/, ''), token };
+  const repo = opt(process.env.GITHUB_REPOSITORY);
+  const commitSha = opt(process.env.GITHUB_SHA);
+  const ref = opt(process.env.GITHUB_REF);
+  if (repo) env.repo = repo;
+  if (commitSha) env.commitSha = commitSha;
+  if (ref) env.ref = ref;
+  return env;
+}
 
-function standAvailable(target: { url: URL; authorization?: string }, insecureTls: boolean): Promise<Probe> {
-  return new Promise((resolve) => {
-    const { url, authorization } = target;
-    const lib = url.protocol === 'https:' ? https : http;
-    const req = lib.request(
-      url,
-      {
-        method: 'GET',
-        headers: authorization ? { authorization } : {},
-        timeout: 10_000,
-        ...(url.protocol === 'https:' ? { rejectUnauthorized: !insecureTls } : {}),
-      },
-      (res) => {
-        res.resume();
-        res.destroy();
-        resolve({ ok: true });
-      },
-    );
-    req.on('timeout', () => req.destroy(new Error('timeout')));
-    req.on('error', (e: NodeJS.ErrnoException) => {
-      const code = e.code ?? '';
-      resolve(TLS_ERROR.test(code) ? { ok: false, tls: code } : { ok: false });
+async function uploadReport(env: UploadEnv, report: Report, signal: AbortSignal, egressProxy?: string): Promise<string> {
+  const { apiUrl, token, ...meta } = env;
+  let res: Response;
+  let text: string;
+  let agent: ProxyAgent | undefined;
+  try {
+    const doFetch = (egressProxy ? undiciFetch : fetch) as typeof fetch;
+    agent = egressProxy ? new ProxyAgent(egressProxy) : undefined;
+    res = await doFetch(`${apiUrl}/v1/reports`, {
+      ...(agent ? { dispatcher: agent } : {}),
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ report, ...meta }),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
     });
-    req.end();
-  });
+    text = await res.text();
+  } catch (e) {
+    if (signal.aborted) throw e;
+    const cause = (e as { cause?: { code?: string; message?: string } }).cause;
+    throw new UploadError(`Не удалось загрузить отчёт: ${apiUrl} недоступен${egressProxy ? ' (через egress-прокси)' : ''} (${cause?.code ?? cause?.message ?? (e as Error).message})`);
+  } finally {
+    void agent?.close();
+  }
+  const egressMark = res.headers.get('x-greenproof-egress');
+  if (egressMark) throw new UploadError(`Не удалось загрузить отчёт: egress-прокси ${egressMark === 'denied' ? 'запретил доступ' : 'не смог достучаться'} к ${apiUrl}. Добавьте хост API в список egress.`);
+  let data: { url?: unknown; message?: unknown } = {};
+  try { data = JSON.parse(text) as typeof data; } catch { /* не JSON */ }
+  if (res.status !== 201 || typeof data.url !== 'string') {
+    const reason = typeof data.message === 'string' ? data.message : text.slice(0, 300);
+    throw new UploadError(`Не удалось загрузить отчёт: ответ ${res.status}${reason ? `: ${reason}` : ''}. Локальный отчёт сохранён.`);
+  }
+  return data.url;
+}
+
+const MODES = ['base_url', 'system', 'both'] as const;
+
+/** Достижимость и (если задан app.expect) подлинность стенда; egress-прокси подставляется диспетчером. */
+async function probeStand(config: Awaited<ReturnType<typeof loadConfig>>, proxy?: string): Promise<StandCheck> {
+  const agent = proxy ? new ProxyAgent({ uri: proxy, requestTls: { rejectUnauthorized: !config.app.insecure_tls }, proxyTls: {} }) : undefined;
+  try {
+    return await checkStand(config, agent ? { dispatcher: agent } : {});
+  } finally {
+    void agent?.close();
+  }
 }
 
 async function readCatalog(file: string) {
@@ -113,6 +149,7 @@ function summary(r: Report, htmlPath: string): string {
         : 'Поломок, которые не поймал никто: 0',
     );
   }
+  if (r.degraded.includes('stand-suspect')) lines.push(pc.yellow(`Похоже, на ${r.config.base_url} отвечает не то приложение: базовый прогон не дошёл до стенда или упал целиком. Задайте app.expect в greenproof.yml.`));
   if (r.partial) lines.push(pc.yellow('Проверено частично: бюджет закончился раньше, чем проверены все пары.'));
   lines.push(`Отчёт: ${htmlPath}`);
   return lines.join('\n');
@@ -131,8 +168,11 @@ program
   .option('--catalog <file>', 'YAML со списком правил, заменяет corruptions из конфига')
   .option('--insecure-tls', 'не проверять TLS-сертификат стенда (самоподписанный или внутренний CA)')
   .option('--keep-work', 'не удалять рабочий каталог')
+  .option('--upload', 'загрузить отчёт в API (GREENPROOF_API_URL, GREENPROOF_TOKEN) и напечатать ссылку')
   .option('--json', 'печатать JSON отчёта вместо сводки')
-  .action(async (dirArg: string, o: { out: string; baseUrl?: string; mode?: string; catalog?: string; insecureTls?: boolean; keepWork?: boolean; json?: boolean }) => {
+  .action(async (dirArg: string, o: { out: string; baseUrl?: string; mode?: string; catalog?: string; insecureTls?: boolean; keepWork?: boolean; upload?: boolean; json?: boolean }) => {
+    const egressProxy = egressProxyEnv();
+    const upload = o.upload ? uploadEnv() : undefined;
     const dir = resolve(dirArg);
     if (o.mode !== undefined && !(MODES as readonly string[]).includes(o.mode)) {
       throw new UserError(`--mode: ожидается ${MODES.join('|')}, получено "${o.mode}"`);
@@ -147,8 +187,14 @@ program
     if (o.mode !== undefined) config.proxy.mode = o.mode as (typeof MODES)[number];
     if (o.catalog !== undefined) config.corruptions = await readCatalog(o.catalog);
     const url = config.app.base_url;
-    const probe = await standAvailable(probeTarget(url), config.app.insecure_tls);
+    try {
+      parseStandTarget(url);
+    } catch {
+      throw new UserError('Некорректный base_url');
+    }
+    const probe = await probeStand(config, egressProxy);
     if (!probe.ok) {
+      if (probe.code === 'stand_mismatch') throw new UserError(probe.message);
       if (probe.tls !== undefined) {
         throw new UserError(`Сертификат стенда не принят: ${probe.tls}. Если это тестовый стенд, добавьте --insecure-tls`);
       }
@@ -172,9 +218,14 @@ program
     process.on('SIGINT', onInt);
     process.on('SIGTERM', onTerm);
     try {
-      const report = await runSensitivity({ dir, config, workDir, signal: ac.signal, ...(proxyPort !== undefined ? { proxyPort } : {}) });
+      const report = await runSensitivity({ dir, config, workDir, signal: ac.signal, ...(proxyPort !== undefined ? { proxyPort } : {}), ...(egressProxy ? { egressProxy } : {}) });
       const out = await writeReport(resolve(o.out), report);
       console.log(o.json ? JSON.stringify(report, null, 2) : summary(report, out.html));
+      if (upload && !killedBy) {
+        const url = await uploadReport(upload, report, ac.signal, egressProxy);
+        // с --json stdout остаётся чистым JSON
+        (o.json ? console.error : console.log)(`Ссылка на отчёт: ${url}`);
+      }
     } catch (e) {
       if (!killedBy) throw e;
     } finally {
@@ -207,6 +258,10 @@ program
   });
 
 program.parseAsync().catch((e: unknown) => {
+  if (e instanceof UploadError) {
+    console.error(e.message);
+    process.exit(3);
+  }
   if (e instanceof UserError) {
     console.error(e.message);
     process.exit(2);

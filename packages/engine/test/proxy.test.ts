@@ -4,12 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer as createHttps, type Server } from 'node:https';
 import { createServer as createHttp } from 'node:http';
+import { connect as netConnect, type AddressInfo } from 'node:net';
 import { gzipSync } from 'node:zlib';
 import { generateCACertificate } from 'mockttp';
 import { ProxyAgent, fetch as ufetch } from 'undici';
 // @ts-expect-error untyped .mjs fixture
 import { startDemoApp } from '../../../fixtures/demo-app/server.mjs';
 import { startProxy, type GreenproofProxy } from '../src/proxy/proxy.js';
+import { isStandSuspect } from '../src/pipeline/stand-suspect.js';
 
 let app: { url: string; stop: () => Promise<void> } | undefined;
 let proxy: GreenproofProxy | undefined;
@@ -32,6 +34,21 @@ const auth = { authorization: 'Bearer demo' };
 const rule = (id: string, action: any, path = '/api/plan', method = 'GET') => ({ id, match: { method, path }, action });
 
 describe('proxy reverse mode', () => {
+  it('proxyGenerated: настоящие ответы без флага, ошибка upstream — с флагом', async () => {
+    expect((await fetch(`${base()}/api/plan`, { headers: auth })).status).toBe(200);
+    expect((await fetch(`${base()}/nope`)).status).toBe(404);
+    expect(proxy!.takeLog().map((e) => e.proxyGenerated)).toEqual([undefined, undefined]);
+    const dead = createHttp();
+    await new Promise<void>((r) => dead.listen(0, '127.0.0.1', r));
+    const port = (dead.address() as AddressInfo).port;
+    await new Promise<void>((r) => dead.close(() => r()));
+    const p2 = await startProxy({ upstream: `http://127.0.0.1:${port}`, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
+    try {
+      expect((await fetch(`http://127.0.0.1:${p2.port}/x`)).status).toBe(502);
+      expect(p2.takeLog()[0]).toMatchObject({ status: 502, proxyGenerated: true });
+    } finally { await p2.stop(); }
+  });
+
   it('serves upstream and logs', async () => {
     const r = await fetch(`${base()}/api/plan?x=1`, { headers: auth });
     expect(await r.json()).toEqual({ plan: 'pro', seats: 5 });
@@ -287,5 +304,122 @@ describe('proxy review fixes', () => {
     const b = await startProxy({ upstream: app!.url, caDir: dir });
     expect(await readFile(b.caCertPath, 'utf8')).toBe(c1);
     await b.stop();
+  });
+});
+
+describe('upstream (egress) proxy', () => {
+  it('sends upstream traffic through the configured proxy (CONNECT tunnel)', async () => {
+    const seen: string[] = [];
+    const egress = createHttp();
+    egress.on('connect', (req, client, head) => {
+      seen.push(`CONNECT ${req.url}`);
+      const [host, port] = req.url!.split(':');
+      const up = netConnect(Number(port), host!, () => {
+        client.write('HTTP/1.1 200 OK\r\n\r\n');
+        if (head.length) up.write(head);
+        up.pipe(client);
+        client.pipe(up);
+      });
+      up.on('error', () => client.destroy());
+      client.on('error', () => up.destroy());
+    });
+    await new Promise<void>((r) => egress.listen(0, '127.0.0.1', r));
+    extra.push(egress);
+    const egressUrl = `http://127.0.0.1:${(egress.address() as AddressInfo).port}`;
+    await proxy!.stop();
+    // egress-хост (127.0.0.1) исключён из проксирования целиком, поэтому стенд адресуем по имени localhost
+    const standUrl = app!.url.replace('127.0.0.1', 'localhost');
+    proxy = await startProxy({ upstream: standUrl, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')), egressProxy: egressUrl });
+    const r = await fetch(`${base()}/api/plan`, { headers: auth });
+    expect(await r.json()).toEqual({ plan: 'pro', seats: 5 });
+    expect(seen).toEqual([`CONNECT ${new URL(standUrl).host}`]);
+  });
+
+  it('does not forward requests addressed to the egress proxy host through itself', async () => {
+    const seen: string[] = [];
+    const egress = createHttp((req, res) => { seen.push(`${req.method} ${req.url}`); res.end('egress-direct'); });
+    egress.on('connect', (req, client) => { seen.push(`CONNECT ${req.url}`); client.destroy(); });
+    await new Promise<void>((r) => egress.listen(0, '127.0.0.1', r));
+    extra.push(egress);
+    const egressHost = `127.0.0.1:${(egress.address() as AddressInfo).port}`;
+    await proxy!.stop();
+    // upstream = сам egress-хост: ответ приходит напрямую, без CONNECT через самого себя
+    proxy = await startProxy({ upstream: `http://${egressHost}`, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')), egressProxy: `http://${egressHost}` });
+    const r = await fetch(`${base()}/x`);
+    expect(await r.text()).toBe('egress-direct');
+    expect(seen).toEqual(['GET /x']);
+  });
+
+  it('IPv6 egress host: noProxy uses the bare hostname and the proxy still starts and passes through directly', async () => {
+    const seen: string[] = [];
+    const egress = createHttp((req, res) => { seen.push(`${req.method} ${req.url}`); res.end('egress-direct6'); });
+    egress.on('connect', (req, client) => { seen.push(`CONNECT ${req.url}`); client.destroy(); });
+    await new Promise<void>((r) => egress.listen(0, '::1', r));
+    extra.push(egress);
+    const egressHost = `[::1]:${(egress.address() as AddressInfo).port}`;
+    await proxy!.stop();
+    proxy = await startProxy({ upstream: `http://${egressHost}`, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')), egressProxy: `http://${egressHost}` });
+    const r = await fetch(`${base()}/x`);
+    expect(await r.text()).toBe('egress-direct6');
+    expect(seen).toEqual(['GET /x']);
+  });
+
+  it('refuses requests to the egress host on any other port', async () => {
+    const egress = createHttp((req, res) => res.end('egress'));
+    await new Promise<void>((r) => egress.listen(0, '127.0.0.1', r));
+    extra.push(egress);
+    await proxy!.stop();
+    // стенд на том же хосте, что egress, но на другом порту: не уходит напрямую в обход прокси
+    proxy = await startProxy({ upstream: app!.url, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')), egressProxy: `http://127.0.0.1:${(egress.address() as AddressInfo).port}` });
+    const r = await fetch(`${base()}/api/plan`, { headers: auth });
+    expect(r.status).toBe(403);
+    expect(await r.text()).not.toContain('seats');
+    const log = proxy!.takeLog();
+    expect(log[0]).toMatchObject({ status: 403, proxyGenerated: true });
+    expect(isStandSuspect(log, [])).toBe(true);
+  });
+
+  it('ответ с x-greenproof-egress без egress-прокси не считается ответом прокси', async () => {
+    const up = createHttp((_req, res) => { res.writeHead(403, { 'x-greenproof-egress': 'denied' }).end('egress запрещён\n'); });
+    await new Promise<void>((r) => up.listen(0, '127.0.0.1', r));
+    extra.push(up);
+    await proxy!.stop();
+    proxy = await startProxy({ upstream: `http://127.0.0.1:${(up.address() as AddressInfo).port}`, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
+    expect((await fetch(`${base()}/api/plan`)).status).toBe(403);
+    // без egress-прокси заголовок принадлежит стенду: не помечаем
+    expect(proxy!.takeLog()[0]!.proxyGenerated).toBeUndefined();
+  });
+
+  it('с egress-прокси ответ с x-greenproof-egress: denied помечается proxyGenerated; чужое значение — нет', async () => {
+    let val = 'denied';
+    const up = createHttp((_req, res) => { res.writeHead(403, { 'x-greenproof-egress': val }).end('x\n'); });
+    await new Promise<void>((r) => up.listen(0, '127.0.0.1', r));
+    extra.push(up);
+    await proxy!.stop();
+    // upstream = сам egress-хост: ответ приходит напрямую (как в тесте выше), заголовок видит beforeResponse
+    const hp = `127.0.0.1:${(up.address() as AddressInfo).port}`;
+    proxy = await startProxy({ upstream: `http://${hp}`, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')), egressProxy: `http://${hp}` });
+    expect((await fetch(`${base()}/api/plan`)).status).toBe(403);
+    const log = proxy!.takeLog();
+    expect(log[0]).toMatchObject({ status: 403, proxyGenerated: true });
+    expect(isStandSuspect(log, [{ status: 'passed' }])).toBe(true);
+    val = 'something-else';
+    await fetch(`${base()}/api/plan`);
+    expect(proxy!.takeLog()[0]!.proxyGenerated).toBeUndefined();
+  });
+
+  it('ответ egress-прокси с x-greenproof-egress (запрет) помечается proxyGenerated и не считается ответом стенда', async () => {
+    const egress = createHttp((_req, res) => { res.writeHead(403, { 'x-greenproof-egress': 'denied' }).end('egress запрещён\n'); });
+    egress.on('connect', (_req, client) => { client.end('HTTP/1.1 403 Forbidden\r\nx-greenproof-egress: denied\r\ncontent-length: 0\r\nconnection: close\r\n\r\n'); });
+    await new Promise<void>((r) => egress.listen(0, '127.0.0.1', r));
+    extra.push(egress);
+    await proxy!.stop();
+    proxy = await startProxy({ upstream: 'http://localhost:9', caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')), egressProxy: `http://127.0.0.1:${(egress.address() as AddressInfo).port}` });
+    const r = await fetch(`${base()}/api/plan`);
+    expect([403, 502]).toContain(r.status);
+    const log = proxy!.takeLog();
+    expect(log).toHaveLength(1);
+    expect(log[0]).toMatchObject({ proxyGenerated: true });
+    expect(isStandSuspect(log, [{ status: 'passed' }])).toBe(true);
   });
 });

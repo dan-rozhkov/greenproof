@@ -1,3 +1,4 @@
+import { isStandSuspect } from './stand-suspect.js';
 import { join } from 'node:path';
 import type { GreenproofConfig } from '../config.js';
 import { deriveCatalog } from '../corruptions/derive.js';
@@ -21,6 +22,8 @@ export interface RunOptions {
   workDir: string;
   now?: () => Date;
   proxyPort?: number;
+  /** Upstream-прокси для исходящего трафика (GREENPROOF_EGRESS_PROXY; читает CLI). */
+  egressProxy?: string;
   caDir?: string;
   /** Отмена: убивает активные прогоны, останавливает прокси, бросает ошибку 'aborted'. */
   signal?: AbortSignal;
@@ -105,7 +108,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
   try {
     const caDir = opts.caDir ?? join(opts.workDir, 'ca');
     try {
-      proxies.push(await startProxy({ upstream: cfg.app.base_url, caDir, ...(cfg.app.insecure_tls ? { insecureUpstream: true } : {}), ...(opts.proxyPort !== undefined ? { port: opts.proxyPort } : {}) }));
+      proxies.push(await startProxy({ upstream: cfg.app.base_url, caDir, ...(cfg.app.insecure_tls ? { insecureUpstream: true } : {}), ...(opts.proxyPort !== undefined ? { port: opts.proxyPort } : {}), ...(opts.egressProxy ? { egressProxy: opts.egressProxy } : {}) }));
     } catch (e) {
       return unavailable(`proxy-failed: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -126,6 +129,9 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     const base = await runBaseline(ctx, proxy);
     budget.add(base.outcome.durationMs); // baseline — браузерное время; install в минуты не входит
     if (base.degraded) degraded.add(base.degraded);
+    if (cfg.app.expect === undefined) {
+      if (isStandSuspect(base.outcome.log, base.tests)) degraded.add('stand-suspect');
+    }
     baseTests = base.tests
       .map((t): BaseTest => {
         const rt: BaseTest = { id: t.id, file: t.file, name: t.name, baseline: t.status, visited: [] };

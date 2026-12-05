@@ -4,6 +4,6 @@ app:
 proxy:
   mode: system
 run:
-  command: mkdir -p reports && node --test --test-reporter=junit --test-reporter-destination=reports/junit.xml tests/
+  command: mkdir -p reports && node --test --test-reporter=junit --test-reporter-destination=reports/junit.xml 'tests/**/*.test.mjs'
   junit: reports/junit.xml
-  single: mkdir -p reports && node --test --test-reporter=junit --test-reporter-destination=reports/junit.xml --test-name-pattern {grep} tests/
+  single: mkdir -p reports && node --test --test-reporter=junit --test-reporter-destination=reports/junit.xml --test-name-pattern {grep} 'tests/**/*.test.mjs'

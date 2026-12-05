@@ -140,3 +140,19 @@ describe('loadConfig review fixes', () => {
     await expect(loadConfig(dir, { base_url: 'nope' })).rejects.toThrow(/URL/);
   });
 });
+
+describe('app.expect', () => {
+  const withExpect = (e: string) => MIN.replace('http://localhost:3000\n', `http://localhost:3000\n  expect: ${e}\n`);
+  it('принимает path/status/contains', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), withExpect('{ path: /api/health, status: 200, contains: ok }'));
+    expect((await loadConfig(dir)).app.expect).toEqual({ path: '/api/health', status: 200, contains: 'ok' });
+  });
+  it('только path — допустимо', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), withExpect('{ path: /health }'));
+    expect((await loadConfig(dir)).app.expect).toEqual({ path: '/health' });
+  });
+  it.each(['health', 'http://evil.test/x', '//evil.test/x', '"/a b"', '"/a#frag"'])('отвергает path %s', async (p) => {
+    await writeFile(join(dir, 'greenproof.yml'), withExpect(`{ path: ${p} }`));
+    await expect(loadConfig(dir)).rejects.toThrow(/app\.expect\.path/);
+  });
+});

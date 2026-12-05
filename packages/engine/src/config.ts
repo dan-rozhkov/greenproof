@@ -4,8 +4,10 @@ import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { corruptionRuleSchema, uniqueCorruptionIds, type CorruptionRule } from './corruptions/schema.js';
 
+export interface StandExpect { path: string; status?: number; contains?: string }
+
 export interface GreenproofConfig {
-  app: { base_url: string; base_url_env: string; insecure_tls: boolean };
+  app: { base_url: string; base_url_env: string; insecure_tls: boolean; expect?: StandExpect };
   run: { install?: string; command: string; single?: string; junit?: string; timeout_minutes: number; args?: Record<string, string> };
   env: Record<string, string>;
   corruptions?: CorruptionRule[];
@@ -18,7 +20,16 @@ const scalar = z.union([z.string(), z.number(), z.boolean()]).transform(String);
 const secretRef = z.object({ secret: z.string().min(1) }).strict();
 
 const schema = z.object({
-  app: z.object({ base_url: z.string().min(1), base_url_env: z.string().default('BASE_URL'), insecure_tls: z.boolean().default(false) }).strict(),
+  app: z.object({
+    base_url: z.string().min(1),
+    base_url_env: z.string().default('BASE_URL'),
+    insecure_tls: z.boolean().default(false),
+    expect: z.object({
+      path: z.string().regex(/^\/(?!\/)[^\s#]*$/, 'должен быть путём вида /api/health (начинается с /, без схемы, хоста и #)'),
+      status: z.number().int().min(100).max(599).optional(),
+      contains: z.string().min(1).optional(),
+    }).strict().optional(),
+  }).strict(),
   run: z.object({
     install: z.string().optional(),
     command: z.string().min(1),

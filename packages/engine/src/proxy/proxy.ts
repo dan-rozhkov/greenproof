@@ -14,6 +14,8 @@ export interface RequestLogEntry {
   contentType?: string;
   /** Хост не совпадает с upstream: поломки не применяются, derive пропускает. */
   thirdParty?: boolean;
+  /** Ответ породил сам прокси (ошибка upstream, обрыв), а не стенд. */
+  proxyGenerated?: boolean;
 }
 
 export interface GreenproofProxy {
@@ -40,6 +42,11 @@ export async function startProxy(opts: {
   caDir: string;
   /** Не проверять TLS-сертификаты upstream (по умолчанию false). */
   insecureUpstream?: boolean;
+  /**
+   * Upstream-прокси (egress) для всего исходящего трафика движка. Сам его хост не проксируется повторно;
+   * mockttp noProxy не умеет точный host:port, поэтому исключается весь хост (любой порт), без скобок IPv6.
+   */
+  egressProxy?: string;
 }): Promise<GreenproofProxy> {
   const ca = await ensureCa(opts.caDir);
   const server = getLocal({ https: { certPath: ca.certPath, keyPath: ca.keyPath } });
@@ -84,10 +91,21 @@ export async function startProxy(opts: {
     return { u, direct, thirdParty };
   }
 
+  const egress = opts.egressProxy ? new URL(opts.egressProxy) : undefined;
   await server.forAnyRequest().thenPassThrough({
+    ...(egress ? { proxyConfig: { proxyUrl: opts.egressProxy!, noProxy: [egress.hostname.replace(/^\[|\]$/g, '')] } } : {}),
     ...(opts.insecureUpstream ? { ignoreHostHttpsErrors: true } : {}),
     beforeRequest: async (req) => {
       const { u, direct, thirdParty } = classify(req, server.port);
+      if (egress) {
+        // назначение с egress-хостом на чужом порту ушло бы мимо прокси (noProxy действует на весь хост): отказ
+        const dest = direct ? upstream : u;
+        const bare = (h: string) => h.toLowerCase().replace(/^\[|\]$/g, '');
+        if (bare(dest.hostname) === bare(egress.hostname) && (dest.port || (dest.protocol === 'https:' ? '443' : '80')) !== (egress.port || (egress.protocol === 'https:' ? '443' : '80'))) {
+          log.push({ method: req.method, host: dest.host, path: u.pathname, status: 403, proxyGenerated: true });
+          return { response: { statusCode: 403, body: 'greenproof: хост egress-прокси доступен только на порту прокси' } };
+        }
+      }
       const path = u.pathname;
       const entryHost = direct ? upstream.host : u.host;
       const rule = !thirdParty && active && matchRule(active, { method: req.method, path }) ? active : null;
@@ -191,6 +209,8 @@ export async function startProxy(opts: {
         ...(corrupted && rule ? { corruptedBy: rule.id } : {}),
         ...(contentType ? { contentType } : {}),
         ...((st?.thirdParty ?? thirdParty) ? { thirdParty: true } : {}),
+        // ответ egress-прокси (запрет/недоступность), а не стенда: только если прокси настроен
+        ...(egress && ['denied', 'unreachable'].includes(String(res.headers['x-greenproof-egress'])) ? { proxyGenerated: true } : {}),
       });
       return override;
     },
@@ -207,6 +227,7 @@ export async function startProxy(opts: {
       path: st.path,
       status,
       ...(st.thirdParty ? { thirdParty: true } : {}),
+      proxyGenerated: true,
     });
   };
   await server.on('response', (res) => flushLeft(res.id, res.statusCode));

@@ -2,6 +2,10 @@
   "name": "@greenproof/cli",
   "version": "0.0.0",
   "private": true,
+  "files": [
+    "bin",
+    "dist"
+  ],
   "type": "module",
   "bin": {
     "greenproof": "bin/greenproof.js"
@@ -13,6 +17,7 @@
     "@greenproof/engine": "^0.0.0",
     "commander": "^15.1.0",
     "picocolors": "^1.1.1",
+    "undici": "^8.14.1",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   }
