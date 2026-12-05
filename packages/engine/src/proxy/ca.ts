@@ -37,9 +37,8 @@ export async function ensureCa(caDir: string): Promise<{ certPath: string; keyPa
     } catch {
       await rm(tmp, { recursive: true, force: true });
       if (await validPair(certPath, keyPath)) return { certPath, keyPath };
-      // в caDir лежит битая/неполная пара: убираем её файлы и пробуем снова
-      await rm(certPath, { force: true });
-      await rm(keyPath, { force: true });
+      // caDir принадлежит движку: битая/неполная пара и посторонние файлы убираются целиком
+      await rm(caDir, { recursive: true, force: true });
     }
   }
   throw new Error(`greenproof: не удалось подготовить CA в ${caDir}`);

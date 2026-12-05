@@ -1,5 +1,5 @@
 import { X509Certificate, createPrivateKey } from 'node:crypto';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -18,6 +18,13 @@ describe('ensureCa', () => {
     expect(await matches(a)).toBe(false);
     const fixed = await ensureCa(dir);
     expect(await matches(fixed)).toBe(true);
+  });
+
+  it('succeeds when caDir holds only stray files', async () => {
+    const dir = join(await mkdtemp(join(tmpdir(), 'gp-ca-')), 'ca');
+    await mkdir(dir);
+    await writeFile(join(dir, 'junk.tmp'), 'x');
+    expect(await matches(await ensureCa(dir))).toBe(true);
   });
 
   it('concurrent fresh starts get one matching pair', async () => {
