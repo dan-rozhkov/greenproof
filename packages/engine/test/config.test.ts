@@ -106,4 +106,17 @@ describe('loadConfig review fixes', () => {
     await writeFile(join(dir, 'greenproof.yml'), y);
     await expect(loadConfig(dir)).rejects.toThrow(/value/);
   });
+
+  it('overrides.base_url wins over an unset ${VAR} in config', async () => {
+    delete process.env.GP_UNSET_URL;
+    await writeFile(join(dir, 'greenproof.yml'), MIN.replace('http://localhost:3000', '${GP_UNSET_URL}'));
+    await expect(loadConfig(dir)).rejects.toThrow(/GP_UNSET_URL/);
+    const c = await loadConfig(dir, { base_url: 'http://127.0.0.1:9' });
+    expect(c.app.base_url).toBe('http://127.0.0.1:9');
+  });
+
+  it('overrides.base_url is still validated as URL', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), MIN);
+    await expect(loadConfig(dir, { base_url: 'nope' })).rejects.toThrow(/URL/);
+  });
 });

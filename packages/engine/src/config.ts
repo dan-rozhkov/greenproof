@@ -75,7 +75,7 @@ async function readFirst(dir: string): Promise<string> {
   throw new Error(`Не найден greenproof.yml (или устаревший vgate.yml) в ${dir}`);
 }
 
-export async function loadConfig(dir: string): Promise<GreenproofConfig> {
+export async function loadConfig(dir: string, overrides: { base_url?: string } = {}): Promise<GreenproofConfig> {
   const raw: unknown = parseYaml(await readFirst(dir));
   const res = schema.safeParse(raw);
   if (!res.success) {
@@ -94,7 +94,7 @@ export async function loadConfig(dir: string): Promise<GreenproofConfig> {
     if (val === undefined) throw new Error(`Не задан секрет "${ref}" (переменная ${secretEnvName(ref)}) для env.${k}`);
     env[k] = val;
   }
-  const base_url = substituteUrl('app.base_url', c.app.base_url);
+  const base_url = substituteUrl('app.base_url', overrides.base_url ?? c.app.base_url);
   const webhook = c.webhook === undefined ? undefined : substituteUrl('webhook', c.webhook);
   const out: GreenproofConfig = { ...c, app: { ...c.app, base_url }, env };
   if (webhook !== undefined) out.webhook = webhook;
