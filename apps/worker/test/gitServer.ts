@@ -12,6 +12,8 @@ export function git(cwd: string, ...args: string[]): string {
 export interface Fixture {
   root: string;
   mainSha: string;
+  prSha: string;
+  appDir: string;
   cleanup(): void;
 }
 
@@ -41,26 +43,61 @@ export function buildFixture(opts: { lfsAttributes?: boolean } = {}): Fixture {
   git(app, 'commit', '-m', 'submodule');
   const mainSha = git(app, 'rev-parse', 'HEAD');
   git(root, 'clone', '--bare', app, join(root, 'srv', 'acme', 'app.git'));
-  for (const r of ['app', 'lib']) git(join(root, 'srv', 'acme', `${r}.git`), 'config', 'uploadpack.allowFilter', 'true');
-  return { root, mainSha, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+  // коммит только под не-веточным ref (как у PR из форка)
+  writeFileSync(join(app, 'pr.txt'), 'pr\n');
+  git(app, 'add', '.');
+  git(app, 'commit', '-m', 'pr');
+  const prSha = git(app, 'rev-parse', 'HEAD');
+  git(app, 'push', join(root, 'srv', 'acme', 'app.git'), 'HEAD:refs/pull/1/head');
+  git(app, 'reset', '--hard', mainSha);
+  for (const r of ['app', 'lib']) {
+    const d = join(root, 'srv', 'acme', `${r}.git`);
+    git(d, 'config', 'uploadpack.allowFilter', 'true');
+    git(d, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+  }
+  return { root, mainSha, prSha, appDir: app, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+/** acme/ext.git: подмодуль lib с абсолютным URL (другой «хост»). */
+export function addExternalSubmoduleRepo(fx: Fixture, libUrl: string): string {
+  const dir = join(fx.root, 'work', 'ext');
+  mkdirSync(dir, { recursive: true });
+  git(dir, 'init');
+  writeFileSync(join(dir, 'a.txt'), 'a\n');
+  writeFileSync(join(dir, '.gitmodules'), `[submodule "lib"]\n\tpath = lib\n\turl = ${libUrl}\n`);
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-m', 'ext');
+  const libSha = git(join(fx.root, 'srv', 'acme', 'lib.git'), 'rev-parse', 'HEAD');
+  git(dir, 'update-index', '--add', '--cacheinfo', `160000,${libSha},lib`);
+  git(dir, 'commit', '-m', 'sub');
+  const sha = git(dir, 'rev-parse', 'HEAD');
+  const bare = join(fx.root, 'srv', 'acme', 'ext.git');
+  git(fx.root, 'clone', '--bare', dir, bare);
+  git(bare, 'config', 'uploadpack.allowFilter', 'true');
+  return sha;
 }
 
 export interface GitServer {
   url: string;
   requests: string[];
+  /** Authorization каждого запроса (undefined — не было). */
+  auths: (string | undefined)[];
   close(): Promise<void>;
 }
 
 /** HTTP-сервер с Basic x-access-token:<token>; токен зависит от префикса пути. */
-export async function startGitServer(root: string, tokens: Record<string, string>): Promise<GitServer> {
+export async function startGitServer(root: string, tokens: Record<string, string | null>): Promise<GitServer> {
   const backend = join(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), 'git-http-backend');
   const requests: string[] = [];
+  const auths: (string | undefined)[] = [];
   const server: Server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://x');
     requests.push(url.pathname);
+    auths.push(req.headers.authorization);
     const prefix = Object.keys(tokens).find((p) => url.pathname.startsWith(p));
-    const expected = prefix ? `Basic ${Buffer.from(`x-access-token:${tokens[prefix]}`).toString('base64')}` : null;
-    if (!expected || req.headers.authorization?.replace(/^basic /i, 'Basic ') !== expected) {
+    const open = prefix !== undefined && tokens[prefix] === null;
+    const expected = prefix && !open ? `Basic ${Buffer.from(`x-access-token:${tokens[prefix]}`).toString('base64')}` : null;
+    if (!open && (!expected || req.headers.authorization?.replace(/^basic /i, 'Basic ') !== expected)) {
       res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="git"' }).end('unauthorized');
       return;
     }
@@ -110,6 +147,7 @@ export async function startGitServer(root: string, tokens: Record<string, string
   return {
     url: `http://127.0.0.1:${port}`,
     requests,
+    auths,
     close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }),
   };
 }
