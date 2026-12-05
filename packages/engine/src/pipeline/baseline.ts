@@ -1,8 +1,8 @@
 import type { TestCase } from '../ids.js';
 import type { GreenproofProxy } from '../proxy/proxy.js';
-import { runCommand, type RunCtx, type RunOutcome } from './single-run.js';
+import { runCommand, WHOLE_SUITE_ID, type RunCtx, type RunOutcome } from './single-run.js';
 
-export const WHOLE_SUITE_ID = 'suite::(whole suite)';
+export { WHOLE_SUITE_ID };
 
 export interface BaselineResult {
   tests: TestCase[];

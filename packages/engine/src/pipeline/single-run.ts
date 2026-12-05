@@ -8,6 +8,8 @@ import type { TestCase, TestId } from '../ids.js';
 import { execCommand } from '../runner/exec.js';
 import { buildEnv } from '../runner/env.js';
 
+export const WHOLE_SUITE_ID = 'suite::(whole suite)';
+
 export interface RunCtx {
   dir: string;
   cfg: GreenproofConfig;
@@ -45,6 +47,8 @@ export async function runCommand(
   } finally {
     proxy.setActive(null);
   }
+  // добираем хвост запросов убитого/завершённого процесса, чтобы они не попали в следующий прогон
+  await new Promise((r) => setTimeout(r, 200));
   const log = proxy.takeLog();
   let tests: TestCase[] | undefined;
   if (junit) {
@@ -63,7 +67,7 @@ export type TargetState = { state: 'passed' | 'failed' | 'absent'; failureMessag
 
 /** Результат только целевого теста (grep мог выбрать лишние тесты-суффиксы). */
 export function targetResult(o: RunOutcome, id: TestId): TargetState {
-  if (!o.tests) return { state: o.timedOut || o.exitCode !== 0 ? 'failed' : 'passed' };
+  if (id === WHOLE_SUITE_ID || !o.tests) return { state: o.timedOut || o.exitCode !== 0 ? 'failed' : 'passed' };
   const t = o.tests.find((x) => x.id === id);
   if (!t || t.status === 'skipped') return { state: 'absent' };
   if (t.status === 'failed') return { state: 'failed', ...(t.failureMessage ? { failureMessage: t.failureMessage } : {}) };

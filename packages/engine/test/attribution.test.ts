@@ -19,28 +19,42 @@ describe('classifyAttempt', () => {
     expect(classifyAttempt({ ...base, failureMessage: 'boom', cleanRerunFailed: true, rule: r500 })).toBe('indeterminate');
   });
   it('таймаут без признаков -> accidental', () => {
-    expect(classifyAttempt({ ...base, failureMessage: 'Timed out 4000ms waiting for locator', rule: r500 })).toBe('accidental');
+    expect(classifyAttempt({ ...base, failureMessage: 'TimeoutError: page.waitForSelector: Timeout 2000ms exceeded', rule: r500 })).toBe('accidental');
+    expect(classifyAttempt({ ...base, failureMessage: 'Test timeout of 30000ms exceeded.', rule: r500 })).toBe('accidental');
+    expect(classifyAttempt({ ...base, failureMessage: 'connect ETIMEDOUT', rule: r500 })).toBe('accidental');
   });
   it('таймаут раннера без сообщения -> accidental', () => {
     expect(classifyAttempt({ ...base, timedOut: true, rule: r500 })).toBe('accidental');
   });
-  it('сообщение с 500 -> caught, даже с таймаутом', () => {
+  it('утверждение (expect/Expected/AssertionError) -> caught даже с таймаутом', () => {
+    expect(classifyAttempt({ ...base, failureMessage: 'Timed out 5000ms waiting for expect(locator).toHaveText(expected)', rule: r500 })).toBe('caught');
+    expect(classifyAttempt({ ...base, failureMessage: 'AssertionError: 1 !== 2', rule: r500 })).toBe('caught');
+    expect(classifyAttempt({ ...base, failureMessage: 'Expected: "Pro"', rule: rJson })).toBe('caught');
+  });
+  it('сообщение с \\b500\\b -> caught; 5000ms не считается', () => {
     expect(classifyAttempt({ ...base, failureMessage: 'status 500', rule: r500 })).toBe('caught');
     expect(classifyAttempt({ ...base, failureMessage: 'timeout: got 500', rule: r500 })).toBe('caught');
+    expect(classifyAttempt({ ...base, failureMessage: 'Timeout 5000ms exceeded', rule: r500 })).toBe('accidental');
   });
-  it('обычное падение без таймаута -> caught', () => {
-    expect(classifyAttempt({ ...base, failureMessage: 'expected true', rule: r500 })).toBe('caught');
-    expect(classifyAttempt({ ...base, rule: r500 })).toBe('caught');
+  it('прочая ошибка без признаков -> accidental', () => {
+    expect(classifyAttempt({ ...base, failureMessage: 'boom', rule: r500 })).toBe('accidental');
+    expect(classifyAttempt({ ...base, rule: r500 })).toBe('accidental');
   });
-  it('признак из json_path value / redirect / path', () => {
-    expect(classifyAttempt({ ...base, failureMessage: 'timeout; Received: free', rule: rJson })).toBe('caught');
+  it('признак из json_path value (строка >= 3) / redirect / path', () => {
+    expect(classifyAttempt({ ...base, failureMessage: 'timeout; got free', rule: rJson })).toBe('caught');
     expect(classifyAttempt({ ...base, failureMessage: 'timeout at /nowhere', rule: rRedirect })).toBe('caught');
     expect(classifyAttempt({ ...base, failureMessage: 'timeout GET /api/plan', rule: rJson })).toBe('caught');
+  });
+  it('короткое/нестроковое значение json_path не признак', () => {
+    const rShort: CorruptionRule = { ...rJson, match: { method: 'GET', path: '/api/*' }, action: { json_path: '$.n', value: 5 } };
+    expect(classifyAttempt({ ...base, failureMessage: 'timeout 5 items', rule: rShort })).toBe('accidental');
+    const rTwo: CorruptionRule = { ...rShort, action: { json_path: '$.n', value: 'no' } };
+    expect(classifyAttempt({ ...base, failureMessage: 'timeout no way', rule: rTwo })).toBe('accidental');
   });
   it('path с * не служит признаком', () => {
     expect(classifyAttempt({ ...base, failureMessage: 'timeout on /api/*', rule: rDelay })).toBe('accidental');
   });
-  it('delay_ms: таймаут -> accidental, признак -> caught', () => {
+  it('delay_ms: таймаут -> accidental', () => {
     expect(classifyAttempt({ ...base, timedOut: true, rule: rDelay })).toBe('accidental');
     expect(classifyAttempt({ ...base, failureMessage: 'exceeded', rule: rDelay })).toBe('accidental');
   });

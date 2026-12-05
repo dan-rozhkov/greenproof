@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import type { CorruptionRule } from '../src/corruptions/schema.js';
 import { runSensitivity } from '../src/pipeline/run.js';
@@ -20,6 +20,7 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   await app?.stop();
+  vi.unstubAllEnvs();
   if (work) await rm(work, { recursive: true, force: true });
 });
 
@@ -34,7 +35,7 @@ const status = (r: Report, test: string, rule: string) =>
 
 describe('pipeline e2e', () => {
   it('Playwright: base_url', { timeout: 600_000 }, async () => {
-    process.env.BASE_URL = app.url;
+    vi.stubEnv('BASE_URL', app.url);
     const cfg = await loadConfig(fixtureDir('suite-playwright'));
     cfg.corruptions = rules;
     const r = await runSensitivity({ dir: fixtureDir('suite-playwright'), config: cfg, workDir: join(work, 'pw') });
@@ -44,15 +45,15 @@ describe('pipeline e2e', () => {
     expect(r.attempts.some((a) => a.testId.includes('expects broken'))).toBe(false);
     expect(status(r, 'shows pro plan', 'api-500-plan')).toBe('caught');
     expect(status(r, 'shows pro plan', 'plan-downgraded')).toBe('caught');
-    // redirect-wrong ломает сам вход (waitForURL), поэтому его ловят все; `url only` ничего не ловит среди api-правил
-    const urlOnly = r.attempts.filter((a) => a.testId.endsWith('::url only') && a.corruptionId !== 'redirect-wrong');
-    expect(urlOnly.filter((a) => a.status === 'caught')).toHaveLength(0);
+    // `url only` ничего не ловит ни по одному правилу каталога
+    const urlOnly = r.attempts.filter((a) => a.testId.endsWith('::url only'));
+    expect(urlOnly.filter((a) => a.status === 'caught' || a.status === 'accidental')).toHaveLength(0);
     expect(urlOnly.length).toBeGreaterThan(0);
     expect(status(r, 'waits for plan with short timeout', 'api-500-plan')).toBe('accidental');
   });
 
   it('node:test: system proxy', { timeout: 600_000 }, async () => {
-    process.env.APP_ORIGIN = app.url;
+    vi.stubEnv('APP_ORIGIN', app.url);
     const cfg = await loadConfig(fixtureDir('suite-node'));
     cfg.corruptions = rules;
     const r = await runSensitivity({ dir: fixtureDir('suite-node'), config: cfg, workDir: join(work, 'node') });

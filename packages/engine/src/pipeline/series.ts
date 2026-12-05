@@ -2,9 +2,8 @@ import type { GreenproofProxy } from '../proxy/proxy.js';
 import { renderSingleCommand } from '../runner/single.js';
 import type { Attempt } from '../report/model.js';
 import { classifyAttempt, TIMEOUT_RE } from './attribution.js';
-import { WHOLE_SUITE_ID } from './baseline.js';
 import type { Budget } from './budget.js';
-import { runCommand, targetResult, type RunCtx } from './single-run.js';
+import { runCommand, targetResult, WHOLE_SUITE_ID, type RunCtx } from './single-run.js';
 import type { Pair } from './targeting.js';
 
 export function singleCommandFor(ctx: RunCtx, template: string | undefined, t: { id: string; file: string; name: string }): string | undefined {
@@ -29,9 +28,16 @@ async function attempt(ctx: RunCtx, proxy: GreenproofProxy, template: string | u
   const failed = tr.state === 'failed' || o.timedOut;
   let cleanRerunFailed: boolean | undefined;
   if (failed && hits > 0) {
+    if (!budget.canAfford()) {
+      return { ...base, status: 'indeterminate', reason: 'skipped_budget', evidence: { requests, ...(tr.failureMessage !== undefined ? { failureMessage: tr.failureMessage } : {}) } };
+    }
     const c = await runCommand(ctx, proxy, cmd, null);
     budget.add(c.durationMs);
-    cleanRerunFailed = targetResult(c, test.id).state !== 'passed' || c.timedOut;
+    const cr = targetResult(c, test.id);
+    if (cr.state === 'absent') {
+      return { ...base, status: 'indeterminate', reason: 'test-not-selected', evidence: { requests, output: c.output.slice(-OUTPUT_TAIL) } };
+    }
+    cleanRerunFailed = cr.state === 'failed' || c.timedOut;
   }
   const status = classifyAttempt({
     failed,
@@ -53,31 +59,25 @@ async function attempt(ctx: RunCtx, proxy: GreenproofProxy, template: string | u
   return a;
 }
 
-/** Шаги 3–4: серия с пулом воркеров (у каждого свой прокси) и проверкой бюджета перед каждой попыткой. */
+/** Шаги 3–4: серия по порядку пар; перед каждой попыткой проверка бюджета. */
 export async function runSeries(
   ctx: RunCtx,
-  proxies: GreenproofProxy[],
+  proxy: GreenproofProxy,
   template: string | undefined,
   pairs: Pair[],
   budget: Budget,
 ): Promise<{ attempts: Attempt[]; partial: boolean }> {
-  const results: Attempt[] = new Array(pairs.length);
-  let next = 0;
+  const attempts: Attempt[] = [];
   let partial = false;
-  await Promise.all(
-    proxies.map(async (proxy) => {
-      for (;;) {
-        const i = next++;
-        if (i >= pairs.length) return;
-        const pair = pairs[i]!;
-        if (!budget.canAfford()) {
-          partial = true;
-          results[i] = { testId: pair.test.id, corruptionId: pair.rule.id, status: 'skipped_budget', durationMs: 0, evidence: { requests: [] } };
-          continue;
-        }
-        results[i] = await attempt(ctx, proxy, template, pair, budget);
-      }
-    }),
-  );
-  return { attempts: results, partial };
+  for (const pair of pairs) {
+    if (!budget.canAfford()) {
+      partial = true;
+      attempts.push({ testId: pair.test.id, corruptionId: pair.rule.id, status: 'skipped_budget', durationMs: 0, evidence: { requests: [] } });
+      continue;
+    }
+    const a = await attempt(ctx, proxy, template, pair, budget);
+    if (a.reason === 'skipped_budget') partial = true;
+    attempts.push(a);
+  }
+  return { attempts, partial };
 }

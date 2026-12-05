@@ -6,20 +6,25 @@ const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 export interface Pair { rule: CorruptionRule; test: ReportTest }
 
-function visits(rule: CorruptionRule, t: ReportTest): boolean {
-  return t.visited.some((v) => {
+function visits(rule: CorruptionRule, t: ReportTest, raw?: string[]): boolean {
+  return [...t.visited, ...(raw ?? [])].some((v) => {
     const i = v.indexOf(' ');
     return matchRule(rule, { method: v.slice(0, i), path: v.slice(i + 1) });
   });
 }
 
 /** Пары (правило × тест) в порядке (rule.id, test.id); не больше maxTests тестов на правило. */
-export function targetPairs(catalog: CorruptionRule[], tests: ReportTest[], maxTests: number): Pair[] {
+export function targetPairs(
+  catalog: CorruptionRule[],
+  tests: ReportTest[],
+  maxTests: number,
+  rawVisited?: Map<string, string[]>,
+): Pair[] {
   const rules = [...catalog].sort((a, b) => cmp(a.id, b.id));
   const sorted = [...tests].sort((a, b) => cmp(a.id, b.id));
   const out: Pair[] = [];
   for (const rule of rules) {
-    sorted.filter((t) => visits(rule, t)).slice(0, maxTests).forEach((test) => out.push({ rule, test }));
+    sorted.filter((t) => visits(rule, t, rawVisited?.get(t.id))).slice(0, maxTests).forEach((test) => out.push({ rule, test }));
   }
   return out;
 }

@@ -71,8 +71,8 @@ export function parseJunit(xml: string, opts: { root?: string } = {}): TestCase[
   const top = doc.testsuites as Node | string | undefined;
   const suites = top && typeof top === 'object' ? arr(top.testsuite) : arr(doc.testsuite);
   // node:test кладёт testcase прямо в <testsuites>
-  if (top && typeof top === 'object' && arr(top.testcase).length) walk(top, opts.root, out);
-  for (const s of suites) walk(s, opts.root, out);
+  if (top && typeof top === 'object' && arr(top.testcase).length) walk(top, opts.root, out); // рекурсивно заходит и в вложенные testsuite
+  else for (const s of suites) walk(s, opts.root, out);
   return dedupeIds(out);
 }
 

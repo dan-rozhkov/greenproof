@@ -54,13 +54,13 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     return finish();
   };
 
+  // workers > 1: у клиентского набора один junit-файл и один cwd, параллельные прогоны затёрли бы друг друга
+  if (cfg.budget.workers > 1) rep.degraded = ['workers-clamped'];
   const proxies: GreenproofProxy[] = [];
   try {
     const caDir = opts.caDir ?? join(opts.workDir, 'ca');
     try {
-      for (let i = 0; i < cfg.budget.workers; i++) {
-        proxies.push(await startProxy({ upstream: cfg.app.base_url, caDir, ...(i === 0 && opts.proxyPort !== undefined ? { port: opts.proxyPort } : {}) }));
-      }
+      proxies.push(await startProxy({ upstream: cfg.app.base_url, caDir, ...(opts.proxyPort !== undefined ? { port: opts.proxyPort } : {}) }));
     } catch (e) {
       return unavailable(`proxy-failed: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -77,11 +77,13 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
         timeoutMs: cfg.run.timeout_minutes * 60_000,
         secrets: secretValues,
       });
+      budget.add(r.durationMs);
       if (r.timedOut || r.exitCode !== 0) return unavailable('install-failed');
     }
 
     const base = await runBaseline(ctx, proxy);
-    if (base.degraded) rep.degraded = base.degraded;
+    budget.add(base.outcome.durationMs);
+    if (base.degraded) rep.degraded = [...(rep.degraded ?? []), base.degraded];
     rep.tests = base.tests
       .map((t): ReportTest => {
         const rt: ReportTest = { id: t.id, file: t.file, name: t.name, baseline: t.status, visited: [] };
@@ -99,10 +101,17 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     const template = cfg.run.single ?? defaultSingleTemplate(cfg.run.command);
     const green = rep.tests.filter((t) => t.baseline === 'passed');
     const traceLogs: RequestLogEntry[] = [];
+    const rawVisited = new Map<string, string[]>();
     let traced = 0;
     for (const t of green) {
       const cmd = singleCommandFor(ctx, template, t);
       if (cmd === undefined) return unavailable('no-single-command');
+      if (!budget.canAfford()) {
+        t.verdict = 'indeterminate';
+        t.reason = 'skipped_budget';
+        rep.partial = true;
+        continue;
+      }
       const o = await runCommand(ctx, proxy, cmd, null);
       budget.addSample(o.durationMs);
       const tr = targetResult(o, t.id);
@@ -119,6 +128,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
       traced++;
       const own = o.log.filter((e) => !e.thirdParty);
       traceLogs.push(...own);
+      rawVisited.set(t.id, [...new Set(own.map((e) => `${e.method.toUpperCase()} ${e.path}`))]);
       t.visited = [...new Set(own.map((e) => `${e.method.toUpperCase()} ${normalizeUrlPath(e.path)}`))].sort(cmp);
       if (t.visited.length === 0) {
         t.verdict = 'unavailable';
@@ -131,10 +141,10 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
       cfg.corruptions ?? deriveCatalog(traceLogs, { maxPerArea: cfg.budget.max_corruptions_per_area });
     rep.corruptions = catalog;
     const eligible = rep.tests.filter((t) => t.baseline === 'passed' && t.verdict === undefined);
-    const pairs = targetPairs(catalog, eligible, cfg.budget.max_tests_per_corruption);
-    const series = await runSeries(ctx, proxies, template, pairs, budget);
+    const pairs = targetPairs(catalog, eligible, cfg.budget.max_tests_per_corruption, rawVisited);
+    const series = await runSeries(ctx, proxy, template, pairs, budget);
     rep.attempts = series.attempts;
-    rep.partial = series.partial;
+    rep.partial = rep.partial || series.partial;
     return finish();
   } finally {
     await Promise.allSettled(proxies.map((p) => p.stop()));

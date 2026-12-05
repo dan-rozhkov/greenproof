@@ -81,3 +81,8 @@ it('testcase прямо внутри testsuites (node:test)', async () => {
   const t = parseJunit(xml, { root: '/r' });
   expect(t.map((x) => [x.id, x.status])).toEqual([['t/a.mjs::a', 'passed'], ['t/a.mjs::b', 'failed']]);
 });
+
+it('node:test: top-level test + describe не дублируются', () => {
+  const xml = '<testsuites><testcase name="top" classname="test" file="/r/a.mjs"/><testsuite name="grp"><testcase name="in" classname="test" file="/r/a.mjs"/></testsuite></testsuites>';
+  expect(parseJunit(xml, { root: '/r' }).map((x) => x.id)).toEqual(['a.mjs::top', 'a.mjs::in']);
+});

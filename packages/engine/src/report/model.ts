@@ -31,7 +31,7 @@ export interface Report {
   finishedAt: string;
   durationMs: number;
   partial: boolean;
-  degraded?: 'no-junit';
+  degraded?: ('no-junit' | 'workers-clamped')[];
   sensitivity: { status: 'ok' } | { status: 'unavailable'; reason: string };
   budget: { limitMinutes: number; usedMinutes: number };
   tests: ReportTest[];
