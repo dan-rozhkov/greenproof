@@ -14,6 +14,8 @@ export interface ExploreConfig {
   model: { id: string; effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
 }
 
+export const AREA_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
 const area = z
   .object({
     entry: z.string().regex(/^\/(?!\/)[^\s#]*$/, 'должен быть путём вида /billing (начинается с /, без схемы и хоста)'),
@@ -36,9 +38,23 @@ const login = z.union([
 
 const schema = z
   .object({
-    areas: z.record(z.string().min(1), area).refine((a) => Object.keys(a).length > 0, 'нужна хотя бы одна область'),
+    areas: z.record(z.string().regex(AREA_NAME_RE, 'имя области: латиница, цифры, _ и -, начинается с буквы или цифры'), area).refine((a) => Object.keys(a).length > 0, 'нужна хотя бы одна область'),
     reset: z.string().min(1).optional(),
-    forbid: z.array(forbid).default([]),
+    forbid: z
+      .array(forbid)
+      .superRefine((rules, ctx) => {
+        rules.forEach((r, i) => {
+          if (!('name' in r)) return;
+          const m = /^\/(.+)\/([a-z]*)$/.exec(r.name);
+          if (!m) return;
+          try {
+            new RegExp(m[1]!, m[2]);
+          } catch (e) {
+            ctx.addIssue({ code: 'custom', path: [i, 'name'], message: `некорректное регулярное выражение: ${(e as Error).message}` });
+          }
+        });
+      })
+      .default([]),
     login: login.optional(),
     budget: z
       .object({

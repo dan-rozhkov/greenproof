@@ -62,6 +62,21 @@ describe('loadExploreConfig', () => {
   });
 });
 
+describe('ревью Task 1', () => {
+  it('имя области: ../ и пробелы отклоняются', () => {
+    for (const k of ['../x', 'a b', '-a', 'a/b']) {
+      expect(() => loadExploreConfig({ areas: { [k]: { entry: '/a' } } })).toThrow(/Некорректный блок explore/);
+    }
+    expect(loadExploreConfig({ areas: { 'a-b_1': { entry: '/a' } } }).areas['a-b_1']).toBeDefined();
+  });
+
+  it('forbid.name: битый регэксп → forbid.0.name', () => {
+    expect(() => loadExploreConfig({ areas: { a: { entry: '/a' } }, forbid: [{ role: 'button', name: '/(/i' }] })).toThrow(/forbid\.0\.name/);
+    expect(() => loadExploreConfig({ areas: { a: { entry: '/a' } }, forbid: [{ role: 'button', name: '/x/zz' }] })).toThrow(/forbid\.0\.name/);
+    expect(loadExploreConfig({ areas: { a: { entry: '/a' } }, forbid: [{ role: 'button', name: '/удалить/i' }, { role: 'link', name: 'Выход' }] }).forbid).toHaveLength(2);
+  });
+});
+
 describe('engine loadConfig keeps explore raw', () => {
   let dir: string;
   beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'gp-exp-')); });

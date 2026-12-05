@@ -92,6 +92,52 @@ describe('mergeDraft', () => {
   });
 });
 
+describe('ревью Task 1', () => {
+  const file = async (obs: string, extra = '', id = 'L1') => {
+    const p = join(dir, 'r.yml');
+    await writeFile(p, `area: a\nlaws:\n  - id: ${id}\n    text: t\n    status: draft\n    endpoints: [${extra}]\n    observes:\n      - ${obs}\n    source: s\n`);
+    return p;
+  };
+
+  it('mergeDraft отбрасывает черновик с текстом accepted-закона', () => {
+    const ex: LawsFile = { area: 'a', laws: [law('L1', 'accepted', 'Итог равен сумме')] };
+    const f = mergeDraft(ex, 'a', [draft(' ИТОГ равен сумме')]);
+    expect(f.laws.map((l) => l.id)).toEqual(['L1']);
+  });
+
+  it('lawsPath отклоняет ../ и пустое имя', () => {
+    expect(() => lawsPath('/s', '../x')).toThrow(/Недопустимое имя области/);
+    expect(() => lawsPath('/s', 'a/b')).toThrow(/Недопустимое имя области/);
+    expect(() => lawsPath('/s', '')).toThrow(/Недопустимое имя области/);
+    expect(lawsPath('/s', 'a-b_1')).toBe('/s/greenproof/laws/a-b_1.yml');
+  });
+
+  it('net и json проверяются с путём поля', async () => {
+    await expect(loadLaws(await file('{ net: /api/x, json: $.a }'))).rejects.toThrow(/laws\.0\.observes\.0\.net/);
+    await expect(loadLaws(await file('{ net: GET /api/x, json: a.b }'))).rejects.toThrow(/laws\.0\.observes\.0\.json/);
+    await expect(loadLaws(await file('{ net: GET /api/x, json: "$.a[0].b" }'))).resolves.toBeTruthy();
+    await expect(loadLaws(await file('{ net: GET /api/x, json: $.a }', 'bad'))).rejects.toThrow(/laws\.0\.endpoints\.0/);
+  });
+
+  it('? и # в пути отклоняются', async () => {
+    expect(() => parseObserveNet('GET /api/x?a=1')).toThrow(/METHOD/);
+    expect(() => parseObserveNet('GET /api/x#h')).toThrow(/METHOD/);
+    await expect(loadLaws(await file('{ net: GET /api/x?a=1, json: $.a }'))).rejects.toThrow(/observes\.0\.net/);
+  });
+
+  it('id: L0, L01 отклоняются', async () => {
+    await expect(loadLaws(await file('{ screen: { role: a, name: b } }', '', 'L0'))).rejects.toThrow(/laws\.0\.id/);
+    await expect(loadLaws(await file('{ screen: { role: a, name: b } }', '', 'L01'))).rejects.toThrow(/laws\.0\.id/);
+  });
+
+  it('area не совпадает с ожидаемой', async () => {
+    const p = await file('{ screen: { role: a, name: b } }');
+    await expect(loadLaws(p, 'billing')).rejects.toThrow(/area "a" не совпадает/);
+    await expect(loadLaws(p, 'a')).resolves.toBeTruthy();
+    expect(() => mergeDraft({ area: 'a', laws: [] }, 'b', [])).toThrow(/не совпадает/);
+  });
+});
+
 describe('saveLaws', () => {
   it('круг без потерь, каталоги создаются', async () => {
     const p = lawsPath(dir, 'billing');
