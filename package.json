@@ -12,7 +12,7 @@
     "typecheck": "tsc -b && tsc -p packages/engine/tsconfig.test.json && tsc -p packages/explore/tsconfig.test.json && tsc -p apps/cli/tsconfig.test.json && tsc -p apps/api/tsconfig.test.json && tsc -p apps/worker/tsconfig.test.json",
     "build": "tsc -b && npm run build -w @greenproof/api",
     "greenproof": "node apps/cli/bin/greenproof.js",
-    "accept:live": "GREENPROOF_MODEL_MODE=record GREENPROOF_MODEL_CASSETTE=${GREENPROOF_MODEL_CASSETTE:-/tmp/greenproof-cassette} node apps/cli/bin/greenproof.js explore dashboard fixtures/suite-playwright --base-url ${DEMO_URL:?задайте DEMO_URL — адрес запущенного демо-приложения}"
+    "accept:live": "node scripts/accept-live.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

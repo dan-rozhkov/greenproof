@@ -1,7 +1,8 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
@@ -23,6 +24,8 @@ const run = (args: string[], env: Record<string, string | undefined> = {}): Prom
       resolve({ code: typeof code === 'number' ? code : 1, stdout, stderr });
     });
   });
+
+const NO_LLM_ENV = { GREENPROOF_LLM_API_KEY: undefined, GREENPROOF_LLM_BASE_URL: undefined, GREENPROOF_LLM_MODEL: undefined, OPENROUTER_API_KEY: undefined };
 
 let app: { url: string; stop(): Promise<void> };
 let tmp: string;
@@ -61,7 +64,7 @@ describe('greenproof explore', () => {
     const second = await run(['explore', 'dashboard', suite, '--base-url', app.url, '--out', out], {
       GREENPROOF_MODEL_MODE: undefined,
       GREENPROOF_MODEL_CASSETTE: undefined,
-      ANTHROPIC_API_KEY: undefined,
+      ...NO_LLM_ENV,
     });
     expect(second.code, second.stderr).toBe(0);
     const report = ExploreReportSchema.parse(JSON.parse(await readFile(join(out, 'explore/dashboard/report.json'), 'utf8')));
@@ -88,13 +91,34 @@ describe('greenproof explore', () => {
   });
 
   it('сломанный файл законов: код 2, файл не перезаписан', async () => {
-    const before = await readFile(lawsFile);
-    await writeFile(lawsFile, 'area: dashboard\nlaws:\n  - id: L1\n    text: x\n    status: maybe\n');
-    const broken = await readFile(lawsFile);
-    const r = await run(['explore', 'dashboard', suite, '--base-url', app.url, '--out', join(tmp, 'o4')]);
-    expect(r.code).toBe(2);
-    expect(r.stderr).toContain('laws.0.status');
-    expect((await readFile(lawsFile)).equals(broken)).toBe(true);
-    await writeFile(lawsFile, before);
+    const broken = 'area: dashboard\nlaws:\n  - id: L1\n    text: x\n    status: maybe\n';
+    try {
+      await mkdir(dirname(lawsFile), { recursive: true });
+      await writeFile(lawsFile, broken);
+      const r = await run(['explore', 'dashboard', suite, '--base-url', app.url, '--out', join(tmp, 'o4')]);
+      expect(r.code).toBe(2);
+      expect(r.stderr).toContain('laws.0.status');
+      expect(await readFile(lawsFile, 'utf8')).toBe(broken);
+    } finally {
+      await rm(join(suite, 'greenproof'), { recursive: true, force: true });
+    }
+  });
+
+  it('модель не настроена: код 2, файл законов не создан', { timeout: 120_000 }, async () => {
+    await rm(join(suite, 'greenproof'), { recursive: true, force: true });
+    const r = await run(['explore', 'dashboard', suite, '--base-url', app.url, '--out', join(tmp, 'o5')], {
+      GREENPROOF_MODEL_MODE: undefined,
+      GREENPROOF_MODEL_CASSETTE: undefined,
+      ...NO_LLM_ENV,
+    });
+    expect(r.code, r.stderr).toBe(2);
+    expect(r.stderr).toContain('GREENPROOF_LLM_MODEL');
+    expect(existsSync(lawsFile)).toBe(false);
+  });
+
+  it('неизвестный GREENPROOF_MODEL_MODE: код 2', { timeout: 120_000 }, async () => {
+    const r = await run(['explore', 'dashboard', suite, '--base-url', app.url, '--out', join(tmp, 'o6')], { GREENPROOF_MODEL_MODE: 'bogus' });
+    expect(r.code, r.stderr).toBe(2);
+    expect(r.stderr).toContain('GREENPROOF_MODEL_MODE');
   });
 });

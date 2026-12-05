@@ -289,7 +289,7 @@ function exploreSummary(r: ExploreReport, htmlPath: string, laws: boolean): stri
 
 /** Ждёт Enter на TTY; Ctrl-C на паузе — как сигнал (код 130). */
 async function waitEnter(file: string): Promise<void> {
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
   const ac = new AbortController();
   rl.on('SIGINT', () => ac.abort());
   try {
@@ -399,6 +399,7 @@ program
     let truncated: string[] = [];
     const degraded: ExploreReport['degraded'] = [];
     let partialModel = false;
+    let generated = false;
     try {
       const walk = await walkArea({
         dir,
@@ -411,6 +412,9 @@ program
         insecureTls: config.app.insecure_tls,
         timeoutMs: 60_000,
         ...(egressProxy ? { egressProxy } : {}),
+      }).catch((e: unknown) => {
+        if (e instanceof LoginError) throw e;
+        throw new UserError(`Не удалось обойти область ${area}: ${String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 300)}. Если не установлен браузер: npx playwright install chromium`);
       });
 
       const hasLaws = (f: LawsFile | null) => !!f && f.laws.some((l) => l.status === 'accepted' || l.status === 'draft');
@@ -419,8 +423,12 @@ program
           accepted: (laws?.laws ?? []).filter((l) => l.status === 'accepted').map((l) => l.text),
           rejected: (laws?.laws ?? []).filter((l) => l.status === 'rejected').map((l) => l.text),
         };
-        const model = createModelClient({ model: cfg.model, budgetUsd: cfg.budget.model_usd, secrets });
+        let model: ReturnType<typeof createModelClient> | undefined;
         try {
+          const mode = process.env.GREENPROOF_MODEL_MODE || undefined;
+          if (mode !== undefined && mode !== 'replay' && mode !== 'record') throw new UserError(`Неизвестный GREENPROOF_MODEL_MODE "${mode}": допустимо replay или record`);
+          if (mode && !process.env.GREENPROOF_MODEL_CASSETTE) throw new UserError('GREENPROOF_MODEL_CASSETTE не задан для режима кассеты');
+          model = createModelClient({ model: cfg.model, budgetUsd: cfg.budget.model_usd, budgetTokens: cfg.budget.model_tokens, secrets });
           const ctx = await collectContext({ dir, area, areaCfg, walk, ...(cfg.login ? { login: cfg.login } : {}) });
           truncated = ctx.truncated;
           modelCalled = true;
@@ -431,7 +439,9 @@ program
           await saveLaws(file, merged);
           laws = merged;
           const n = merged.laws.filter((l) => l.status === 'draft').length;
+          generated = true;
           console.error(`Законы: предлагаю ${n} → ${file}`);
+          console.error(`Отброшено: законов ${dropped.length}${dropped.length ? ` (${[...new Set(dropped.map((d) => d.reason))].join(', ')})` : ''}, наблюдений ${droppedObserves.length}${droppedObserves.length ? ` (${[...new Set(droppedObserves.map((d) => d.reason))].join(', ')})` : ''}`);
         } catch (e) {
           if (e instanceof ModelAuthError) throw new UserError(e.message);
           if (e instanceof ModelRefusalError || e instanceof ModelOutputError) throw new Error(`Модель: ${e.message}. Файл законов не менялся.`);
@@ -440,14 +450,14 @@ program
           degraded.push('model-budget');
           console.error(pc.yellow(e.message));
         } finally {
-          spentUsd = model.spentUsd;
+          spentUsd = model?.spentUsd ?? 0;
         }
       }
 
       const accepted = () => (laws?.laws ?? []).filter((l) => l.status === 'accepted').length;
       const drafts = () => (laws?.laws ?? []).filter((l) => l.status === 'draft').length;
       if (!partialModel) {
-        if (drafts() > 0 && process.stdin.isTTY && process.stdout.isTTY) {
+        if ((generated || accepted() === 0) && drafts() > 0 && process.stdin.isTTY && process.stderr.isTTY) {
           await waitEnter(file);
           laws = await readLaws(file, area);
         }
@@ -477,6 +487,8 @@ program
           });
         } catch (e) {
           if (!killedBy) throw e;
+        } finally {
+          mapping = false;
         }
       }
       if (killedBy) {
@@ -494,7 +506,7 @@ program
         startedAt: startedAt.toISOString(),
         finishedAt: finishedAt.toISOString(),
         durationMs: finishedAt.getTime() - startedAt.getTime(),
-        model: { id: cfg.model.id, spentUsd, budgetUsd: cfg.budget.model_usd, called: modelCalled },
+        model: { id: cfg.model.id ?? '', spentUsd, budgetUsd: cfg.budget.model_usd, called: modelCalled },
         partial: partialModel || (map?.report.partial ?? false),
         degraded,
         laws: laws?.laws ?? [],
