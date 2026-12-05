@@ -3,6 +3,7 @@ import type { Pool } from 'pg';
 import { makeRequireToken } from './auth.js';
 import type { ServiceConfig } from './config.js';
 import type { GitHubClient } from './github/app.js';
+import { registerGithubRoutes } from './routes/github.js';
 import { registerReportRoutes } from './routes/reports.js';
 import { registerRepoRoutes } from './routes/repos.js';
 import type { SecretStore } from './secrets.js';
@@ -39,6 +40,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.decorate('requireToken', makeRequireToken(deps.db));
   registerRepoRoutes(app, deps);
   registerReportRoutes(app, deps);
+  registerGithubRoutes(app, deps);
   app.get('/healthz', async () => ({ ok: true }));
   return app;
 }

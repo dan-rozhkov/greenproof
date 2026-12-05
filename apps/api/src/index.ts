@@ -7,3 +7,5 @@ export { GitHubAccessError, GitHubConfigError, GitHubRateLimitError, createGitHu
 export { verifyWebhook } from './github/webhook.js';
 export { createSecretStore, SecretDecryptError, type SecretStore } from './secrets.js';
 export { normalizeRepoName } from './routes/repos.js';
+export { enqueue, type RunRow, type RunStatus, type RunSource, type EnqueueInput } from './runs.js';
+export { linkInstallation } from './installations.js';
