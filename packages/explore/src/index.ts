@@ -7,3 +7,5 @@ export * from './draft.js';
 export * from './map.js';
 export * from './report.js';
 export * from './walk.js';
+export * from './observe.js';
+export * from './player.js';

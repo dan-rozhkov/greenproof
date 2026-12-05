@@ -30,3 +30,17 @@ export function redact<T>(value: T, secrets: string[]): T {
   const round: unknown = value === undefined ? undefined : JSON.parse(JSON.stringify(value));
   return walk(round) as T;
 }
+
+/** Только значения секретов (и их URL-кодировка и base64) → `***`; ключи и структура не меняются. */
+export function maskSecretValues<T>(value: T, secrets: string[]): T {
+  const list = variants(secrets);
+  if (list.length === 0) return value;
+  const mask = (s: string): string => list.reduce((acc, sec) => acc.split(sec).join('***'), s);
+  const walk = (v: unknown): unknown => {
+    if (typeof v === 'string') return mask(v);
+    if (Array.isArray(v)) return v.map(walk);
+    if (v !== null && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]));
+    return v;
+  };
+  return walk(value) as T;
+}
