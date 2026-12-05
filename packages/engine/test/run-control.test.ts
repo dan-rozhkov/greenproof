@@ -33,7 +33,7 @@ describe('runCommand', () => {
   it('читает junit по абсолютному пути', async () => {
     const junit = join(dir, 'abs', 'r.xml');
     await writeFile(join(dir, 'gen.sh'), `mkdir -p ${join(dir, 'abs')}; cat > ${junit} <<'X'\n${JUNIT}\nX\n`);
-    const proxy = { port: 1, caCertPath: '/x', setActive() {}, takeLog: () => [], idle: async () => {}, stop: async () => {} };
+    const proxy = { port: 1, caCertPath: '/x', setActive() {}, takeLog: () => [], suppressedAborts: () => 0, idle: async () => {}, stop: async () => {} };
     const o = await runCommand({ dir, cfg: cfg({ command: 'sh gen.sh', junit }), secretValues: [] }, proxy, 'sh gen.sh', null);
     expect(o.tests?.map((t) => t.name)).toEqual(['t1', 't2']);
   });
@@ -43,7 +43,7 @@ describe('runCommand abort', () => {
   it('прерывание до spawn: команда не запускается', async () => {
     const ac = new AbortController();
     ac.abort();
-    const proxy = { port: 1, caCertPath: '/x', setActive() {}, takeLog: () => [], idle: async () => {}, stop: async () => {} };
+    const proxy = { port: 1, caCertPath: '/x', setActive() {}, takeLog: () => [], suppressedAborts: () => 0, idle: async () => {}, stop: async () => {} };
     await expect(runCommand({ dir, cfg: cfg({ command: 'sleep 7319' }), secretValues: [], signal: ac.signal }, proxy, 'sleep 7319', null)).rejects.toThrow('aborted');
     expect(alive('sleep 7319')).toBe(false);
   });
