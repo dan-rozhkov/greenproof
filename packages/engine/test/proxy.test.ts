@@ -347,4 +347,16 @@ describe('upstream (egress) proxy', () => {
     expect(await r.text()).toBe('egress-direct6');
     expect(seen).toEqual(['GET /x']);
   });
+
+  it('refuses requests to the egress host on any other port', async () => {
+    const egress = createHttp((req, res) => res.end('egress'));
+    await new Promise<void>((r) => egress.listen(0, '127.0.0.1', r));
+    extra.push(egress);
+    await proxy!.stop();
+    // стенд на том же хосте, что egress, но на другом порту: не уходит напрямую в обход прокси
+    proxy = await startProxy({ upstream: app!.url, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')), egressProxy: `http://127.0.0.1:${(egress.address() as AddressInfo).port}` });
+    const r = await fetch(`${base()}/api/plan`, { headers: auth });
+    expect(r.status).toBe(403);
+    expect(await r.text()).not.toContain('seats');
+  });
 });

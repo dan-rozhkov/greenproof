@@ -2,7 +2,7 @@ import { connect, createServer as createTcp, type Server as TcpServer } from 'no
 import { createServer as createHttp, request as httpRequest, type Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildAllowList, DEFAULT_EGRESS_ALLOW, EgressAllowError, hostAllowed, isInternalAddress, startEgressProxy, type EgressProxy } from '../src/egress/proxy.js';
+import { apiAllowEntry, buildAllowList, DEFAULT_EGRESS_ALLOW, EgressAllowError, hostAllowed, isInternalAddress, startEgressProxy, type EgressProxy } from '../src/egress/proxy.js';
 import { parseAllowPrivate, parsePort } from '../src/egress/config.js';
 
 const closers: Array<() => Promise<void>> = [];
@@ -22,9 +22,9 @@ async function echoTcp(): Promise<number> {
   return (s.address() as AddressInfo).port;
 }
 const LOCAL = ['127.0.0.0/8', '::1/128'];
-async function start(allow: string[], allowPrivate: string[] = LOCAL): Promise<{ p: EgressProxy; logs: string[] }> {
+async function start(allow: string[], allowPrivate: string[] = LOCAL, extra: Partial<Parameters<typeof startEgressProxy>[0]> = {}): Promise<{ p: EgressProxy; logs: string[] }> {
   const logs: string[] = [];
-  const p = await startEgressProxy({ port: 0, allow, allowPrivate, log: (l) => logs.push(l) });
+  const p = await startEgressProxy({ port: 0, allow, allowPrivate, log: (l) => logs.push(l), ...extra });
   closers.push(() => p.stop());
   return { p, logs };
 }
@@ -136,7 +136,7 @@ describe('egress proxy', () => {
 
 describe('buildAllowList: repoAllow validation', () => {
   const base = { baseUrl: 'https://a.example.com', apiUrl: 'https://api.example.com' };
-  it.each([['10.0.0.1'], ['[::1]'], ['169.254.169.254:80'], ['*.com'], ['*.'], ['*'], ['x.io:0'], ['x.io:70000'], ['x.io:abc'], ['']])('rejects %j', (bad) => {
+  it.each([['10.0.0.1'], ['[::1]'], ['169.254.169.254:80'], ['*.com'], ['*.'], ['*'], ['x.io:0'], ['x.io:70000'], ['x.io:abc'], [''], ['a*.example.com'], ['*.*.example.com'], ['foo.*.com'], ['*.github.io'], ['*.co.uk'], ['*.herokuapp.com'], ['*.amazonaws.com'], ['*.vercel.app']])('rejects %j', (bad) => {
     expect(() => buildAllowList({ ...base, repoAllow: [bad] })).toThrow(EgressAllowError);
   });
   it('message is Russian and names the entry', () => {
@@ -148,11 +148,15 @@ describe('buildAllowList: repoAllow validation', () => {
 });
 
 describe('isInternalAddress', () => {
-  it.each(['127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.1.1', '169.254.169.254', '100.64.0.1', '100.127.255.255', '0.0.0.0', '0.1.2.3', '224.0.0.1', '255.255.255.255', '::1', '::', 'fc00::1', 'fd12::1', 'fe80::1', 'ff02::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1'])('%s is internal', (ip) => {
+  it.each(['127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.1.1', '169.254.169.254', '100.64.0.1', '100.127.255.255', '0.0.0.0', '0.1.2.3', '224.0.0.1', '255.255.255.255', '::1', '::', 'fc00::1', 'fd12::1', 'fe80::1', 'ff02::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1', '198.18.0.1', '198.19.255.255', '192.0.0.8', '64:ff9b::7f00:1', '64:ff9b::a00:1', '64:ff9b::127.0.0.1', '2002:7f00:1::', '2002:a9fe:a9fe::1', '::127.0.0.1', '::10.1.2.3', '::a9fe:a9fe', '240.0.0.1', '255.255.255.255'])('%s is internal', (ip) => {
     expect(isInternalAddress(ip, [])).toBe(true);
   });
-  it.each(['93.184.216.34', '8.8.8.8', '172.32.0.1', '100.128.0.1', '2606:4700::1111', '::ffff:8.8.8.8'])('%s is public', (ip) => {
+  it.each(['93.184.216.34', '8.8.8.8', '172.32.0.1', '100.128.0.1', '2606:4700::1111', '::ffff:8.8.8.8', '64:ff9b::808:808', '2002:808:808::1', '198.20.0.1', '192.0.1.1'])('%s is public', (ip) => {
     expect(isInternalAddress(ip, [])).toBe(false);
+  });
+  it('operator CIDR list also exempts unwrapped embedded addresses', () => {
+    expect(isInternalAddress('64:ff9b::a00:1', ['10.0.0.0/8'])).toBe(false);
+    expect(isInternalAddress('2002:a00:1::', ['10.0.0.0/8'])).toBe(false);
   });
   it('operator CIDR list exempts', () => {
     expect(isInternalAddress('10.1.2.3', ['10.0.0.0/8'])).toBe(false);
@@ -186,7 +190,7 @@ describe('egress proxy: SSRF and failures', () => {
     const h = await httpVia(p.port, `http://127.0.0.1:${up.port}/`);
     expect(h.status).toBe(403);
     expect(up.hits).toEqual([]);
-    expect(logs).toEqual([`egress запрещён: 127.0.0.1 (внутренний адрес)`, `egress запрещён: 127.0.0.1 (внутренний адрес)`]);
+    expect(logs).toEqual([`egress запрещён: 127.0.0.1 (внутренний адрес; разрешите через EGRESS_ALLOW_PRIVATE)`, `egress запрещён: 127.0.0.1 (внутренний адрес; разрешите через EGRESS_ALLOW_PRIVATE)`]);
   });
   it('allowed name resolving to a private address is denied', async () => {
     const up = await echoHttp();
@@ -194,7 +198,7 @@ describe('egress proxy: SSRF and failures', () => {
     const c = await connectVia(p.port, `localhost:${up.port}`);
     expect(c.status).toBe(403);
     c.sock.destroy();
-    expect(logs[0]).toBe('egress запрещён: localhost (внутренний адрес)');
+    expect(logs[0]).toBe('egress запрещён: localhost (внутренний адрес; разрешите через EGRESS_ALLOW_PRIVATE)');
   });
   it('CONNECT to a closed port: 502', async () => {
     const s = createTcp(); await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
@@ -241,5 +245,53 @@ describe('egress proxy: SSRF and failures', () => {
     expect(bad.head).toMatch(/^HTTP\/1.1 403/);
     bad.sock.destroy();
     expect(logs).toContain('egress запрещён: evil.test');
+  });
+});
+
+describe('egress proxy: round 2', () => {
+  it('client RST during a slow lookup does not crash the proxy', async () => {
+    const up = await echoHttp();
+    const { p } = await start([`slow.test:${up.port}`], LOCAL, { resolve: async () => { await new Promise((r) => setTimeout(r, 200)); return ['127.0.0.1']; } });
+    for (const mk of [(s: import('node:net').Socket) => s.write(`CONNECT slow.test:${up.port} HTTP/1.1\r\n\r\n`), (s: import('node:net').Socket) => s.write(`GET ws://slow.test:${up.port}/ HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`)]) {
+      const sock = connect(p.port, '127.0.0.1', () => { mk(sock); setTimeout(() => sock.resetAndDestroy(), 30); });
+      sock.on('error', () => {});
+    }
+    await new Promise((r) => setTimeout(r, 500));
+    const r = await httpVia(p.port, `http://slow.test:${up.port}/ok`);
+    expect(r.status).toBe(200);
+  });
+  it('proxy-originated responses carry x-greenproof-egress', async () => {
+    const { p } = await start(['allowed.test'], []);
+    const hdr = await new Promise<string | undefined>((res, rej) => {
+      httpRequest({ host: '127.0.0.1', port: p.port, path: 'http://evil.test/' }, (r) => { r.resume(); res(r.headers['x-greenproof-egress'] as string | undefined); }).on('error', rej).end();
+    });
+    expect(hdr).toBe('denied');
+    const s = createTcp(); await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+    const closed = (s.address() as AddressInfo).port; await new Promise<void>((r) => s.close(() => r()));
+    const q = await start([`127.0.0.1:${closed}`]);
+    const hdr2 = await new Promise<string | undefined>((res, rej) => {
+      httpRequest({ host: '127.0.0.1', port: q.p.port, path: `http://127.0.0.1:${closed}/` }, (r) => { r.resume(); res(r.headers['x-greenproof-egress'] as string | undefined); }).on('error', rej).end();
+    });
+    expect(hdr2).toBe('unreachable');
+  });
+  it('trusted (operator API) host is exempt from the internal-address block; tenant hosts are not', async () => {
+    const up = await echoHttp();
+    const entry = apiAllowEntry(`http://127.0.0.1:${up.port}`);
+    expect(entry).toBe(`127.0.0.1:${up.port}`);
+    const a = await start([entry], [], { trusted: [entry] });
+    expect((await httpVia(a.p.port, `http://127.0.0.1:${up.port}/`)).status).toBe(200);
+    const b = await start([entry], []);
+    expect((await httpVia(b.p.port, `http://127.0.0.1:${up.port}/`)).status).toBe(403);
+    expect(b.logs[0]).toBe(`egress запрещён: 127.0.0.1 (внутренний адрес; разрешите через EGRESS_ALLOW_PRIVATE)`);
+  });
+  it('upgrade with wss:/https: is rejected with 400', async () => {
+    const { p } = await start(['127.0.0.1']);
+    for (const t of ['wss://127.0.0.1/s', 'https://127.0.0.1/s']) {
+      const head = await new Promise<string>((resolve, reject) => {
+        const sock = connect(p.port, '127.0.0.1', () => sock.write(`GET ${t} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`));
+        sock.once('data', (d) => { sock.destroy(); resolve(String(d)); }); sock.on('error', reject);
+      });
+      expect(head).toMatch(/^HTTP\/1.1 400/);
+    }
   });
 });

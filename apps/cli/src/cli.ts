@@ -68,10 +68,12 @@ async function uploadReport(env: UploadEnv, report: Report, signal: AbortSignal,
   const { apiUrl, token, ...meta } = env;
   let res: Response;
   let text: string;
+  let agent: ProxyAgent | undefined;
   try {
     const doFetch = (egressProxy ? undiciFetch : fetch) as typeof fetch;
+    agent = egressProxy ? new ProxyAgent(egressProxy) : undefined;
     res = await doFetch(`${apiUrl}/v1/reports`, {
-      ...(egressProxy ? { dispatcher: new ProxyAgent(egressProxy) } : {}),
+      ...(agent ? { dispatcher: agent } : {}),
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
       body: JSON.stringify({ report, ...meta }),
@@ -81,8 +83,12 @@ async function uploadReport(env: UploadEnv, report: Report, signal: AbortSignal,
   } catch (e) {
     if (signal.aborted) throw e;
     const cause = (e as { cause?: { code?: string; message?: string } }).cause;
-    throw new UploadError(`Не удалось загрузить отчёт: ${apiUrl} недоступен (${cause?.code ?? cause?.message ?? (e as Error).message})`);
+    throw new UploadError(`Не удалось загрузить отчёт: ${apiUrl} недоступен${egressProxy ? ' (через egress-прокси)' : ''} (${cause?.code ?? cause?.message ?? (e as Error).message})`);
+  } finally {
+    void agent?.close();
   }
+  const egressMark = res.headers.get('x-greenproof-egress');
+  if (egressMark) throw new UploadError(`Не удалось загрузить отчёт: egress-прокси ${egressMark === 'denied' ? 'запретил доступ' : 'не смог достучаться'} к ${apiUrl}. Добавьте хост API в список egress.`);
   let data: { url?: unknown; message?: unknown } = {};
   try { data = JSON.parse(text) as typeof data; } catch { /* не JSON */ }
   if (res.status !== 201 || typeof data.url !== 'string') {
@@ -126,6 +132,8 @@ async function standAvailableViaProxy(target: { url: URL; authorization?: string
       signal: AbortSignal.timeout(10_000),
     });
     res.body.destroy();
+    // ответ самого egress-прокси (запрет/недоступность), а не стенда
+    if (res.headers['x-greenproof-egress']) return { ok: false };
     return { ok: true };
   } catch (e) {
     const err = e as { code?: string; cause?: { code?: string } };

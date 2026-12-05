@@ -95,6 +95,15 @@ export async function startProxy(opts: {
     ...(opts.insecureUpstream ? { ignoreHostHttpsErrors: true } : {}),
     beforeRequest: async (req) => {
       const { u, direct, thirdParty } = classify(req, server.port);
+      if (egress) {
+        // назначение с egress-хостом на чужом порту ушло бы мимо прокси (noProxy действует на весь хост): отказ
+        const dest = direct ? upstream : u;
+        const bare = (h: string) => h.toLowerCase().replace(/^\[|\]$/g, '');
+        if (bare(dest.hostname) === bare(egress.hostname) && (dest.port || (dest.protocol === 'https:' ? '443' : '80')) !== (egress.port || (egress.protocol === 'https:' ? '443' : '80'))) {
+          log.push({ method: req.method, host: dest.host, path: u.pathname, status: 403 });
+          return { response: { statusCode: 403, body: 'greenproof: хост egress-прокси доступен только на порту прокси' } };
+        }
+      }
       const path = u.pathname;
       const entryHost = direct ? upstream.host : u.host;
       const rule = !thirdParty && active && matchRule(active, { method: req.method, path }) ? active : null;
