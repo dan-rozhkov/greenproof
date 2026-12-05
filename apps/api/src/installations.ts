@@ -94,3 +94,56 @@ export async function linkInstallation(pool: Pool, installationId: number, tenan
     client.release();
   }
 }
+
+export type EventRepo = { ok: true; tenantId: string; repoId: string; fullName: string } | { ok: false; outcome: string };
+
+/**
+ * Находит репозиторий события (push, pull_request) по установке: проверяет, что установка известна, привязана и
+ * активна, и подхватывает безарендную строку репозитория. Исход — код для webhook_deliveries.
+ */
+export async function resolveEventRepo(db: Pool, installationId: number, fullName: string): Promise<EventRepo> {
+  const inst = (
+    await db.query<{ tenant_id: string | null; suspended_at: Date | null; deleted_at: Date | null }>(
+      'SELECT tenant_id, suspended_at, deleted_at FROM installations WHERE id = $1',
+      [installationId],
+    )
+  ).rows[0];
+  if (!inst) return { ok: false, outcome: 'unknown_installation' };
+  if (inst.deleted_at || inst.suspended_at) return { ok: false, outcome: 'installation_inactive' };
+  if (inst.tenant_id === null) return { ok: false, outcome: 'unlinked' };
+  // Только (installation_id, full_name): чужие ручные строки с тем же именем не затрагиваются.
+  const repo = (
+    await db.query<{ id: string; tenant_id: string | null; full_name: string }>('SELECT id, tenant_id, full_name FROM repos WHERE installation_id = $1 AND full_name = $2', [
+      installationId,
+      normalizeRepoName(fullName),
+    ])
+  ).rows[0];
+  if (!repo) return { ok: false, outcome: 'unknown_repo' };
+  if (repo.tenant_id === null) {
+    // Гонка link-installation и webhook: строка репозитория ещё без арендатора, а установка уже привязана.
+    try {
+      const attached = await attachInTx(db, repo, installationId, inst.tenant_id);
+      return { ok: true, tenantId: inst.tenant_id, repoId: attached.id, fullName: repo.full_name };
+    } catch (e) {
+      if (e instanceof RepoConflictError) return { ok: false, outcome: 'repo_conflict' };
+      throw e;
+    }
+  }
+  if (repo.tenant_id !== inst.tenant_id) return { ok: false, outcome: 'unknown_repo' };
+  return { ok: true, tenantId: inst.tenant_id, repoId: repo.id, fullName: repo.full_name };
+}
+
+async function attachInTx(db: Pool, repo: { id: string; full_name: string }, installationId: number, tenantId: string): Promise<{ id: string }> {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const r = await attachRepoToTenant(client, repo, installationId, tenantId);
+    await client.query('COMMIT');
+    return r;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
