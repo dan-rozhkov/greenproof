@@ -8,6 +8,7 @@ import { startSweeper } from '../src/sweeper.js';
 import { buildServer } from '../src/server.js';
 import type { SecretStore } from '../src/secrets.js';
 import { GitHubAccessError, type GitHubClient } from '../src/github/app.js';
+import { gateStubs } from './github/fake-client.js';
 import { createTestDb, type TestDb } from './helpers.js';
 
 const SHA = 'a'.repeat(40);
@@ -248,7 +249,7 @@ describe('очередь прогонов', () => {
 
     describe('POST /v1/worker/runs/:id/token', () => {
       const ghServer = (gh?: GitHubClient) => buildServer({ db: t.pool, config: loadConfig({ DATABASE_URL: 'x', GREENPROOF_WORKER_TOKEN: TOKEN }), secrets, ...(gh ? { github: gh } : {}) });
-      const okGh = (calls: number[]): GitHubClient => ({ installationToken: async (id) => { calls.push(id); return { token: 'ghs_tok', expiresAt: '2030-01-01T00:00:00Z' }; }, getFile: async () => null });
+      const okGh = (calls: number[]): GitHubClient => ({ installationToken: async (id) => { calls.push(id); return { token: 'ghs_tok', expiresAt: '2030-01-01T00:00:00Z' }; }, getFile: async () => null, ...gateStubs });
 
       it('выдаёт токен установки своей попытки', async () => {
         const calls: number[] = [];
@@ -263,7 +264,7 @@ describe('очередь прогонов', () => {
 
       it('просит у GitHub токен, живущий не меньше 30 минут', async () => {
         const seen: unknown[] = [];
-        const gh: GitHubClient = { installationToken: async (_id, o) => { seen.push(o); return { token: 'ghs_tok', expiresAt: '2030-01-01T00:00:00Z' }; }, getFile: async () => null };
+        const gh: GitHubClient = { installationToken: async (_id, o) => { seen.push(o); return { token: 'ghs_tok', expiresAt: '2030-01-01T00:00:00Z' }; }, getFile: async () => null, ...gateStubs };
         const app = ghServer(gh);
         const r = await mk();
         await post(app, '/v1/worker/claim', {});
@@ -296,7 +297,7 @@ describe('очередь прогонов', () => {
       });
 
       it('GitHubAccessError — 403 с кодом github_access_revoked и текстом; без GitHub-клиента — 503', async () => {
-        const gh: GitHubClient = { installationToken: async () => { throw GitHubAccessError.revoked('acme/app'); }, getFile: async () => null };
+        const gh: GitHubClient = { installationToken: async () => { throw GitHubAccessError.revoked('acme/app'); }, getFile: async () => null, ...gateStubs };
         const r = await mk();
         await post(ghServer(gh), '/v1/worker/claim', {});
         const res = await post(ghServer(gh), `/v1/worker/runs/${r.id}/token`, { attempt: 1 });

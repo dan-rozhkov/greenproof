@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { FinishInput } from '@greenproof/api';
 import { WorkerApiError, type ClaimResponse, type WorkerApi } from '../src/api-client.js';
 import { loadWorkerConfig } from '../src/config.js';
-import { writeEnvFile } from '../src/docker.js';
+import { buildRunnerArgs, RUNNER_SCRIPT, writeEnvFile } from '../src/docker.js';
 import { createLogBuffer, executeRun, finishWithFallback, mapStandFailure, reportLooksSuspicious } from '../src/execute.js';
 
 const RUN = '11111111-1111-4111-8111-111111111111';
@@ -147,5 +147,33 @@ describe('finishWithFallback (413)', () => {
     const api = fakeApi({ finish: async () => { n++; throw new WorkerApiError(500, 'x', 'boom'); } }).api;
     await expect(finishWithFallback(api, RUN, 1, REPORT_IN)).rejects.toThrow('boom');
     expect(n).toBe(1);
+  });
+});
+
+describe('buildRunnerArgs', () => {
+  const env = { path: '/tmp/e.env', passThrough: {}, dispose: () => {} };
+  const base = { srcDir: '/tmp/src', envFile: env, baseUrl: 'https://pr-42.preview.example.com', network: 'net', timeoutSec: 60 };
+
+  it('без targetFiles: скрипт и адрес стенда, как раньше (+ shift для «$@»)', () => {
+    const a = buildRunnerArgs(cfg, RUN, 1, base);
+    const i = a.indexOf('-c');
+    expect(a.slice(i, i + 4)).toEqual(['-c', RUNNER_SCRIPT, 'sh', 'https://pr-42.preview.example.com']);
+    expect(a.slice(i + 4)).toEqual([]);
+    expect(a.join(' ')).toContain('greenproof run /tmp/suite --out /tmp/out --json --base-url "$base" "$@"');
+  });
+
+  it('имя файла с пробелом и ведущим «-» доходит одним аргументом; в строку -c не попадает', () => {
+    const a = buildRunnerArgs(cfg, RUN, 1, { ...base, targetFiles: ['e2e/my test.spec.ts', '-weird.spec.ts', "q'uote $(x).spec.ts"] });
+    const i = a.indexOf('-c');
+    expect(a[i + 1]).toBe(RUNNER_SCRIPT);
+    expect(a[i + 1]).not.toContain('weird');
+    expect(a.slice(i + 4)).toEqual(['--target-files=e2e/my test.spec.ts', '--target-files=-weird.spec.ts', "--target-files=q'uote $(x).spec.ts"]);
+  });
+});
+
+describe('claim с target_files', () => {
+  it('ClaimResponse принимает target_files (null и массив)', () => {
+    expect(claim({ target_files: ['a.spec.ts'] }).target_files).toEqual(['a.spec.ts']);
+    expect(claim({ target_files: null }).target_files).toBeNull();
   });
 });

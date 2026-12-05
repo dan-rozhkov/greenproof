@@ -7,6 +7,8 @@ export interface ClaimResponse {
   commit_sha: string | null;
   ref: string | null;
   base_url: string | null;
+  /** Гейт: файлы тестов PR; null — весь набор. */
+  target_files?: string[] | null;
   variables: Record<string, string>;
   secrets: Record<string, string>;
   egress_allow: string[];

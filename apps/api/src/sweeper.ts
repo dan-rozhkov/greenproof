@@ -1,3 +1,4 @@
+import { expireGateChecks, settleGateChecks } from './gate.js';
 import { requeueExpired } from './runs.js';
 import { runRetention } from './retention.js';
 import { reprocessPendingDeliveries } from './routes/github.js';
@@ -25,6 +26,8 @@ export function startSweeper(deps: ServerDeps, opts: { intervalSec?: number; log
   };
   const run = async () => {
     await step('requeueExpired', () => requeueExpired(deps.db));
+    await step('settleGateChecks', () => settleGateChecks(deps, undefined, { warn: (m) => log.error(m) }));
+    await step('expireGateChecks', () => expireGateChecks(deps, { warn: (m) => log.error(m) }));
     await step('reprocessPendingDeliveries', () => reprocessPendingDeliveries(deps));
     if (Date.now() - lastRetention >= RETENTION_EVERY_MS) {
       lastRetention = Date.now();

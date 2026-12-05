@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFile } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createInterface } from 'node:readline/promises';
@@ -13,7 +14,14 @@ import {
   ReportSchema,
   corruptionRuleSchema,
   checkStand,
+  evaluateGate,
   loadConfig,
+  matchTargets,
+  needsRun,
+  parseGatePolicy,
+  resolveStandAuth,
+  type GatePolicy,
+  type GateResult,
   parseStandTarget,
   uniqueCorruptionIds,
   killAllActive,
@@ -122,13 +130,69 @@ async function uploadReport(env: UploadEnv, report: Report, signal: AbortSignal,
   return data.url;
 }
 
+
+/** git без shell; ошибка — код возврата и stderr. */
+function git(args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((res) => {
+    execFile('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1) : 0;
+      res({ code, stdout, stderr });
+    });
+  });
+}
+
+/** Файлы PR и доступ к текстам базового коммита (`git show <ref>:<path>`). */
+async function gitBase(dir: string, ref: string): Promise<{ changed: string[]; show(path: string, rel?: boolean): Promise<string | null> }> {
+  if (ref.startsWith('-')) throw new UserError(`--base-ref: недопустимое значение "${ref}"`);
+  const v = await git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], dir);
+  if (v.code !== 0) throw new UserError(`--base-ref: не найден коммит "${ref}". В CI нужен полный клон (fetch-depth: 0).`);
+  const d = await git(['diff', '--name-only', '-z', '--diff-filter=d', `${ref}...HEAD`], dir);
+  if (d.code !== 0) throw new UserError(`git diff ${ref}...HEAD не удался: ${d.stderr.trim().slice(0, 300)}. В CI нужен полный клон (fetch-depth: 0).`);
+  return {
+    changed: d.stdout.split('\0').filter((x) => x !== ''),
+    async show(path, rel = false) {
+      const r = await git(['show', `${ref}:${rel ? './' : ''}${path}`], dir);
+      return r.code === 0 ? r.stdout : null;
+    },
+  };
+}
+
+/**
+ * Политика гейта в CLI: из базового коммита; конфиг базы без блока gate — умолчания (PR не ослабляет и не включает гейт сам).
+ * Политика head — только когда базового коммита нет вовсе (`--target-files` без `--base-ref`).
+ */
+async function resolveGatePolicy(dir: string, base: { show(path: string, rel?: boolean): Promise<string | null> } | undefined, head: GatePolicy | undefined): Promise<GatePolicy> {
+  if (base) {
+    for (const f of ['greenproof.yml', 'vgate.yml']) {
+      const text = await base.show(f, true);
+      if (text === null) continue;
+      try {
+        const p = parseGatePolicy(text);
+        if (p) return p;
+      } catch (e) {
+        throw new UserError((e as Error).message);
+      }
+      break;
+    }
+    return parseGatePolicy('gate: {}\n')!;
+  }
+  if (head) return head;
+  return parseGatePolicy('gate: {}\n')!;
+}
+
+const GATE_STATUS_RU = { success: 'успех', failure: 'не пускаем', neutral: 'нейтрально' } as const;
+
+function gateText(g: GateResult): string {
+  return [pc.bold(`greenproof / test strength — ${GATE_STATUS_RU[g.conclusion]}: ${g.title}`), '', g.summaryMarkdown].join('\n');
+}
+
 const MODES = ['base_url', 'system', 'both'] as const;
 
 /** Достижимость и (если задан app.expect) подлинность стенда; egress-прокси подставляется диспетчером. */
-async function probeStand(config: Awaited<ReturnType<typeof loadConfig>>, proxy?: string): Promise<StandCheck> {
+async function probeStand(config: Awaited<ReturnType<typeof loadConfig>>, proxy?: string, standAuth?: { header: string; value: string }): Promise<StandCheck> {
   const agent = proxy ? new ProxyAgent({ uri: proxy, requestTls: { rejectUnauthorized: !config.app.insecure_tls }, proxyTls: {} }) : undefined;
   try {
-    return await checkStand(config, agent ? { dispatcher: agent } : {});
+    return await checkStand(config, { ...(agent ? { dispatcher: agent } : {}), ...(standAuth ? { standAuth } : {}) });
   } finally {
     void agent?.close();
   }
@@ -193,12 +257,26 @@ program
   .option('--keep-work', 'не удалять рабочий каталог')
   .option('--upload', 'загрузить отчёт в API (GREENPROOF_API_URL, GREENPROOF_TOKEN) и напечатать ссылку')
   .option('--json', 'печатать JSON отчёта вместо сводки')
-  .action(async (dirArg: string, o: { out: string; baseUrl?: string; mode?: string; catalog?: string; insecureTls?: boolean; keepWork?: boolean; upload?: boolean; json?: boolean }) => {
+  .option('--gate', 'гейт: оценить только новые тесты PR, код выхода 5 при failure (нужен --target-files или --base-ref)')
+  .option('--target-files <files...>', 'гонять поломки только для тестов из этих файлов (после списка не ставьте каталог набора)')
+  .option('--base-ref <ref>', 'базовый коммит PR (origin/main): файлы PR — git diff <ref>...HEAD, тексты базы — git show')
+  .action(async (dirArg: string, o: { out: string; baseUrl?: string; mode?: string; catalog?: string; insecureTls?: boolean; keepWork?: boolean; upload?: boolean; json?: boolean; gate?: boolean; targetFiles?: string[]; baseRef?: string }) => {
     const egressProxy = egressProxyEnv();
     const upload = o.upload ? uploadEnv() : undefined;
     const dir = resolve(dirArg);
     if (o.mode !== undefined && !(MODES as readonly string[]).includes(o.mode)) {
       throw new UserError(`--mode: ожидается ${MODES.join('|')}, получено "${o.mode}"`);
+    }
+    if (o.gate && o.targetFiles === undefined && o.baseRef === undefined) {
+      throw new UserError('--gate требует --target-files <файлы> или --base-ref <ref>');
+    }
+    // файлы PR и база для гейта; --target-files без --base-ref: базы нет, все тесты целевых файлов считаются новыми
+    const base = o.baseRef !== undefined ? await gitBase(dir, o.baseRef) : undefined;
+    const targetFiles = o.targetFiles ?? base?.changed;
+    if (targetFiles !== undefined && !needsRun(targetFiles) && o.gate) {
+      // до зонда стенда: нечего проверять
+      (o.json ? console.error : console.log)('PR не меняет тесты');
+      return;
     }
     let config;
     try {
@@ -215,7 +293,19 @@ program
     } catch {
       throw new UserError('Некорректный base_url');
     }
-    const probe = await probeStand(config, egressProxy);
+    let policy: GatePolicy | undefined;
+    let standAuth: { header: string; value: string } | undefined;
+    if (o.gate) policy = await resolveGatePolicy(dir, base, config.gate);
+    // stand_auth нужен и хостед-раннеру (он зовёт CLI без --gate): берём из политики гейта или из конфига head
+    const authPolicy = policy ?? config.gate;
+    if (authPolicy) {
+      try {
+        standAuth = resolveStandAuth(authPolicy);
+      } catch (e) {
+        throw new UserError((e as Error).message);
+      }
+    }
+    const probe = await probeStand(config, egressProxy, standAuth);
     if (!probe.ok) {
       if (probe.code === 'stand_mismatch') throw new UserError(probe.message);
       if (probe.tls !== undefined) {
@@ -241,9 +331,18 @@ program
     process.on('SIGINT', onInt);
     process.on('SIGTERM', onTerm);
     try {
-      const report = await runSensitivity({ dir, config, workDir, signal: ac.signal, ...(proxyPort !== undefined ? { proxyPort } : {}), ...(egressProxy ? { egressProxy } : {}) });
+      const report = await runSensitivity({ dir, config, workDir, signal: ac.signal, ...(proxyPort !== undefined ? { proxyPort } : {}), ...(egressProxy ? { egressProxy } : {}), ...(targetFiles !== undefined ? { targetFiles } : {}), ...(standAuth ? { standAuth } : {}) });
       const out = await writeReport(resolve(o.out), report);
       console.log(o.json ? JSON.stringify(report, null, 2) : summary(report, out.html));
+      if (o.gate && policy && !killedBy) {
+        const changed = targetFiles ?? [];
+        const baseSources: Record<string, string | null> = {};
+        for (const path of new Set(matchTargets(changed, report.tests).byTest.values())) baseSources[path] = base ? await base.show(path) : null;
+        const g = evaluateGate(report, policy, { changedFiles: changed, baseSources });
+        // с --json stdout остаётся чистым JSON
+        (o.json ? console.error : console.log)(gateText(g));
+        if (g.conclusion === 'failure') process.exitCode = 5;
+      }
       if (upload && !killedBy) {
         const url = await uploadReport(upload, report, ac.signal, egressProxy);
         // с --json stdout остаётся чистым JSON

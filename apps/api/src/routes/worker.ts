@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { UploadReportSchema } from '@greenproof/engine';
+import { gateIdle, settleInBackground } from '../gate.js';
 import { GitHubAccessError } from '../github/app.js';
 import { claim, finish, heartbeat, type FinishInput } from '../runs.js';
 import { createSecretStore, type SecretStore } from '../secrets.js';
@@ -23,6 +24,7 @@ const sha = (s: string) => createHash('sha256').update(s).digest();
 
 export function registerWorkerRoutes(app: FastifyInstance, deps: ServerDeps): void {
   const { db, config } = deps;
+  app.addHook('onClose', async () => { await gateIdle(); });
   let store: SecretStore | undefined = deps.secrets;
   if (!store && config.masterKey) store = createSecretStore(db, Buffer.from(config.masterKey, 'base64'));
 
@@ -51,6 +53,7 @@ export function registerWorkerRoutes(app: FastifyInstance, deps: ServerDeps): vo
       commit_sha: c.run.commitSha,
       ref: c.run.ref,
       base_url: c.baseUrl,
+      target_files: c.targetFiles,
       variables: c.variables,
       secrets: c.secrets,
       egress_allow: c.egressAllow,
@@ -112,6 +115,8 @@ export function registerWorkerRoutes(app: FastifyInstance, deps: ServerDeps): vo
       input = sanitizeForJsonb({ error: e.data.error, ...(e.data.log !== undefined ? { log: e.data.log } : {}) });
     }
     if (!(await finish(db, req.params.id, att.data, input))) return reply.code(409).send(conflict);
+    // Закрыть проверку гейта в фоне: сбой не ломает ответ воркеру (его запрос ограничен по времени), sweeper повторит.
+    settleInBackground(deps, req.params.id, { warn: (m) => req.log.warn(m) });
     return { ok: true };
   });
 }
