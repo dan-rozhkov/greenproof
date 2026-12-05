@@ -37,6 +37,7 @@ import {
   lawsPath,
   mergeDraft,
   ReplayError,
+  ResetError,
   runExplore,
   runLawMap,
   runReplay,
@@ -372,6 +373,7 @@ program
   .action(async (area: string, dirArg: string, o: { out: string; baseUrl?: string; lawsOnly?: boolean; replay?: boolean; failOn?: string; insecureTls?: boolean; json?: boolean }) => {
     if (o.failOn !== undefined && o.failOn !== 'new' && o.failOn !== 'any') throw new UserError(`Неверное значение --fail-on "${o.failOn}": допустимо new или any`);
     if (o.replay && o.lawsOnly) throw new UserError('--replay и --laws-only несовместимы');
+    if (o.failOn !== undefined && o.lawsOnly) throw new UserError('--fail-on не работает с --laws-only: проверки багов в этом режиме нет, CI прошёл бы молча');
     const failOn = o.failOn as 'new' | 'any' | undefined;
     const egressProxy = egressProxyEnv();
     const dir = resolve(dirArg);
@@ -449,6 +451,9 @@ program
     const degraded: ExploreReport['degraded'] = [];
     let partialModel = false;
     let generated = false;
+    // один клиент модели на весь прогон: бюджет общий для законов, оракула и историй
+    let sharedModel: ReturnType<typeof createModelClient> | undefined;
+    const modelClient = () => (sharedModel ??= createModelClient({ model: cfg.model, budgetUsd: cfg.budget.model_usd, budgetTokens: cfg.budget.model_tokens, budgetUsdExplicit: cfg.model_usd_explicit, secrets }));
     try {
       const walk: WalkResult | undefined = o.replay ? undefined : await walkArea({
         dir,
@@ -472,12 +477,11 @@ program
           accepted: (laws?.laws ?? []).filter((l) => l.status === 'accepted').map((l) => l.text),
           rejected: (laws?.laws ?? []).filter((l) => l.status === 'rejected').map((l) => l.text),
         };
-        let model: ReturnType<typeof createModelClient> | undefined;
         try {
           const mode = process.env.GREENPROOF_MODEL_MODE || undefined;
           if (mode !== undefined && mode !== 'replay' && mode !== 'record') throw new UserError(`Неизвестный GREENPROOF_MODEL_MODE "${mode}": допустимо replay или record`);
           if (mode && !process.env.GREENPROOF_MODEL_CASSETTE) throw new UserError('GREENPROOF_MODEL_CASSETTE не задан для режима кассеты');
-          model = createModelClient({ model: cfg.model, budgetUsd: cfg.budget.model_usd, budgetTokens: cfg.budget.model_tokens, budgetUsdExplicit: cfg.model_usd_explicit, secrets });
+          const model = modelClient();
           const ctx = await collectContext({ dir, area, areaCfg, walk: walk!, ...(cfg.login ? { login: cfg.login } : {}) });
           truncated = ctx.truncated;
           modelCalled = true;
@@ -499,10 +503,10 @@ program
           degraded.push('model-budget');
           console.error(pc.yellow(e.message));
         } finally {
-          spentUsd = model?.spentUsd ?? 0;
-          spentTokens = model?.spentTokens ?? 0;
-          costKnown = model?.costKnown ?? false;
-          warnings = [...(model?.warnings ?? [])];
+          spentUsd = sharedModel?.spentUsd ?? 0;
+          spentTokens = sharedModel?.spentTokens ?? 0;
+          costKnown = sharedModel?.costKnown ?? false;
+          warnings = [...(sharedModel?.warnings ?? [])];
           for (const w of warnings) console.error(pc.yellow(`Предупреждение: ${w}`));
         }
       }
@@ -516,6 +520,7 @@ program
         }
         if (accepted() === 0) {
           console.error(drafts() > 0 ? `Законы ждут проверки: ${file}` : `Нет законов для проверки: модель ничего не предложила (или все законы отклонены): ${file}`);
+          if (failOn) console.error(pc.red('--fail-on задан, но проверки багов не было: нет принятых законов (код 4).'));
           process.exitCode = 4;
           return;
         }
@@ -544,12 +549,16 @@ program
         let oracleReport: OracleReport | undefined;
         try {
           if (o.replay) {
-            oracleReport = await runReplay(common);
+            oracleReport = await runReplay(common).catch((e: unknown) => {
+              // как у обхода без --replay: сбой браузера или стенда — ошибка окружения (код 2) с подсказкой, а не падение
+              if (killedBy || e instanceof LoginError || e instanceof ReplayError || e instanceof ResetError) throw e;
+              throw new UserError(`Не удалось повторить истории области ${area}: ${String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 300)}. Если не установлен браузер: npx playwright install chromium`);
+            });
           } else {
             const mode = process.env.GREENPROOF_MODEL_MODE || undefined;
             if (mode !== undefined && mode !== 'replay' && mode !== 'record') throw new UserError(`Неизвестный GREENPROOF_MODEL_MODE "${mode}": допустимо replay или record`);
             if (mode && !process.env.GREENPROOF_MODEL_CASSETTE) throw new UserError('GREENPROOF_MODEL_CASSETTE не задан для режима кассеты');
-            const model = createModelClient({ model: cfg.model, budgetUsd: cfg.budget.model_usd, budgetTokens: cfg.budget.model_tokens, budgetUsdExplicit: cfg.model_usd_explicit, secrets });
+            const model = modelClient();
             const ctx = await collectContext({ dir, area, areaCfg, walk: walk!, ...(cfg.login ? { login: cfg.login } : {}) });
             oracleReport = await runExplore({ ...common, model, walk: walk!, context: ctx });
           }
@@ -560,7 +569,7 @@ program
             return;
           }
           if (e instanceof ModelAuthError) throw new UserError(e.message);
-          if (e instanceof ReplayError) throw new UserError(e.message);
+          if (e instanceof ReplayError || e instanceof ResetError) throw new UserError(e.message);
           if (e instanceof ModelRefusalError || e instanceof ModelOutputError) throw new Error(`Модель: ${e.message}`);
           throw e;
         } finally {
@@ -628,6 +637,11 @@ program
       };
       const out = await writeExploreReport(resolve(o.out), report);
       console.log(o.json ? JSON.stringify(report, null, 2) : exploreSummary(report, out.html, false));
+      if (failOn) {
+        // отчёта по багам нет (бюджет модели кончился на законах): CI не должен пройти молча
+        console.error(pc.red('--fail-on задан, но проверки багов не было: бюджет модели исчерпан до оракула.'));
+        process.exitCode = 2;
+      }
     } catch (e) {
       if (e instanceof LoginError) throw new UserError(e.message);
       if (e instanceof ExploreInterrupted) {

@@ -67,6 +67,14 @@ async function accessibleName(loc: ReturnType<Page['getByRole']>): Promise<strin
   }
 }
 
+/** Команда `reset` не отработала: стенд не вернуть в чистое состояние, прогон бессмысленен (CLI: код 2, не баг приложения). */
+export class ResetError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ResetError';
+  }
+}
+
 /**
  * Проигрывает историю: reset, новый контекст, вход, entry, шаги; после каждого шага снимает наблюдение.
  * Браузер идёт через прокси движка, поэтому `proxyLog` показывает, какие запросы реально ушли на стенд.
@@ -76,7 +84,7 @@ export async function playStory(o: PlayOptions): Promise<PlayResult> {
   const baseEnv = { ...o.env, BASE_URL: o.baseUrl };
   if (o.reset) {
     const res = await execCommand(o.reset, { cwd: o.dir, env: baseEnv, timeoutMs: o.timeoutMs, secrets: o.secrets });
-    if (res.timedOut || res.exitCode !== 0) throw new Error(`reset завершился с кодом ${res.exitCode}${res.timedOut ? ' (таймаут)' : ''}\n${res.output}`);
+    if (res.timedOut || res.exitCode !== 0) throw new ResetError(`reset завершился с кодом ${res.exitCode}${res.timedOut ? ' (таймаут)' : ''}\n${res.output}`);
   }
   let storageState: string | undefined;
   if (o.login && !('form' in o.login)) {

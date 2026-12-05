@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadConfig, stripVolatile, type GreenproofConfig } from '@greenproof/engine';
 import { loadExploreConfig, type ExploreConfig } from '../src/config.js';
-import { runExplore, runReplay, loadStories, type ExploreRunOptions } from '../src/explore.js';
+import { runExplore, runReplay, loadStories, oracleFingerprint, type ExploreRunOptions } from '../src/explore.js';
 import { findingsPath, loadFindings, saveFindings } from '../src/findings.js';
 import type { Law } from '../src/laws.js';
 import { createModelClient, type ModelClient } from '../src/model.js';
@@ -178,6 +178,56 @@ describe('explore на демо-корзине (кассета)', () => {
     // L2 был fixed, а на стенде с багом снова виден: вернулся в new
     expect(after.find((x) => x.law === 'L2')!.status).toBe('new');
   });
+
+  it('повторный explore с теми же законами и ложными тревогами не переписывает оракул', { timeout: 900_000 }, async () => {
+    const before = await readFile(oraclePath(dir, 'cart'), 'utf8');
+    const purposes: string[] = [];
+    const e = await env(dir, app);
+    const r = await runExplore(opts(e, { model: cassetteModel(e, 'oracle-cart', { spy: (req) => purposes.push((req as { purpose: string }).purpose) }) }));
+    expect(purposes.filter((p) => p.startsWith('oracle-'))).toEqual([]);
+    expect(r.oracle.reused).toBe(true);
+    expect(await readFile(oraclePath(dir, 'cart'), 'utf8')).toBe(before);
+  });
+
+  it('в --replay регрессия получает настоящий id из файла, а не F0', { timeout: 900_000 }, async () => {
+    noModelEnv();
+    const path = findingsPath(dir, 'cart');
+    const file = (await loadFindings(path, 'cart'))!;
+    const l2 = file.findings.find((x) => x.law === 'L2')!;
+    l2.status = 'fixed';
+    await saveFindings(path, file);
+    const e = await env(dir, app);
+    const r = await runReplay(opts(e));
+    const reg = r.findings.find((x) => x.replay === 'regressed');
+    expect(reg).toMatchObject({ law: 'L2', id: l2.id });
+    expect(reg!.id).not.toBe('F0');
+    expect((await loadFindings(path, 'cart'))!.findings.find((x) => x.law === 'L2')!.status).toBe('new');
+  });
+
+  it('в --replay находка обхода не становится fixed, если обход не проигрывался', { timeout: 900_000 }, async () => {
+    noModelEnv();
+    const path = findingsPath(dir, 'cart');
+    const file = (await loadFindings(path, 'cart'))!;
+    file.findings.push({ id: 'F99', law: 'L3', story: 'walk', step: 0, expected: 'не проигрывалось', actual: 'не проигрывалось', facts: [], evidence: [], status: 'new' });
+    await saveFindings(path, file);
+    const e = await env(dir, app);
+    const r = await runReplay(opts(e));
+    expect(r.fixedFindings.map((x) => x.id)).not.toContain('F99');
+    expect((await loadFindings(path, 'cart'))!.findings.find((x) => x.id === 'F99')!.status).toBe('new');
+  });
+});
+
+describe('отпечаток оракула', () => {
+  it('меняется от текста закона, observes и ложной тревоги; не зависит от порядка', () => {
+    const base = laws();
+    const fp = oracleFingerprint(base, []);
+    expect(oracleFingerprint([...base].reverse(), [])).toBe(fp);
+    expect(oracleFingerprint(base.map((l) => (l.id === 'L2' ? { ...l, text: `${l.text}!` } : l)), [])).not.toBe(fp);
+    expect(oracleFingerprint(base.map((l) => (l.id === 'L2' ? { ...l, observes: [] } : l)), [])).not.toBe(fp);
+    const fa = { law: 'L1', expected: 'a', actual: 'b', reason: 'r' };
+    expect(oracleFingerprint(base, [fa])).not.toBe(fp);
+    expect(oracleFingerprint(base, [{ ...fa, reason: 'r2' }])).not.toBe(oracleFingerprint(base, [fa]));
+  });
 });
 
 describe('explore: слепые законы, обход, бюджеты', () => {
@@ -203,7 +253,9 @@ describe('explore: слепые законы, обход, бюджеты', () =>
     const r = await runExplore(opts(e, { laws: laws(['L3']), model: cassetteModel(e, 'oracle-cart-walkbug', { spy: (req) => purposes.push((req as { purpose: string }).purpose) }) }));
     expect(purposes.filter((p) => p.startsWith('oracle-'))).toEqual(['oracle-cart-1']);
     const cassette = JSON.parse(await readFile(join(cassettes, 'oracle-cart-walkbug/oracle-cart-1.json'), 'utf8')) as { value: { source: string } };
-    expect((await readFile(oraclePath(dir, 'cart'), 'utf8')).trim()).toBe(cassette.value.source.trim());
+    const written = await readFile(oraclePath(dir, 'cart'), 'utf8');
+    expect(written.split('\n')[0]).toMatch(/^\/\/ greenproof-fingerprint: [0-9a-f]+$/);
+    expect(written.split('\n').slice(1).join('\n').trim()).toBe(cassette.value.source.trim());
     expect(r.degraded).toContain('no-reset');
     const f = r.findings.filter((x) => x.repeat === 'confirmed');
     expect(f).toHaveLength(1);

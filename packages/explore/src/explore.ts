@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -18,7 +19,7 @@ import {
 import type { Law } from './laws.js';
 import { ModelBudgetError, type ModelClient } from './model.js';
 import type { NetEntry, Observation, Step } from './observe.js';
-import { OracleError, checkStory, compileOracle, oraclePath, type AreaOracle, type Violation } from './oracle.js';
+import { OracleError, checkStory, compileOracle, oraclePath, type CompiledOracle, type Violation } from './oracle.js';
 import { OracleReportSchema, type OracleReport, type ReportFinding } from './oracle-report.js';
 import { playStory, type PlayResult, type Story } from './player.js';
 import { selfCheck, type SelfCheckRow } from './selfcheck.js';
@@ -146,7 +147,7 @@ export function walkObservations(walk: WalkResult): { steps: Step[]; observation
 interface Ctx extends ExploreRunOptions {
   workDir: string;
   startedMs: number;
-  oracle: AreaOracle<unknown>;
+  oracle: CompiledOracle;
   /** Законы, по находкам которых идёт сверка: принятые, кроме слепых по построению; окончательно зрячие определяются позже. */
   sighted: Set<string>;
   degraded: Set<OracleReport['degraded'][number]>;
@@ -248,7 +249,7 @@ async function ensureWalk(o: ExploreRunOptions): Promise<WalkResult> {
 const acceptedLaws = (laws: Law[]): Law[] => laws.filter((l) => l.status === 'accepted');
 
 /** Самопроверка на записи обхода и на исполненных частях историй: закон зрячий, если оракул заметил согласованную порчу хотя бы на одной записи. */
-function finalSelfCheck(oracle: AreaOracle<unknown>, laws: Law[], walkRows: SelfCheckRow[], recordings: { steps: Step[]; observations: Observation[] }[]): SelfCheckRow[] {
+function finalSelfCheck(oracle: CompiledOracle, laws: Law[], walkRows: SelfCheckRow[], recordings: { steps: Step[]; observations: Observation[] }[]): SelfCheckRow[] {
   const rows = new Map(walkRows.map((r) => [r.lawId, r]));
   for (const rec of recordings) {
     if (rec.observations.length === 0) continue;
@@ -296,6 +297,27 @@ const hidden = (file: FindingsFile | null, f: Finding): boolean =>
 
 const sortFindings = (a: { law: string; id: string }, b: { law: string; id: string }): number => idNum(a.law) - idNum(b.law) || idNum(a.id) - idNum(b.id) || cmp(a.id, b.id);
 
+// ---- отпечаток оракула -----------------------------------------------------
+
+const FINGERPRINT_PREFIX = '// greenproof-fingerprint: ';
+
+/** Отпечаток входа, из которого построен оракул: принятые законы (текст и observes) и ложные тревоги с причинами. */
+export function oracleFingerprint(laws: Law[], falseAlarms: { law: string; expected: string; actual: string; reason?: string }[]): string {
+  const data = {
+    laws: laws.map((l) => ({ id: l.id, text: l.text, observes: l.observes })).sort((a, b) => cmp(a.id, b.id)),
+    falseAlarms: falseAlarms.map((f) => [f.law, f.expected, f.actual, f.reason ?? '']).sort((a, b) => cmp(JSON.stringify(a), JSON.stringify(b))),
+  };
+  return createHash('sha256').update(JSON.stringify(data)).digest('hex').slice(0, 16);
+}
+
+/** Файл оракула → отпечаток из первой строки и исходник без неё (модель видит только исходник). */
+function splitFingerprint(file: string): { fingerprint?: string; source: string } {
+  const nl = file.indexOf('\n');
+  const first = nl < 0 ? file : file.slice(0, nl);
+  if (!first.startsWith(FINGERPRINT_PREFIX)) return { source: file };
+  return { fingerprint: first.slice(FINGERPRINT_PREFIX.length).trim(), source: nl < 0 ? '' : file.slice(nl + 1) };
+}
+
 // ---- runExplore ------------------------------------------------------------
 
 export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport> {
@@ -319,14 +341,17 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     const existingFindings = await loadFindings(findingsFile, o.area);
     const oracleFile = oraclePath(o.dir, o.area);
     let currentSource: string | undefined;
+    let currentFingerprint: string | undefined;
     try {
-      currentSource = await readFile(oracleFile, 'utf8');
+      ({ source: currentSource, fingerprint: currentFingerprint } = splitFingerprint(await readFile(oracleFile, 'utf8')));
     } catch {
       currentSource = undefined;
     }
     const falseAlarms = (existingFindings?.findings ?? [])
       .filter((f) => f.status === 'false_alarm')
       .map((f) => ({ law: f.law, expected: f.expected, actual: f.actual, ...(f.reason ? { reason: f.reason } : {}) }));
+
+    const fingerprint = oracleFingerprint(laws, falseAlarms);
 
     const base = (): Pick<OracleReport, 'schemaVersion' | 'kind' | 'area' | 'replay' | 'startedAt' | 'finishedAt' | 'durationMs' | 'laws' | 'context'> => {
       const finished = new Date();
@@ -363,7 +388,8 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     let attempts = 0;
     let reused = false;
     try {
-      const upToDate = currentSource !== undefined && falseAlarms.length === 0 && laws.every((l) => currentSource!.includes(`'${l.id}'`) || currentSource!.includes(`"${l.id}"`));
+      // оракул переписывается, только когда изменился его вход: законы (текст, observes) или ложные тревоги
+      const upToDate = currentSource !== undefined && currentFingerprint === fingerprint;
       if (upToDate) {
         try {
           const probe = await compileOracle(currentSource!);
@@ -397,7 +423,8 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     }
     if (!reused) {
       await mkdir(dirname(oracleFile), { recursive: true });
-      await writeFile(oracleFile, source.endsWith('\n') ? source : `${source}\n`);
+      const body = splitFingerprint(source).source;
+      await writeFile(oracleFile, `${FINGERPRINT_PREFIX}${fingerprint}\n${body.endsWith('\n') ? body : `${body}\n`}`);
     }
     const oracle = await compileOracle(source);
 
@@ -547,7 +574,7 @@ export async function runReplay(opts: ExploreRunOptions): Promise<OracleReport> 
     } catch {
       throw new ReplayError(`Нет оракула ${oraclePath(o.dir, o.area)}: сначала запустите greenproof explore ${o.area}`);
     }
-    let oracle: AreaOracle<unknown>;
+    let oracle: CompiledOracle;
     try {
       oracle = await compileOracle(source);
     } catch (e) {
@@ -632,14 +659,14 @@ export async function runReplay(opts: ExploreRunOptions): Promise<OracleReport> 
         reportFindings.push({ ...cand.finding, steps: cand.story.steps, repeat: 'confirmed', suite, replay: 'regressed' });
       }
     }
-    // починены: были new/confirmed, расхождения нет; проверяем только то, что история этого закона реально проигрывалась без сбоев
+    // починены: были new/confirmed, расхождения нет; закон был зрячим при проигрывании (`sighted`), а история этой находки (в том числе обход) реально проигрывалась без сбоев
     const fixedFindings: OracleReport['fixedFindings'] = [];
     const next: FindingsFile | null = existing ? { area: existing.area, findings: existing.findings.map((f) => ({ ...f })) } : null;
     // история с неисполненными шагами «починку» не доказывает
     const skippedIds = new Set(notExecuted.map((n) => n.id));
     const played = new Set(stories.slice(0, playedCount).map((s) => s.id).filter((id) => !skippedIds.has(id)));
     for (const f of next?.findings ?? []) {
-      if ((f.status === 'new' || f.status === 'confirmed') && !nowKeys.has(findingKey(f)) && finalSighted.has(f.law) && (f.story === 'walk' || played.has(f.story))) {
+      if ((f.status === 'new' || f.status === 'confirmed') && !nowKeys.has(findingKey(f)) && sighted.has(f.law) && finalSighted.has(f.law) && played.has(f.story)) {
         f.status = 'fixed';
         fixedFindings.push({ id: f.id, law: f.law, expected: f.expected, actual: f.actual });
       }
@@ -652,6 +679,11 @@ export async function runReplay(opts: ExploreRunOptions): Promise<OracleReport> 
       toSave = mergeFindings(toSave, o.area, regressed.map((r) => r.finding));
     }
     if (toSave && (fixedFindings.length > 0 || regressed.length > 0)) await saveFindings(findingsFile, toSave);
+    if (regressed.length > 0 && toSave) {
+      // настоящий id регрессии назначает mergeFindings (у переоткрытой находки он прежний)
+      const idByKey = new Map(toSave.findings.map((f) => [findingKey(f), f.id]));
+      for (const f of reportFindings) if (f.replay === 'regressed') f.id = idByKey.get(findingKey(f)) ?? f.id;
+    }
 
     const finished = new Date();
     return OracleReportSchema.parse({

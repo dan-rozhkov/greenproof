@@ -79,6 +79,12 @@ describe('greenproof explore', () => {
     expect((await readFile(lawsFile)).equals(before)).toBe(true);
   });
 
+  it('--fail-on с --laws-only: код 2, проверки багов нет', async () => {
+    const r = await run(['explore', 'dashboard', suite, '--base-url', app.url, '--out', join(tmp, 'o2b'), '--laws-only', '--fail-on', 'new']);
+    expect(r.code, r.stderr).toBe(2);
+    expect(r.stderr).toContain('--laws-only');
+  });
+
   it('несуществующая область: код 2 и список областей', async () => {
     const r = await run(['explore', 'nope', suite, '--base-url', app.url, '--out', join(tmp, 'o2')]);
     expect(r.code).toBe(2);
@@ -219,5 +225,44 @@ describe('greenproof explore: оракул, --replay, --fail-on', () => {
     const bad = await run(['explore', 'cart', copy, '--base-url', app.url, '--out', out, '--fail-on', 'bogus'], noModel);
     expect(bad.code).toBe(2);
     expect(bad.stderr).toContain('--fail-on');
+  });
+
+  it('--replay: нет браузера — код 2 с подсказкой, а не 1', { timeout: 300_000 }, async () => {
+    const empty = await mkdtemp(join(tmpdir(), 'gp-nobrowser-'));
+    try {
+      const r = await run(['explore', 'cart', copy, '--base-url', app.url, '--out', out, '--replay'], { ...noModel, PLAYWRIGHT_BROWSERS_PATH: empty });
+      expect(r.code, r.stderr).toBe(2);
+      expect(r.stderr).toContain('npx playwright install chromium');
+    } finally {
+      await rm(empty, { recursive: true, force: true });
+    }
+  });
+
+  it('--replay: reset завершился с ошибкой — код 2 с текстом ошибки', { timeout: 300_000 }, async () => {
+    const yml = join(copy, 'greenproof.yml');
+    const orig = await readFile(yml, 'utf8');
+    await writeFile(yml, orig.replace('reset: node ../demo-app/scripts/reset.mjs', 'reset: exit 7'));
+    try {
+      const r = await run(['explore', 'cart', copy, '--base-url', app.url, '--out', out, '--replay'], noModel);
+      expect(r.code, r.stderr).toBe(2);
+      expect(r.stderr).toContain('reset завершился с кодом 7');
+    } finally {
+      await writeFile(yml, orig);
+    }
+  });
+
+  it('нет принятых законов и задан --fail-on: код 4 с пояснением, а не тихий 0', { timeout: 300_000 }, async () => {
+    const other = await mkdtemp(join(root, 'fixtures', '.tmp-cli9-'));
+    try {
+      await cp(suite, other, { recursive: true, filter: (src) => !/[\\/](greenproof|reports|test-results|\.auth)([\\/]|$)/.test(src) });
+      const r = await run(['explore', 'dashboard', other, '--base-url', app.url, '--out', join(tmp, 'o9'), '--fail-on', 'new'], {
+        GREENPROOF_MODEL_MODE: 'replay',
+        GREENPROOF_MODEL_CASSETTE: cassette,
+      });
+      expect(r.stderr).toContain('--fail-on задан');
+      expect(r.code, r.stderr).toBe(4);
+    } finally {
+      await rm(other, { recursive: true, force: true });
+    }
   });
 });

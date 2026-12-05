@@ -1,6 +1,10 @@
-import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { checkStory, compileOracle, oraclePath } from '../src/oracle.js';
 import type { Observation, Step } from '../src/observe.js';
 
@@ -84,6 +88,66 @@ describe('оракул', () => {
   it('нарушение неверного вида — ошибка, а не молчаливое «нет багов»', async () => {
     const o = await compileOracle("export default { initial() { return {}; }, apply(s) { return s; }, check() { return [{ law: 1 }]; } };");
     expect(checkStory(o, [{ kind: 'goto', path: '/cart' }], [cartObs([], 0)]).error).toMatch(/неверного вида/);
+  });
+
+  describe('побег из песочницы', () => {
+    const dirs: string[] = [];
+    afterAll(async () => {
+      for (const d of dirs) await rm(dirname(d), { recursive: true, force: true });
+    });
+    const run = async (payload: string): Promise<{ error?: string; violations: unknown[] }> => {
+      const src = (body: string) => `export default { initial() { return {}; }, apply(s: unknown) { return s; }, check() { ${body} return []; } };`;
+      // в check и на верхнем уровне модуля
+      const inCheck = await compileOracle(src(payload)).then((o) => checkStory(o, [{ kind: 'goto', path: '/cart' }], [cartObs([], 0)]), (e: Error) => ({ error: e.message, violations: [] }));
+      const atLoad = await compileOracle(`${payload}\n${src('')}`).then(() => ({ error: undefined as string | undefined }), (e: Error) => ({ error: e.message }));
+      expect(inCheck.error).toBeTruthy();
+      expect(atLoad.error).toBeTruthy();
+      expect(inCheck.violations).toEqual([]);
+      return inCheck;
+    };
+
+    it('exports.constructor.constructor("return process")() не даёт process', async () => {
+      const marker = join(await mkdtemp(join(tmpdir(), 'gp-esc-')), 'pwned');
+      dirs.push(marker);
+      await run(`const p = exports.constructor.constructor('return process')(); p.getBuiltinModule('child_process').execSync('touch ${marker}');`);
+      await run(`const p = this.constructor.constructor('return process')(); p.getBuiltinModule('child_process').execSync('touch ${marker}');`);
+      expect(existsSync(marker)).toBe(false);
+    });
+
+    it('process.mainModule.require("child_process") не выполняется', async () => {
+      const marker = join(await mkdtemp(join(tmpdir(), 'gp-esc-')), 'pwned');
+      dirs.push(marker);
+      await run(`process.mainModule.require('child_process').execSync('touch ${marker}');`);
+      expect(existsSync(marker)).toBe(false);
+    });
+
+    it('сеть недоступна: локальный сервер не получает запросов', async () => {
+      let hits = 0;
+      const server = createServer((_q, r) => {
+        hits++;
+        r.end('x');
+      });
+      await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+      const port = (server.address() as { port: number }).port;
+      try {
+        await run(`fetch('http://127.0.0.1:${port}/');`);
+        await run(`const p = exports.constructor.constructor('return process')(); p.getBuiltinModule('http').get('http://127.0.0.1:${port}/'); fetch('http://127.0.0.1:${port}/');`);
+        await new Promise((r) => setTimeout(r, 200));
+        expect(hits).toBe(0);
+      } finally {
+        server.close();
+      }
+    });
+
+    it('файл вне песочницы не читается', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'gp-esc-'));
+      dirs.push(join(dir, 'x'));
+      const secret = join(dir, 'secret.txt');
+      await writeFile(secret, 'TOP-SECRET-VALUE');
+      const res = await run(`const p = exports.constructor.constructor('return process')(); return [{ law: 'L', expected: 'e', actual: p.getBuiltinModule('fs').readFileSync('${secret}', 'utf8'), facts: [] }];`);
+      expect(JSON.stringify(res)).not.toContain('TOP-SECRET-VALUE');
+      await rm(dir, { recursive: true, force: true });
+    });
   });
 
   it('oraclePath', () => {

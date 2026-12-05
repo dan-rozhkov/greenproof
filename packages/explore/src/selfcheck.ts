@@ -2,7 +2,7 @@ import { resolveJsonPath } from './draft.js';
 import type { Law, Observe } from './laws.js';
 import { parseObserveNet } from './laws.js';
 import { shifted } from './map.js';
-import type { AreaOracle, Violation } from './oracle.js';
+import type { CompiledOracle, Violation } from './oracle.js';
 import { checkStory } from './oracle.js';
 import type { NetEntry, Observation, Step } from './observe.js';
 
@@ -169,7 +169,7 @@ function isNew(v: Vio, baseline: Map<string, Vio[]>): boolean {
  * Законы без `observes` слепые по построению.
  */
 export function selfCheck(
-  oracle: AreaOracle<unknown>,
+  oracle: CompiledOracle,
   laws: Law[],
   story: { steps: Step[]; observations: Observation[] },
 ): SelfCheckRow[] {
