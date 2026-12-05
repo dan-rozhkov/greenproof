@@ -39,6 +39,8 @@ export interface NoiseTracker {
 
 interface Tracker {
   aborts: Map<string, number>;
+  /** Уже использованные обрывы: поздний дубль уведомления не должен глушить чужую строку. */
+  consumed: Map<string, number>;
   count: number;
 }
 interface Held {
@@ -47,6 +49,9 @@ interface Held {
 }
 const trackers = new Set<Tracker>();
 const held = new Set<Held>();
+function flushAll(): void {
+  for (const h of [...held]) h.flush();
+}
 let wrapper: typeof console.error | undefined;
 let original: typeof console.error | undefined;
 
@@ -56,9 +61,11 @@ function consumeAbort(t0: number, now: number): Tracker | undefined {
     for (const [id, at] of t.aborts) {
       if (now - at > WINDOW_MS + HOLD_MS) t.aborts.delete(id); // устарел
     }
+    for (const [id, at] of t.consumed) if (now - at > 2 * (WINDOW_MS + HOLD_MS)) t.consumed.delete(id);
     for (const [id, at] of t.aborts) {
       if (at >= t0 - WINDOW_MS && at <= t0 + HOLD_MS + WINDOW_MS) {
         t.aborts.delete(id);
+        t.consumed.set(id, now);
         return t;
       }
     }
@@ -93,16 +100,18 @@ function install(): void {
   } as typeof console.error;
   wrapper = w;
   console.error = w;
+  // таймеры unref'нуты: при выходе процесса удержанные строки печатаем синхронно
+  process.on('exit', flushAll);
 }
 
 export function installMockttpNoiseFilter(): NoiseTracker {
   install();
-  const t: Tracker = { aborts: new Map(), count: 0 };
+  const t: Tracker = { aborts: new Map(), consumed: new Map(), count: 0 };
   trackers.add(t);
   let released = false;
   return {
     noteDownstreamAbort(requestId) {
-      if (!t.aborts.has(requestId)) t.aborts.set(requestId, Date.now());
+      if (!t.aborts.has(requestId) && !t.consumed.has(requestId)) t.aborts.set(requestId, Date.now());
     },
     suppressed: () => t.count,
     release() {
@@ -110,7 +119,8 @@ export function installMockttpNoiseFilter(): NoiseTracker {
       released = true;
       trackers.delete(t);
       if (trackers.size === 0 && wrapper) {
-        for (const h of [...held]) h.flush();
+        flushAll();
+        process.off('exit', flushAll);
         // Если console.error успели заменить, чужую подмену не трогаем, а наш враппер делаем сквозным.
         if (console.error === wrapper) console.error = original!;
         wrapper = undefined;

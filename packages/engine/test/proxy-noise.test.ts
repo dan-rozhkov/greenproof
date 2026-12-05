@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createServer, request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { startProxy, type GreenproofProxy } from '../src/proxy/proxy.js';
@@ -139,6 +141,32 @@ describe('mockttp noise filter', () => {
     expect(printed(spy)).toEqual(['Failed to handle request: socket hang up']);
     await sleep(250);
     expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('поздний дубль обрыва уже обслуженного запроса не глушит чужую строку', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const t = installMockttpNoiseFilter();
+    try {
+      t.noteDownstreamAbort('a');
+      console.error('Failed to handle request:', 'socket hang up');
+      await sleep(250);
+      expect(t.suppressed()).toBe(1);
+      t.noteDownstreamAbort('a'); // abort пришёл после passthrough-abort
+      console.error('Failed to handle request:', 'socket hang up'); // чужой запрос
+      await sleep(250);
+      expect(t.suppressed()).toBe(1);
+      expect(printed(spy)).toEqual(['Failed to handle request: socket hang up']);
+    } finally {
+      t.release();
+    }
+  });
+
+  it('при выходе процесса удержанная строка печатается', () => {
+    const mod = fileURLToPath(new URL('../src/proxy/mockttp-noise.ts', import.meta.url));
+    const code = `const m = await import(${JSON.stringify(mod)}); m.installMockttpNoiseFilter(); console.error('Failed to handle request:', 'socket hang up'); process.exit(0);`;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
+    expect(r.status).toBe(0);
+    expect(r.stderr).toContain('Failed to handle request: socket hang up');
   });
 
   it('isClientAbortCall: только точный префикс и набор обрывов', () => {
