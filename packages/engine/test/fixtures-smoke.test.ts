@@ -1,10 +1,12 @@
+import { fileURLToPath } from 'node:url';
+import { loadConfig } from '../src/config.js';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 // @ts-expect-error plain ESM without types
 import { startDemoApp } from '../../../fixtures/demo-app/server.mjs';
 
 let app: { url: string; stop(): Promise<void> };
 beforeAll(async () => { app = await startDemoApp(0); });
-afterAll(async () => { await app.stop(); });
+afterAll(async () => { await app?.stop(); });
 
 test('/api/plan with token returns pro', async () => {
   const res = await fetch(`${app.url}/api/plan`, { headers: { authorization: 'Bearer demo' } });
@@ -28,4 +30,17 @@ test('login sets cookie, health ok, broken 500', async () => {
   expect(login.headers.get('set-cookie')).toContain('session=');
   expect(await (await fetch(`${app.url}/api/health`)).json()).toEqual({ ok: true });
   expect((await fetch(`${app.url}/broken`)).status).toBe(500);
+});
+
+const fixtureDir = (n: string) => fileURLToPath(new URL(`../../../fixtures/${n}`, import.meta.url));
+
+test('fixture configs load', async () => {
+  process.env.BASE_URL = 'http://127.0.0.1:1';
+  process.env.APP_ORIGIN = 'http://127.0.0.1:1';
+  const pw = await loadConfig(fixtureDir('suite-playwright'));
+  expect(pw.proxy.mode).toBe('base_url');
+  expect(pw.run.junit).toBe('reports/junit.xml');
+  const nd = await loadConfig(fixtureDir('suite-node'));
+  expect(nd.proxy.mode).toBe('system');
+  expect(nd.app.base_url_env).toBe('APP_ORIGIN');
 });

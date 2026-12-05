@@ -76,6 +76,10 @@ export function startDemoApp(port = 0) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const i = process.argv.indexOf('--port');
   const port = i > -1 ? Number(process.argv[i + 1]) : 0;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    console.error(`demo-app: invalid --port value: ${process.argv[i + 1]}`);
+    process.exit(2);
+  }
   const app = await startDemoApp(port);
   console.log(`demo-app listening on ${app.url}`);
   const bye = () => app.stop().then(() => process.exit(0));
