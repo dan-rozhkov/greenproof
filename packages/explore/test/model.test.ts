@@ -111,6 +111,16 @@ describe('боевой транспорт (подменённый client)', () =
     expect(arg.output_config.effort).toBe('high');
     expect(c.spentUsd).toBeCloseTo(0.024, 6);
   });
+  it('схема для API: без maxItems, у объектов additionalProperties:false', async () => {
+    const { create, c } = mk(() => resp({ content: [{ type: 'text', text: '{"items":[{"a":"x"}]}' }] }));
+    await c.generate({ purpose: 'p', system: 's', payload: {}, schema: z.object({ items: z.array(z.object({ a: z.string() })).max(15) }) });
+    const arg = (create.mock.calls[0] as unknown[])[0] as Record<string, any>;
+    const sch = JSON.stringify(arg.output_config.format.schema);
+    expect(sch).not.toContain('"maxItems"');
+    const s = arg.output_config.format.schema;
+    expect(s.additionalProperties).toBe(false);
+    expect(s.properties.items.items.additionalProperties).toBe(false);
+  });
   it('refusal учитывает стоимость и даёт категорию', async () => {
     const { c } = mk(() => resp({ stop_reason: 'refusal', content: [], stop_details: { category: 'cyber' } }));
     await expect(gen(c)).rejects.toThrow(/cyber/);

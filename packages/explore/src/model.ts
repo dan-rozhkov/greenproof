@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
+import { transformJSONSchema } from '@anthropic-ai/sdk/lib/transform-json-schema.js';
 import { z } from 'zod';
 import type { ExploreConfig } from './config.js';
 import { redact } from './redact.js';
@@ -58,7 +59,7 @@ export function createAnthropicTransport(client?: AnthropicLike, modelId?: strin
         system: b.system,
         messages: [{ role: 'user', content: b.user }],
         output_config: {
-          format: { type: 'json_schema', schema: z.toJSONSchema(b.schema) as Record<string, unknown> },
+          format: { type: 'json_schema', schema: transformJSONSchema(z.toJSONSchema(b.schema)) as Record<string, unknown> },
           effort: b.effort as 'low' | 'medium' | 'high' | 'xhigh' | 'max',
         },
         betas: ['server-side-fallback-2026-07-01'],
