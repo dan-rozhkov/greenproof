@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import { GitHubAccessError } from '../github/app.js';
 import { verifyWebhook } from '../github/webhook.js';
@@ -197,10 +197,13 @@ async function onInstallation(db: Pool, log: Log, p: z.infer<typeof Installation
       return ok(tenantId === null ? 'unlinked' : 'installation_created');
     }
     case 'deleted':
-      await db.query('UPDATE installations SET deleted_at = now() WHERE id = $1', [id]);
+      // Одна транзакция: без частичного состояния «установка удалена, репозитории ещё привязаны».
       // Строки арендатора хранят настройки и секреты: только отвязываем (их подхватит переустановка). Безарендные — след установки.
-      await db.query('DELETE FROM repos WHERE installation_id = $1 AND tenant_id IS NULL', [id]);
-      await db.query('UPDATE repos SET installation_id = NULL WHERE installation_id = $1', [id]);
+      await inTx(db, async (c) => {
+        await c.query('UPDATE installations SET deleted_at = now() WHERE id = $1', [id]);
+        await c.query('DELETE FROM repos WHERE installation_id = $1 AND tenant_id IS NULL', [id]);
+        await c.query('UPDATE repos SET installation_id = NULL WHERE installation_id = $1', [id]);
+      });
       return ok('installation_deleted');
     case 'suspend':
       await db.query('UPDATE installations SET suspended_at = now() WHERE id = $1', [id]);
@@ -292,6 +295,20 @@ async function attachInTx(db: Pool, repo: { id: string; full_name: string }, ins
     const r = await attachRepoToTenant(client, repo, installationId, tenantId);
     await client.query('COMMIT');
     return r;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+async function inTx(db: Pool, fn: (c: PoolClient) => Promise<void>): Promise<void> {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    await fn(client);
+    await client.query('COMMIT');
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;

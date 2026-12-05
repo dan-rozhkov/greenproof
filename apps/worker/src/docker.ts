@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -44,12 +45,12 @@ export function ensureImages(cfg: Pick<WorkerConfig, 'dockerBin' | 'runnerImage'
 
 export const names = (runId: string, attempt: number) => ({ network: `gp-${runId}-a${attempt}`, egress: `gp-egress-${runId}-a${attempt}`, runner: `gp-run-${runId}-a${attempt}` });
 
-/**
- * Метки ресурсов прогона: worker (для отображения), host и pid (по ним cleanupOrphans понимает,
- * что процесс-владелец умер, даже если GREENPROOF_WORKER_ID после перезапуска стал другим).
- */
+/** Токен этого процесса: по нему при старте отличаем собственные ресурсы от ресурсов других реплик/прошлых запусков. */
+export const INSTANCE_ID = randomUUID();
+
+/** Метки ресурсов прогона: worker (для отображения), host и instance (для cleanupOrphans). */
 export function resourceLabels(cfg: Pick<WorkerConfig, 'workerId'>): string[] {
-  return ['--label', `greenproof.worker=${cfg.workerId}`, '--label', `greenproof.host=${hostname()}`, '--label', `greenproof.pid=${process.pid}`];
+  return ['--label', `greenproof.worker=${cfg.workerId}`, '--label', `greenproof.host=${hostname()}`, '--label', `greenproof.instance=${INSTANCE_ID}`];
 }
 
 const SECURITY = ['--cap-drop', 'ALL', '--security-opt', 'no-new-privileges'];
@@ -174,43 +175,29 @@ export async function cleanupRun(cfg: Pick<WorkerConfig, 'dockerBin'>, runId: st
   await docker(cfg, ['network', 'rm', n.network]);
 }
 
-/** Жив ли процесс (kill 0: ESRCH — нет, EPERM — есть, но чужой). */
-export function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code !== 'ESRCH';
-  }
-}
-
 /**
- * При старте: убирает ресурсы gp-* этого хоста, чей процесс-владелец не работает: pid мёртв, не указан
- * или равен нашему собственному (мы только что стартовали, значит, это след предыдущего процесса с тем же pid,
- * например PID 1 в контейнере). Ресурсы живых соседей-воркеров на том же хосте не трогаем.
- * Ресурсы со старой меткой только по workerId (до введения host/pid) тоже снимаются.
+ * При старте: убирает ресурсы gp-* этого хоста, оставшиеся от других экземпляров и старше предельной длительности
+ * прогона (runTimeoutSec + 10 минут, по времени создания контейнера/сети). Моложе — не трогаем никогда: это может
+ * быть живой прогон соседней реплики (pid и workerId в контейнерах совпадают, по ним судить нельзя).
  */
-export async function cleanupOrphans(cfg: WorkerConfig, alive: (pid: number) => boolean = pidAlive): Promise<void> {
-  const fmt = '{{.ID}} {{.Label "greenproof.pid"}}';
-  const stale = (line: string): string | null => {
-    const [id, rawPid] = line.trim().split(/\s+/);
-    if (!id) return null;
-    const pid = /^\d+$/.test(rawPid ?? '') ? Number(rawPid) : null;
-    return pid === null || pid === process.pid || !alive(pid) ? id : null;
-  };
-  const lines = async (args: string[], filter: string) => (await docker(cfg, [...args, '--filter', filter, '--format', fmt])).stdout.split('\n');
-  const hostF = `label=greenproof.host=${hostname()}`;
-  const legacyF = `label=greenproof.worker=${cfg.workerId}`;
-  const ids = new Set<string>();
-  for (const l of [...(await lines(['ps', '-a'], hostF)), ...(await lines(['ps', '-a'], legacyF))]) {
-    const id = stale(l);
-    if (id) ids.add(id);
+export async function cleanupOrphans(cfg: WorkerConfig, now: number = Date.now()): Promise<void> {
+  const maxAgeMs = (cfg.runTimeoutSec + 600) * 1000;
+  const filter = `label=greenproof.host=${hostname()}`;
+  const stale = (out: string): string[] => out.split('\n').flatMap((line) => {
+    const [id, instance, created] = line.trim().split(/\s+/);
+    const t = Date.parse(created ?? '');
+    if (!id || !instance || instance === INSTANCE_ID || instance === '<no') return [];
+    return Number.isNaN(t) || now - t <= maxAgeMs ? [] : [id];
+  });
+  const ids = (await docker(cfg, ['ps', '-aq', '--filter', filter])).stdout.split('\n').filter(Boolean);
+  if (ids.length) {
+    const r = await docker(cfg, ['inspect', '--format', '{{.Id}} {{index .Config.Labels "greenproof.instance"}} {{.Created}}', ...ids]);
+    const old = stale(r.stdout);
+    if (old.length) await docker(cfg, ['rm', '-f', ...old]);
   }
-  if (ids.size) await docker(cfg, ['rm', '-f', ...ids]);
-  const nets = new Set<string>();
-  for (const l of [...(await lines(['network', 'ls'], hostF)), ...(await lines(['network', 'ls'], legacyF))]) {
-    const id = stale(l);
-    if (id) nets.add(id);
+  const nets = (await docker(cfg, ['network', 'ls', '-q', '--filter', filter])).stdout.split('\n').filter(Boolean);
+  if (nets.length) {
+    const r = await docker(cfg, ['network', 'inspect', '--format', '{{.ID}} {{index .Labels "greenproof.instance"}} {{.Created}}', ...nets]);
+    for (const id of stale(r.stdout)) await docker(cfg, ['network', 'rm', id]);
   }
-  for (const id of nets) await docker(cfg, ['network', 'rm', id]);
 }

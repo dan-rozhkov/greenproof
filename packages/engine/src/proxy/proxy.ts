@@ -209,8 +209,8 @@ export async function startProxy(opts: {
         ...(corrupted && rule ? { corruptedBy: rule.id } : {}),
         ...(contentType ? { contentType } : {}),
         ...((st?.thirdParty ?? thirdParty) ? { thirdParty: true } : {}),
-        // ответ egress-прокси (запрет/недоступность), а не стенда
-        ...(res.headers['x-greenproof-egress'] !== undefined ? { proxyGenerated: true } : {}),
+        // ответ egress-прокси (запрет/недоступность), а не стенда: только если прокси настроен
+        ...(egress && ['denied', 'unreachable'].includes(String(res.headers['x-greenproof-egress'])) ? { proxyGenerated: true } : {}),
       });
       return override;
     },

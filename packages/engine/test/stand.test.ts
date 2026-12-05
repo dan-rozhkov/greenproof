@@ -1,6 +1,7 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { Agent } from 'undici';
 import { checkStand } from '../src/stand.js';
 import type { GreenproofConfig } from '../src/config.js';
 
@@ -30,12 +31,20 @@ const cfg = (expect_?: GreenproofConfig['app']['expect']): GreenproofConfig =>
 
 describe('checkStand: редирект, запрещённый egress', () => {
   it('сообщение называет цель редиректа и подсказывает egress_allow', async () => {
-    const r = await checkStand(cfg({ path: '/to-denied' }), { baseUrl: url });
+    const r = await checkStand(cfg({ path: '/to-denied' }), { baseUrl: url, dispatcher: new Agent() });
     expect(r).toMatchObject({ ok: false, code: 'stand_unavailable' });
     const m = (r as { message: string }).message;
     expect(m).toContain(`редирект на ${url}`);
+    expect(m).toContain(`добавьте ${new URL(url).host} в egress_allow`); // host:port, пригодный как запись
     expect(m).toContain('запрещён egress-прокси');
     expect(m).toContain('egress_allow');
+  });
+});
+
+describe('checkStand: заголовок egress без egress-прокси', () => {
+  it('стенд сам прислал x-greenproof-egress — это обычный ответ стенда (mismatch, а не «недоступен»)', async () => {
+    const r = await checkStand(cfg({ path: '/denied-hop', status: 200 }), { baseUrl: url });
+    expect(r).toMatchObject({ ok: false, code: 'stand_mismatch' });
   });
 });
 

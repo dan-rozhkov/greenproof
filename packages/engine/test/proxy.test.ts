@@ -379,16 +379,33 @@ describe('upstream (egress) proxy', () => {
     expect(isStandSuspect(log, [])).toBe(true);
   });
 
-  it('ответ с x-greenproof-egress, дошедший до прокси как обычный ответ, помечается proxyGenerated', async () => {
+  it('ответ с x-greenproof-egress без egress-прокси не считается ответом прокси', async () => {
     const up = createHttp((_req, res) => { res.writeHead(403, { 'x-greenproof-egress': 'denied' }).end('egress запрещён\n'); });
     await new Promise<void>((r) => up.listen(0, '127.0.0.1', r));
     extra.push(up);
     await proxy!.stop();
     proxy = await startProxy({ upstream: `http://127.0.0.1:${(up.address() as AddressInfo).port}`, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
     expect((await fetch(`${base()}/api/plan`)).status).toBe(403);
+    // без egress-прокси заголовок принадлежит стенду: не помечаем
+    expect(proxy!.takeLog()[0]!.proxyGenerated).toBeUndefined();
+  });
+
+  it('с egress-прокси ответ с x-greenproof-egress: denied помечается proxyGenerated; чужое значение — нет', async () => {
+    let val = 'denied';
+    const up = createHttp((_req, res) => { res.writeHead(403, { 'x-greenproof-egress': val }).end('x\n'); });
+    await new Promise<void>((r) => up.listen(0, '127.0.0.1', r));
+    extra.push(up);
+    await proxy!.stop();
+    // upstream = сам egress-хост: ответ приходит напрямую (как в тесте выше), заголовок видит beforeResponse
+    const hp = `127.0.0.1:${(up.address() as AddressInfo).port}`;
+    proxy = await startProxy({ upstream: `http://${hp}`, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')), egressProxy: `http://${hp}` });
+    expect((await fetch(`${base()}/api/plan`)).status).toBe(403);
     const log = proxy!.takeLog();
     expect(log[0]).toMatchObject({ status: 403, proxyGenerated: true });
     expect(isStandSuspect(log, [{ status: 'passed' }])).toBe(true);
+    val = 'something-else';
+    await fetch(`${base()}/api/plan`);
+    expect(proxy!.takeLog()[0]!.proxyGenerated).toBeUndefined();
   });
 
   it('ответ egress-прокси с x-greenproof-egress (запрет) помечается proxyGenerated и не считается ответом стенда', async () => {

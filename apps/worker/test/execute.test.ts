@@ -131,14 +131,14 @@ describe('finishWithFallback (413)', () => {
   it('413 → повтор без журнала', async () => {
     const seen: FinishInput[] = [];
     const api = fakeApi({ finish: async (_i, _a, input) => { seen.push(input); if ('log' in input) throw new WorkerApiError(413, 'payload_too_large', 'big'); return true; } }).api;
-    expect(await finishWithFallback(api, RUN, 1, REPORT_IN)).toBe(true);
+    expect(await finishWithFallback(api, RUN, 1, REPORT_IN)).toEqual({ ok: true, sent: { report: { x: 1 } } });
     expect(seen).toHaveLength(2);
     expect(seen[1]).toEqual({ report: { x: 1 } });
   });
   it('снова 413 → завершает ошибкой report_invalid', async () => {
     const seen: FinishInput[] = [];
     const api = fakeApi({ finish: async (_i, _a, input) => { seen.push(input); if ('report' in input) throw new WorkerApiError(413, 'payload_too_large', 'big'); return true; } }).api;
-    expect(await finishWithFallback(api, RUN, 1, REPORT_IN)).toBe(true);
+    expect(await finishWithFallback(api, RUN, 1, REPORT_IN)).toEqual({ ok: true, sent: { error: { code: 'report_invalid', message: 'Отчёт слишком большой' } } });
     expect(seen).toHaveLength(3);
     expect(seen[2]).toEqual({ error: { code: 'report_invalid', message: 'Отчёт слишком большой' } });
   });

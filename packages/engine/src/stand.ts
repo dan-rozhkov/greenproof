@@ -59,7 +59,12 @@ export async function checkStand(
     const headers = target.authorization ? { authorization: target.authorization } : {};
     let current = probeUrl;
     let res = await request(current, { method: 'GET', dispatcher: opts.dispatcher ?? own!, headers, signal: AbortSignal.timeout(10_000) });
-    for (let hops = 0; expect && !(expect.status !== undefined && expect.status >= 300 && expect.status < 400) && res.statusCode >= 300 && res.statusCode < 400 && !res.headers['x-greenproof-egress']; hops++) {
+    // заголовок принадлежит egress-прокси только если он настроен (dispatcher) и значение известное: иначе это ответ стенда
+    const fromEgress = (r: { headers: Record<string, unknown> }) => {
+      const v = r.headers['x-greenproof-egress'];
+      return opts.dispatcher !== undefined && (v === 'denied' || v === 'unreachable');
+    };
+    for (let hops = 0; expect && !(expect.status !== undefined && expect.status >= 300 && expect.status < 400) && res.statusCode >= 300 && res.statusCode < 400 && !fromEgress(res); hops++) {
       const loc = res.headers.location;
       res.body.destroy();
       let next: URL | undefined;
@@ -72,10 +77,11 @@ export async function checkStand(
       res = await request(current, { method: 'GET', dispatcher: opts.dispatcher ?? own!, headers, signal: AbortSignal.timeout(10_000) });
     }
     // ответ самого egress-прокси (запрет/недоступность), а не стенда
-    if (res.headers['x-greenproof-egress']) {
+    if (fromEgress(res)) {
       res.body.destroy();
       if (current !== probeUrl && res.headers['x-greenproof-egress'] === 'denied') {
-        return { ok: false, code: 'stand_unavailable', message: `Стенд недоступен: редирект на ${current.origin} запрещён egress-прокси; добавьте хост в egress_allow.` };
+        const hostPort = `${current.hostname}:${current.port || (current.protocol === 'https:' ? '443' : '80')}`;
+        return { ok: false, code: 'stand_unavailable', message: `Стенд недоступен: редирект на ${current.origin} запрещён egress-прокси; добавьте ${current.port ? current.host : hostPort} в egress_allow.` };
       }
       return { ok: false, code: 'stand_unavailable', message: `Стенд недоступен: ${origin}` };
     }

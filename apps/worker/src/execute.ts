@@ -71,10 +71,10 @@ export function createLogBuffer(mask: (t: string) => string, limit: number): { a
  * finish с запасным планом на 413 (тело больше лимита API): повтор без журнала, и если снова 413 —
  * прогон завершается ошибкой report_invalid. Остальные ошибки пробрасываются.
  */
-export async function finishWithFallback(api: WorkerApi, runId: string, attempt: number, input: FinishInput, wlog: (l: string) => void = () => {}): Promise<boolean> {
+export async function finishWithFallback(api: WorkerApi, runId: string, attempt: number, input: FinishInput, wlog: (l: string) => void = () => {}): Promise<{ ok: boolean; sent: FinishInput }> {
   const tooBig = (e: unknown) => e instanceof WorkerApiError && e.status === 413;
   try {
-    return await api.finish(runId, attempt, input);
+    return { ok: await api.finish(runId, attempt, input), sent: input };
   } catch (e) {
     if (!tooBig(e)) throw e;
   }
@@ -82,12 +82,13 @@ export async function finishWithFallback(api: WorkerApi, runId: string, attempt:
   const { log: _log, ...noLog } = input;
   void _log;
   try {
-    return await api.finish(runId, attempt, noLog as FinishInput);
+    return { ok: await api.finish(runId, attempt, noLog as FinishInput), sent: noLog as FinishInput };
   } catch (e) {
     if (!tooBig(e)) throw e;
   }
   wlog('finish: отчёт не помещается в лимит API, завершаю прогон ошибкой report_invalid');
-  return api.finish(runId, attempt, { error: { code: 'report_invalid', message: 'Отчёт слишком большой' } });
+  const sent: FinishInput = { error: { code: 'report_invalid', message: 'Отчёт слишком большой' } };
+  return { ok: await api.finish(runId, attempt, sent), sent };
 }
 
 class Fail extends Error {
@@ -237,8 +238,8 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
       ? { error: { code: outcome.code, message: mask(outcome.message) }, log: currentLog() }
       : { report: outcome.report, log: currentLog() };
     try {
-      const ok = await finishWithFallback(api, runId, attempt, input, wlog);
-      wlog(ok ? `завершён: ${'report' in input ? 'done' : `failed (${outcome instanceof Fail ? outcome.code : ''})`}` : 'finish отклонён (409): прогон перехвачен другим воркером');
+      const { ok, sent } = await finishWithFallback(api, runId, attempt, input, wlog);
+      wlog(ok ? `завершён: ${'report' in sent ? 'done' : `failed (${sent.error.code})`}` : 'finish отклонён (409): прогон перехвачен другим воркером');
     } catch (e) {
       wlog(`finish не удался: ${errText(e)}`);
     }
