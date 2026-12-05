@@ -3,6 +3,7 @@ import { applyAction, type HeaderValue } from '../corruptions/apply.js';
 import { matchRule } from '../corruptions/match.js';
 import type { CorruptionRule } from '../corruptions/schema.js';
 import { ensureCa } from './ca.js';
+import { installMockttpNoiseFilter } from './mockttp-noise.js';
 
 export interface RequestLogEntry {
   method: string;
@@ -22,6 +23,8 @@ export interface GreenproofProxy {
   takeLog(): RequestLogEntry[];
   /** Резолвится, когда нет запросов в полёте, или по истечении timeoutMs. */
   idle(timeoutMs?: number): Promise<void>;
+  /** Сколько строк mockttp про обрыв клиента подавлено (подтверждено событием abort). */
+  suppressedAborts(): number;
   stop(): Promise<void>;
 }
 
@@ -207,9 +210,22 @@ export async function startProxy(opts: {
     });
   };
   await server.on('response', (res) => flushLeft(res.id, res.statusCode));
-  await server.on('abort', (req) => flushLeft(req.id, 0));
-
-  await server.start(opts.port);
+  const noise = installMockttpNoiseFilter();
+  try {
+    await server.on('abort', (req) => {
+      if (!req.error) noise.noteDownstreamAbort(req.id);
+      flushLeft(req.id, 0);
+    });
+    await server.on('rule-event', (ev) => {
+      if (ev.eventType === 'passthrough-abort' && (ev.eventData as { downstreamAborted?: boolean }).downstreamAborted) {
+        noise.noteDownstreamAbort(ev.requestId);
+      }
+    });
+    await server.start(opts.port);
+  } catch (e) {
+    noise.release();
+    throw e;
+  }
 
   return {
     port: server.port,
@@ -221,6 +237,7 @@ export async function startProxy(opts: {
       const end = Date.now() + timeoutMs;
       while (inflight.size > 0 && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
     },
+    suppressedAborts: () => noise.suppressed(),
     takeLog() {
       const out = log;
       log = [];
@@ -230,7 +247,11 @@ export async function startProxy(opts: {
       if (stopped) return;
       stopped = true;
       for (const done of [...pendingDelays]) done();
-      await server.stop();
+      try {
+        await server.stop();
+      } finally {
+        noise.release();
+      }
     },
   };
 }
