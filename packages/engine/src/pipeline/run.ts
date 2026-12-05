@@ -24,6 +24,8 @@ export interface RunOptions {
   proxyPort?: number;
   /** Upstream-прокси для исходящего трафика (GREENPROOF_EGRESS_PROXY; читает CLI). */
   egressProxy?: string;
+  /** Заголовок доступа к стенду (gate.stand_auth); уходит только на хост стенда. */
+  standAuth?: { header: string; value: string };
   caDir?: string;
   /** Отмена: убивает активные прогоны, останавливает прокси, бросает ошибку 'aborted'. */
   signal?: AbortSignal;
@@ -108,7 +110,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
   try {
     const caDir = opts.caDir ?? join(opts.workDir, 'ca');
     try {
-      proxies.push(await startProxy({ upstream: cfg.app.base_url, caDir, ...(cfg.app.insecure_tls ? { insecureUpstream: true } : {}), ...(opts.proxyPort !== undefined ? { port: opts.proxyPort } : {}), ...(opts.egressProxy ? { egressProxy: opts.egressProxy } : {}) }));
+      proxies.push(await startProxy({ upstream: cfg.app.base_url, caDir, ...(cfg.app.insecure_tls ? { insecureUpstream: true } : {}), ...(opts.proxyPort !== undefined ? { port: opts.proxyPort } : {}), ...(opts.egressProxy ? { egressProxy: opts.egressProxy } : {}), ...(opts.standAuth ? { standAuth: opts.standAuth } : {}) }));
     } catch (e) {
       return unavailable(`proxy-failed: ${e instanceof Error ? e.message : String(e)}`);
     }

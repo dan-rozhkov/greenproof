@@ -47,6 +47,8 @@ export async function startProxy(opts: {
    * mockttp noProxy не умеет точный host:port, поэтому исключается весь хост (любой порт), без скобок IPv6.
    */
   egressProxy?: string;
+  /** Заголовок доступа к стенду (gate.stand_auth): только в запросы к хосту стенда, не на сторонние. */
+  standAuth?: { header: string; value: string };
 }): Promise<GreenproofProxy> {
   const ca = await ensureCa(opts.caDir);
   const server = getLocal({ https: { certPath: ca.certPath, keyPath: ca.keyPath } });
@@ -116,7 +118,8 @@ export async function startProxy(opts: {
         // строкой: `//host/x` не должен разрешаться как protocol-relative URL
         result.url = upstream.origin + upstreamPrefix + u.pathname + u.search;
       }
-      if (direct || stripName) {
+      const addStandAuth = opts.standAuth !== undefined && !thirdParty;
+      if (direct || stripName || addStandAuth) {
         const headers: Record<string, HeaderValue> = {};
         for (const [k, v] of Object.entries(req.headers)) {
           if (v === undefined || k.startsWith(':')) continue;
@@ -125,6 +128,10 @@ export async function startProxy(opts: {
             continue;
           }
           headers[k] = v as HeaderValue;
+        }
+        if (addStandAuth) {
+          for (const k of Object.keys(headers)) if (k.toLowerCase() === opts.standAuth!.header.toLowerCase()) delete headers[k];
+          headers[opts.standAuth!.header] = opts.standAuth!.value;
         }
         if (direct) {
           for (const k of Object.keys(headers)) if (k.toLowerCase() === 'host') delete headers[k];

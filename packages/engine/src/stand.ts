@@ -37,7 +37,7 @@ const cut = (s: string) => (s.length > SNIPPET ? `${s.slice(0, SNIPPET)}…` : s
  */
 export async function checkStand(
   cfg: Pick<GreenproofConfig, 'app'>,
-  opts: { baseUrl?: string; dispatcher?: Dispatcher } = {},
+  opts: { baseUrl?: string; dispatcher?: Dispatcher; standAuth?: { header: string; value: string } } = {},
 ): Promise<StandCheck> {
   let target: StandTarget;
   try {
@@ -56,7 +56,9 @@ export async function checkStand(
   }
   const own = opts.dispatcher ? undefined : new Agent({ connect: { rejectUnauthorized: !cfg.app.insecure_tls } });
   try {
-    const headers = target.authorization ? { authorization: target.authorization } : {};
+    // заголовок стенда уходит только на хост стенда: редирект на другой хост не выполняется (см. цикл ниже)
+    const headers: Record<string, string> = target.authorization ? { authorization: target.authorization } : {};
+    if (opts.standAuth) headers[opts.standAuth.header] = opts.standAuth.value;
     let current = probeUrl;
     let res = await request(current, { method: 'GET', dispatcher: opts.dispatcher ?? own!, headers, signal: AbortSignal.timeout(10_000) });
     // заголовок принадлежит egress-прокси только если он настроен (dispatcher) и значение известное: иначе это ответ стенда
