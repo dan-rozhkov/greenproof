@@ -33,6 +33,21 @@ const auth = { authorization: 'Bearer demo' };
 const rule = (id: string, action: any, path = '/api/plan', method = 'GET') => ({ id, match: { method, path }, action });
 
 describe('proxy reverse mode', () => {
+  it('proxyGenerated: настоящие ответы без флага, ошибка upstream — с флагом', async () => {
+    expect((await fetch(`${base()}/api/plan`, { headers: auth })).status).toBe(200);
+    expect((await fetch(`${base()}/nope`)).status).toBe(404);
+    expect(proxy!.takeLog().map((e) => e.proxyGenerated)).toEqual([undefined, undefined]);
+    const dead = createHttp();
+    await new Promise<void>((r) => dead.listen(0, '127.0.0.1', r));
+    const port = (dead.address() as AddressInfo).port;
+    await new Promise<void>((r) => dead.close(() => r()));
+    const p2 = await startProxy({ upstream: `http://127.0.0.1:${port}`, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
+    try {
+      expect((await fetch(`http://127.0.0.1:${p2.port}/x`)).status).toBe(502);
+      expect(p2.takeLog()[0]).toMatchObject({ status: 502, proxyGenerated: true });
+    } finally { await p2.stop(); }
+  });
+
   it('serves upstream and logs', async () => {
     const r = await fetch(`${base()}/api/plan?x=1`, { headers: auth });
     expect(await r.json()).toEqual({ plan: 'pro', seats: 5 });

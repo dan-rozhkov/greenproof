@@ -59,7 +59,7 @@ export async function checkStand(
     const headers = target.authorization ? { authorization: target.authorization } : {};
     let current = probeUrl;
     let res = await request(current, { method: 'GET', dispatcher: opts.dispatcher ?? own!, headers, signal: AbortSignal.timeout(10_000) });
-    for (let hops = 0; expect && res.statusCode >= 300 && res.statusCode < 400 && !res.headers['x-greenproof-egress']; hops++) {
+    for (let hops = 0; expect && !(expect.status !== undefined && expect.status >= 300 && expect.status < 400) && res.statusCode >= 300 && res.statusCode < 400 && !res.headers['x-greenproof-egress']; hops++) {
       const loc = res.headers.location;
       res.body.destroy();
       let next: URL | undefined;

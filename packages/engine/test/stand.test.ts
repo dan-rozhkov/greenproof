@@ -57,6 +57,9 @@ describe('checkStand', () => {
   it('следует до 3 редиректов на тот же origin', async () => {
     expect(await checkStand(cfg({ path: '/r1', contains: 'ok' }), { baseUrl: url })).toEqual({ ok: true });
   });
+  it('expect.status 3xx: редирект не следуем', async () => {
+    expect(await checkStand(cfg({ path: '/r1', status: 302 }), { baseUrl: url })).toEqual({ ok: true });
+  });
   it('бесконечный редирект и уход на чужой origin → mismatch', async () => {
     expect(await checkStand(cfg({ path: '/loop' }), { baseUrl: url })).toMatchObject({ ok: false, code: 'stand_mismatch' });
     expect(await checkStand(cfg({ path: '/away' }), { baseUrl: url })).toMatchObject({ ok: false, code: 'stand_mismatch' });
