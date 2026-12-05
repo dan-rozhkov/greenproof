@@ -51,6 +51,7 @@ export function registerWorkerRoutes(app: FastifyInstance, deps: ServerDeps): vo
       commit_sha: c.run.commitSha,
       ref: c.run.ref,
       base_url: c.baseUrl,
+      target_files: c.targetFiles,
       variables: c.variables,
       secrets: c.secrets,
       egress_allow: c.egressAllow,

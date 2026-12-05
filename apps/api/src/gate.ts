@@ -1,4 +1,6 @@
-import { needsRun, parseGatePolicy, type GatePolicy } from '@greenproof/engine';
+import type { Pool } from 'pg';
+import { z } from 'zod';
+import { needsRun, parseEnvironmentFilter, parseGatePolicy, type GatePolicy } from '@greenproof/engine';
 import {
   CHECK_RUN_NAME,
   GateTooLargeError,
@@ -7,6 +9,7 @@ import {
   type CheckRunParams,
 } from './github/app.js';
 import { resolveEventRepo } from './installations.js';
+import { enqueue } from './runs.js';
 import type { PullRequestEventT } from './routes/github.js';
 import type { ServerDeps } from './server.js';
 
@@ -41,6 +44,8 @@ export async function onPullRequest(deps: ServerDeps, p: PullRequestEventT, log:
   const repoRes = await resolveEventRepo(db, p.installation.id, p.repository.full_name);
   if (!repoRes.ok) return res(repoRes.outcome);
   const pr = p.pull_request;
+  // новый коммит в PR отменяет проверки прежних коммитов (в том числе у черновика)
+  await supersede(deps, repoRes.repoId, p.number, pr.head.sha, log);
   if (pr.draft === true) return res('gate_draft');
 
   const installationId = p.installation.id;
@@ -111,13 +116,19 @@ export async function onPullRequest(deps: ServerDeps, p: PullRequestEventT, log:
     }
     throw e;
   }
-  const ins = await db.query(
+  const ins = await db.query<GateCheckRow>(
     `INSERT INTO gate_checks (tenant_id, repo_id, pr_number, head_sha, base_sha, check_run_id, state, changed_files, private, policy)
      VALUES ($1, $2, $3, $4, $5, $6, 'waiting_deploy', $7, $8, $9)
-     ON CONFLICT (repo_id, pr_number, head_sha) DO NOTHING`,
+     ON CONFLICT (repo_id, pr_number, head_sha) DO NOTHING
+     RETURNING *`,
     [ctx.tenantId, ctx.repoId, p.number, pr.head.sha, pr.base.sha, checkRunId, changed, p.repository.private, JSON.stringify(pol)],
   );
   if (ins.rowCount === 0) return res('gate_duplicate');
+  if (pol.stand === 'base_url') {
+    // стенд — общий base_url репозитория: прогон ставится сразу
+    await queueGateRun(deps, ins.rows[0]!, undefined, log);
+    return res('gate_queued', 202);
+  }
   return res('gate_waiting', 202);
 }
 
@@ -164,4 +175,154 @@ async function finishAtCreation(
     [ctx.tenantId, ctx.repoId, p.number, p.pull_request.head.sha, p.pull_request.base.sha, checkRunId, changed, p.repository.private, JSON.stringify(policy), t.conclusion],
   );
   return res(outcome);
+}
+
+export interface GateCheckRow {
+  id: string;
+  tenant_id: string;
+  repo_id: string;
+  pr_number: number;
+  head_sha: string;
+  base_sha: string;
+  check_run_id: string | null;
+  state: string;
+  run_id: string | null;
+  changed_files: string[];
+  private: boolean;
+  policy: GatePolicy;
+  conclusion: string | null;
+  created_at: Date;
+}
+
+/** Установка и имя репозитория для вызовов GitHub API по строке проверки. */
+async function repoTarget(db: Pool, repoId: string): Promise<{ installationId: number; fullName: string } | null> {
+  const r = (await db.query<{ installation_id: string | null; full_name: string }>('SELECT installation_id, full_name FROM repos WHERE id = $1', [repoId])).rows[0];
+  if (!r || r.installation_id === null) return null;
+  return { installationId: Number(r.installation_id), fullName: r.full_name };
+}
+
+/** Обновляет check run проверки; сбой GitHub не должен ломать вызывающего: пишется в журнал. */
+export async function updateCheck(deps: ServerDeps, check: Pick<GateCheckRow, 'repo_id' | 'check_run_id'>, patch: CheckRunParams, log: Log = console): Promise<void> {
+  if (check.check_run_id === null || !deps.github) return;
+  try {
+    const t = await repoTarget(deps.db, check.repo_id);
+    if (!t) return;
+    await deps.github.updateCheckRun(t.installationId, t.fullName, Number(check.check_run_id), patch);
+  } catch (e) {
+    log.warn(`гейт: не удалось обновить проверку ${check.check_run_id}: ${e instanceof Error ? e.message.slice(0, 200) : 'ошибка'}`);
+  }
+}
+
+/**
+ * Атомарно переводит ожидание в `queued` и ставит прогон (одна транзакция: дубль события не поставит второй прогон).
+ * baseUrl — URL preview-деплоя; undefined — стенд из настроек репозитория. false — ожидание уже взято.
+ */
+export async function queueGateRun(deps: ServerDeps, check: GateCheckRow, baseUrl: string | undefined, log: Log = console): Promise<boolean> {
+  const client = await deps.db.connect();
+  try {
+    await client.query('BEGIN');
+    const upd = await client.query(`UPDATE gate_checks SET state = 'queued', updated_at = now() WHERE id = $1 AND state = 'waiting_deploy' RETURNING id`, [check.id]);
+    if (upd.rowCount !== 1) {
+      await client.query('ROLLBACK');
+      return false;
+    }
+    const run = await enqueue(client, {
+      tenantId: check.tenant_id,
+      repoId: check.repo_id,
+      commitSha: check.head_sha,
+      ref: `refs/pull/${check.pr_number}/head`,
+      prNumber: check.pr_number,
+      targetFiles: check.changed_files,
+      ...(baseUrl !== undefined ? { baseUrlOverride: baseUrl } : {}),
+    });
+    await client.query('UPDATE gate_checks SET run_id = $2 WHERE id = $1', [check.id, run!.id]);
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw e;
+  } finally {
+    client.release();
+  }
+  await updateCheck(deps, check, { status: 'in_progress', output: { title: 'Идёт проверка тестов PR', summary: 'Поломки гоняются только для тестов, которые изменил этот PR.' } }, log);
+  return true;
+}
+
+export const DeploymentStatusEvent = z.object({
+  deployment_status: z.object({ state: z.string(), environment_url: z.string().nullish() }),
+  deployment: z.object({ sha: z.string().min(1), environment: z.string().default('') }),
+  repository: z.object({ full_name: z.string().min(1) }),
+  installation: z.object({ id: z.number().int() }).optional(),
+});
+export type DeploymentStatusEventT = z.infer<typeof DeploymentStatusEvent>;
+
+/** Webhook `deployment_status`: успешный preview-деплой ожидающего sha ставит прогон гейта. */
+export async function onDeploymentStatus(deps: ServerDeps, p: DeploymentStatusEventT, log: Log = console): Promise<GateResultOutcome> {
+  if (p.deployment_status.state !== 'success') return res('gate_ignored');
+  const url = p.deployment_status.environment_url;
+  if (!url || !p.installation) return res('gate_ignored');
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return res('gate_ignored');
+  } catch {
+    return res('gate_ignored');
+  }
+  const repoRes = await resolveEventRepo(deps.db, p.installation.id, p.repository.full_name);
+  if (!repoRes.ok) return res(repoRes.outcome);
+  const rows = (
+    await deps.db.query<GateCheckRow>(`SELECT * FROM gate_checks WHERE repo_id = $1 AND head_sha = $2 AND state = 'waiting_deploy'`, [repoRes.repoId, p.deployment.sha])
+  ).rows;
+  let queued = false;
+  for (const check of rows) {
+    if (check.policy.stand !== 'deployment') continue;
+    if (!parseEnvironmentFilter(check.policy.environment)(p.deployment.environment)) continue;
+    if (await queueGateRun(deps, check, url, log)) queued = true;
+  }
+  return queued ? res('gate_queued', 202) : res('gate_ignored');
+}
+
+/**
+ * Новый коммит в PR: прежние проверки (ждут деплой, в очереди или идут) → `superseded`, check → neutral «устарело»,
+ * их прогоны → failed/superseded (воркер получит 409 на heartbeat/finish, результат отбрасывается).
+ */
+export async function supersede(deps: ServerDeps, repoId: string, prNumber: number, keepSha: string, log: Log = console): Promise<number> {
+  const old = (
+    await deps.db.query<GateCheckRow>(
+      `UPDATE gate_checks SET state = 'superseded', conclusion = 'neutral', updated_at = now()
+       WHERE repo_id = $1 AND pr_number = $2 AND head_sha <> $3 AND state IN ('waiting_deploy', 'queued', 'running')
+       RETURNING *`,
+      [repoId, prNumber, keepSha],
+    )
+  ).rows;
+  for (const c of old) {
+    if (c.run_id) {
+      await deps.db.query(
+        `UPDATE runs SET status = 'failed', error_code = 'superseded', error_message = 'Устарело: в PR появился новый коммит',
+           lease_until = NULL, finished_at = now()
+         WHERE id = $1 AND status IN ('queued', 'running')`,
+        [c.run_id],
+      );
+    }
+    await updateCheck(deps, c, { status: 'completed', conclusion: 'neutral', output: { title: 'Устарело: есть новый коммит', summary: 'В PR появился новый коммит, результат для этого коммита не нужен.' } }, log);
+  }
+  return old.length;
+}
+
+/** Ожидания старше `wait_minutes` → `expired`, check → neutral «нет preview-деплоя за N минут». Возвращает число закрытых. */
+export async function expireGateChecks(deps: ServerDeps, log: Log = console): Promise<number> {
+  const expired = (
+    await deps.db.query<GateCheckRow>(
+      `UPDATE gate_checks SET state = 'expired', conclusion = 'neutral', updated_at = now()
+       WHERE state = 'waiting_deploy' AND created_at + ((policy->>'wait_minutes')::numeric * interval '1 minute') < now()
+       RETURNING *`,
+    )
+  ).rows;
+  for (const c of expired) {
+    const n = c.policy.wait_minutes;
+    await updateCheck(deps, c, {
+      status: 'completed',
+      conclusion: 'neutral',
+      output: { title: `Нет preview-деплоя за ${n} минут`, summary: `За ${n} минут не пришёл успешный деплой коммита ${c.head_sha.slice(0, 7)}. Проверьте, что preview публикует GitHub Deployments, или задайте gate.stand: base_url.` },
+    }, log);
+  }
+  return expired.length;
 }

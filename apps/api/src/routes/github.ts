@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { GitHubAccessError } from '../github/app.js';
 import { verifyWebhook } from '../github/webhook.js';
 import { parseGatePolicy } from '@greenproof/engine';
-import { onPullRequest, readConfig } from '../gate.js';
+import { DeploymentStatusEvent, onDeploymentStatus, onPullRequest, readConfig } from '../gate.js';
 import { resolveEventRepo, upsertInstallationRepo } from '../installations.js';
 import { enqueue } from '../runs.js';
 import type { ServerDeps } from '../server.js';
@@ -188,6 +188,10 @@ async function handle(deps: ServerDeps, log: Log, event: string, delivery: strin
     case 'pull_request': {
       const p = PullRequestEvent.safeParse(payload);
       return p.success ? onPullRequest(deps, p.data, log) : ok('invalid_payload');
+    }
+    case 'deployment_status': {
+      const p = DeploymentStatusEvent.safeParse(payload);
+      return p.success ? onDeploymentStatus(deps, p.data, log) : ok('invalid_payload');
     }
     default:
       return ok('ignored');
