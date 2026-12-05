@@ -2,6 +2,8 @@ import { readFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
+import { gateSchema, type GatePolicy } from './gate/policy.js';
+import { secretEnvName } from './secrets.js';
 import { corruptionRuleSchema, uniqueCorruptionIds, type CorruptionRule } from './corruptions/schema.js';
 
 export interface StandExpect { path: string; status?: number; contains?: string }
@@ -16,6 +18,7 @@ export interface GreenproofConfig {
   webhook?: string;
   /** Сырой блок explore: схему и значения по умолчанию задаёт пакет @greenproof/explore. */
   explore?: unknown;
+  gate?: GatePolicy;
 }
 
 const scalar = z.union([z.string(), z.number(), z.boolean()]).transform(String);
@@ -54,6 +57,7 @@ const schema = z.object({
   proxy: z.object({ mode: z.enum(['base_url', 'system', 'both']).default('both') }).strict().default({ mode: 'both' }),
   webhook: z.string().optional(),
   explore: z.unknown().optional(),
+  gate: gateSchema.optional(),
 }).strict();
 
 function substituteUrl(field: string, template: string): string {
@@ -74,9 +78,7 @@ function substituteUrl(field: string, template: string): string {
   return value;
 }
 
-export function secretEnvName(name: string): string {
-  return `GREENPROOF_SECRET_${name.toUpperCase().replace(/[^A-Za-z0-9_]/g, '_')}`;
-}
+export { secretEnvName };
 
 async function readFirst(dir: string): Promise<string> {
   for (const f of ['greenproof.yml', 'vgate.yml']) {
