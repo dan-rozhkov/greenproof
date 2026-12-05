@@ -34,6 +34,36 @@ describe('execCommand', () => {
     expect(big.output.length).toBe(200 * 1024);
   });
 
+  it('не ждёт фоновый процесс, держащий пайпы, и убивает его', async () => {
+    const t0 = Date.now();
+    const r = await execCommand("sh -c 'sleep 7312 & echo done'", { cwd: process.cwd(), env: {}, timeoutMs: 30000, secrets: [] });
+    expect(r.exitCode).toBe(0);
+    expect(r.timedOut).toBe(false);
+    expect(r.output).toContain('done');
+    expect(Date.now() - t0).toBeLessThan(4000);
+    await new Promise((res) => setTimeout(res, 200));
+    expect(alive('sleep 7312')).toBe(false);
+  });
+
+  it('не наследует process.env целиком', async () => {
+    process.env.GP_SENTINEL_SECRET = 'leak';
+    try {
+      const r = await execCommand('echo "[$GP_SENTINEL_SECRET][$X][$PATH]"', { cwd: process.cwd(), env: { X: 'y' }, timeoutMs: 10000, secrets: [] });
+      expect(r.output).toContain('[][y][');
+      expect(r.output).not.toContain('[][y][]');
+    } finally {
+      delete process.env.GP_SENTINEL_SECRET;
+    }
+  });
+
+  it('не оставляет обрезок секрета на границе обрезки', async () => {
+    const secret = 'S'.repeat(50);
+    const cmd = `printf 'a%.0s' $(seq 1 ${200 * 1024 - 20}); printf '${secret}'; printf 'b%.0s' $(seq 1 20)`;
+    const r = await execCommand(cmd, { cwd: process.cwd(), env: {}, timeoutMs: 20000, secrets: [secret] });
+    expect(r.output).not.toContain('SSS');
+    expect(r.output.length).toBeLessThanOrEqual(200 * 1024);
+  });
+
   it('возвращает код выхода', async () => {
     const r = await execCommand('exit 3', { cwd: process.cwd(), env: {}, timeoutMs: 10000, secrets: [] });
     expect(r.exitCode).toBe(3);
@@ -50,6 +80,17 @@ const cfg = (mode: 'base_url' | 'system' | 'both'): GreenproofConfig => ({
 const proxy = { port: 4321, caCertPath: '/tmp/ca.pem' };
 
 describe('buildEnv', () => {
+  it('служебные ключи сильнее cfg.env и secrets', () => {
+    const c = cfg('base_url');
+    c.env = { APP_ORIGIN: 'http://evil', GREENPROOF_BASE_URL: 'x', TOKEN: 'abc' };
+    const e = buildEnv(c, proxy, { APP_ORIGIN: 'http://evil2' });
+    expect(e.APP_ORIGIN).toBe('http://127.0.0.1:4321');
+    expect(e.GREENPROOF_BASE_URL).toBe('http://127.0.0.1:4321');
+    expect(e.TOKEN).toBe('abc');
+    const s = cfg('system');
+    s.env = { HTTP_PROXY: 'http://evil' };
+    expect(buildEnv(s, proxy, {}).HTTP_PROXY).toBe('http://127.0.0.1:4321');
+  });
   it('base_url', () => {
     const e = buildEnv(cfg('base_url'), proxy, {});
     expect(e.APP_ORIGIN).toBe('http://127.0.0.1:4321');
@@ -64,6 +105,7 @@ describe('buildEnv', () => {
     expect(e.GREENPROOF_BASE_URL).toBeUndefined();
     for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'GREENPROOF_PROXY']) expect(e[k]).toBe('http://127.0.0.1:4321');
     expect(e.NO_PROXY).toBe('');
+    expect(e.no_proxy).toBe('');
     expect(e.NODE_USE_ENV_PROXY).toBe('1');
     for (const k of ['NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE']) expect(e[k]).toBe('/tmp/ca.pem');
     expect(e.GREENPROOF_UPSTREAM).toBe('http://app.test');
@@ -99,9 +141,14 @@ describe('renderSingleCommand', () => {
     expect(new RegExp(grep).test('chromium f.spec.ts grp inner t')).toBe(true);
     expect(new RegExp(grep).test('chromium f.spec.ts grp xinner t')).toBe(false);
   });
+  it('{grep} допускает хвостовые теги Playwright', () => {
+    const grep = sh(renderSingleCommand('{grep}', tc('shows pro plan')));
+    expect(new RegExp(grep).test('chromium d.spec.ts shows pro plan @smoke @slow')).toBe(true);
+  });
   it('defaultSingleTemplate', () => {
     expect(defaultSingleTemplate('npx playwright test --reporter=junit')).toBe('npx playwright test --reporter=junit {file} -g {grep}');
-    expect(defaultSingleTemplate('node --test tests/')).toBe('node --test tests/ --test-name-pattern {grep}');
+    expect(defaultSingleTemplate('node --test tests/')).toBe('node --test --test-name-pattern {grep} tests/');
+    expect(defaultSingleTemplate('mkdir -p r && node --test --test-reporter=junit tests/')).toBe('mkdir -p r && node --test --test-name-pattern {grep} --test-reporter=junit tests/');
     expect(defaultSingleTemplate('pytest')).toBeUndefined();
   });
 });

@@ -12,19 +12,20 @@ export function buildEnv(
 ): Record<string, string> {
   const addr = `http://127.0.0.1:${proxy.port}`;
   const mode = cfg.proxy.mode;
-  const env: Record<string, string> = {};
+  const forced: Record<string, string> = {};
   if (mode === 'base_url' || mode === 'both') {
-    env[cfg.app.base_url_env] = addr;
-    env.GREENPROOF_BASE_URL = addr;
-  } else {
-    env[cfg.app.base_url_env] = cfg.app.base_url;
+    forced[cfg.app.base_url_env] = addr;
+    forced.GREENPROOF_BASE_URL = addr;
   }
   if (mode === 'system' || mode === 'both') {
-    for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'GREENPROOF_PROXY']) env[k] = addr;
-    env.NO_PROXY = '';
-    env.NODE_USE_ENV_PROXY = '1';
-    for (const k of ['NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE']) env[k] = proxy.caCertPath;
-    env.GREENPROOF_UPSTREAM = cfg.app.base_url;
+    for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'GREENPROOF_PROXY']) forced[k] = addr;
+    forced.NO_PROXY = '';
+    forced.no_proxy = '';
+    forced.NODE_USE_ENV_PROXY = '1';
+    for (const k of ['NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE']) forced[k] = proxy.caCertPath;
+    forced.GREENPROOF_UPSTREAM = cfg.app.base_url;
   }
-  return { ...env, ...secrets, ...cfg.env };
+  const base = mode === 'system' ? { [cfg.app.base_url_env]: cfg.app.base_url } : {};
+  // служебные ключи применяются последними: cfg.env и secrets не могут обойти прокси
+  return { ...base, ...secrets, ...cfg.env, ...forced };
 }

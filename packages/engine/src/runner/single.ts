@@ -16,7 +16,10 @@ function escapeRegex(s: string): string {
  * Итог: `(?:^| )` + имя + `$` — начало либо граница слова-части, конец жёсткий.
  */
 export function grepPattern(name: string): string {
-  return `(?:^| )${escapeRegex(name).split(' › ').join('(?: › | )')}$`;
+  // Хвостовые теги Playwright (`@smoke`) добавляются к заголовку после названия.
+  // Остаточное перекрытие (тесты-суффиксы, регистр) снимается в Task 5: читаем результат
+  // целевого теста по его id из junit одиночного прогона, а не доверяем счёту совпадений.
+  return `(?:^| )${escapeRegex(name).split(' › ').join('(?: › | )')}(?: @\\S+)*$`;
 }
 
 export function renderSingleCommand(template: string, t: TestCase): string {
@@ -29,6 +32,6 @@ export function renderSingleCommand(template: string, t: TestCase): string {
 
 export function defaultSingleTemplate(command: string): string | undefined {
   if (command.includes('playwright test')) return `${command} {file} -g {grep}`;
-  if (command.includes('node --test')) return `${command} --test-name-pattern {grep}`;
+  if (/node --test(?![\w-])/.test(command)) return command.replace(/node --test(?![\w-])/, 'node --test --test-name-pattern {grep}');
   return undefined;
 }
