@@ -18,6 +18,13 @@ function mask(text: string, secrets: string[]): string {
   return out;
 }
 
+const active = new Set<number>();
+
+/** Убивает все ещё работающие группы процессов, запущенные через execCommand. */
+export function killAllActive(): void {
+  for (const pid of active) killGroup(pid, 'SIGKILL');
+}
+
 function killGroup(pid: number, signal: NodeJS.Signals): void {
   try {
     process.kill(-pid, signal);
@@ -43,6 +50,8 @@ export function execCommand(
     let raw = '';
     let timedOut = false;
     let done = false;
+    let exited = false;
+    if (child.pid !== undefined) active.add(child.pid);
     let exitCode: number | null = null;
     const timers: NodeJS.Timeout[] = [];
     const push = (d: StringDecoder) => (b: Buffer) => {
@@ -55,6 +64,7 @@ export function execCommand(
     const finish = (code: number | null, extra = '') => {
       if (done) return;
       done = true;
+      if (child.pid !== undefined) active.delete(child.pid);
       timers.forEach(clearTimeout);
       if (child.pid !== undefined) killGroup(child.pid, 'SIGKILL'); // добить потомков, оставшихся после выхода
       // маскируем с запасом по длине секрета: обрезок на границе остаётся в запасе и отбрасывается
@@ -66,6 +76,7 @@ export function execCommand(
 
     timers.push(
       setTimeout(() => {
+        if (exited || done) return; // процесс уже вышел: таймаут не наш
         timedOut = true;
         if (child.pid === undefined) return;
         killGroup(child.pid, 'SIGTERM');
@@ -77,6 +88,7 @@ export function execCommand(
     child.on('error', (e) => finish(null, `\n${e.message}`));
     child.on('exit', (code) => {
       exitCode = code;
+      exited = true;
       timers.push(setTimeout(() => finish(code), DRAIN_MS)); // фоновые процессы могут держать пайпы
     });
     child.on('close', (code) => finish(code));

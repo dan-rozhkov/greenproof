@@ -48,6 +48,15 @@ describe('proxy reverse mode', () => {
     expect(await readFile(proxy!.caCertPath, 'utf8')).toContain('BEGIN CERTIFICATE');
   });
 
+  it('//path не превращается в protocol-relative URL и остаётся на upstream', async () => {
+    const r = await fetch(`${base()}//api/plan`, { headers: auth });
+    expect(r.status).not.toBe(502);
+    const log = proxy!.takeLog();
+    expect(log).toHaveLength(1);
+    expect(log[0]!.host).toBe(new URL(app!.url).host);
+    expect(log[0]!.status).toBe(r.status);
+  });
+
   it('fail rule gives 500 and corruptedBy', async () => {
     proxy!.setActive(rule('api-500', { fail: 500 }));
     const r = await fetch(`${base()}/api/plan`, { headers: auth });

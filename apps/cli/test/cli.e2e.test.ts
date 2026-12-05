@@ -1,10 +1,12 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
+import { createServer as createHttps } from 'node:https';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { generateCACertificate } from 'mockttp';
 import { ReportSchema } from '@greenproof/engine';
 // @ts-expect-error plain ESM without types
 import { startDemoApp } from '../../../fixtures/demo-app/server.mjs';
@@ -123,5 +125,71 @@ describe('greenproof CLI', () => {
     } finally {
       await new Promise((res) => srv.close(res));
     }
+  });
+
+  it('stand unreachable: URL in message has no userinfo, query or hash', async () => {
+    const r = await run(['run', suite, '--base-url', 'http://usr:pa%24s@127.0.0.1:1/p?token=abc#frag', '--out', join(tmp, 'out-safe')]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('Стенд недоступен: http://127.0.0.1:1.');
+    for (const leak of ['usr', 'pa%24s', 'token', 'abc', 'frag']) expect(r.stderr).not.toContain(leak);
+  });
+
+  it('malformed percent-encoding in userinfo: Некорректный base_url', async () => {
+    const r = await run(['run', suite, '--base-url', 'http://u:%E0%A4%A@127.0.0.1:1', '--out', join(tmp, 'out-pct')]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('Некорректный base_url');
+    expect(r.stderr).not.toContain('Стенд недоступен');
+  });
+
+  it('catalog with duplicate ids: exit 2 naming the id', async () => {
+    const dup = join(tmp, 'dup.yml');
+    const one = '- id: same-id\n  match: { method: GET, path: /api/plan }\n  action: { fail: 500 }\n';
+    await writeFile(dup, one + one);
+    const r = await run(['run', suite, '--base-url', app.url, '--catalog', dup, '--out', join(tmp, 'out-dup')]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('same-id');
+  });
+
+  it('self-signed HTTPS stand: exit 2 with TLS hint; --insecure-tls passes the probe', { timeout: 120_000 }, async () => {
+    const ca = await generateCACertificate();
+    const srv = createHttps({ key: ca.key, cert: ca.cert }, (_q, s) => s.end('ok'));
+    await new Promise<void>((res) => srv.listen(0, '127.0.0.1', res));
+    const url = `https://127.0.0.1:${(srv.address() as { port: number }).port}`;
+    const dir = await mkdtemp(join(tmp, 'tls-suite-'));
+    await writeFile(join(dir, 'greenproof.yml'), `app:\n  base_url: ${url}\nrun:\n  command: "true"\n`);
+    try {
+      const bad = await run(['run', dir, '--out', join(tmp, 'out-tls')]);
+      expect(bad.code).toBe(2);
+      expect(bad.stderr).toMatch(/Сертификат стенда не принят: \S+\. Если это тестовый стенд, добавьте --insecure-tls/);
+      expect(bad.stderr).not.toContain('Стенд недоступен');
+      const ok = await run(['run', dir, '--insecure-tls', '--out', join(tmp, 'out-tls2')]);
+      expect(ok.stderr).not.toContain('Сертификат');
+      expect(ok.stderr).not.toContain('Стенд недоступен');
+      expect(ok.code, ok.stderr).toBe(0);
+    } finally {
+      await new Promise((res) => srv.close(res));
+    }
+  });
+
+  it('SIGINT: exit 130, child process group killed, workDir removed', { timeout: 60_000 }, async () => {
+    const dir = await mkdtemp(join(tmp, 'sig-suite-'));
+    const tmpRoot = await mkdtemp(join(tmp, 'sig-tmp-'));
+    await writeFile(join(dir, 'greenproof.yml'), `app:\n  base_url: ${app.url}\nrun:\n  command: sleep 7316\n`);
+    const child = spawn('node', [cli, 'run', dir, '--out', join(tmp, 'out-sig')], { env: { ...process.env, TMPDIR: tmpRoot }, stdio: 'ignore' });
+    const exit = new Promise<number | null>((res) => child.on('exit', (c) => res(c)));
+    const pgrep = () => {
+      try {
+        return execFileSync('pgrep', ['-f', 'sleep 7316'], { encoding: 'utf8' }).trim() !== '';
+      } catch {
+        return false;
+      }
+    };
+    for (let i = 0; i < 100 && !pgrep(); i++) await new Promise((r) => setTimeout(r, 100));
+    expect(pgrep()).toBe(true);
+    expect((await readdir(tmpRoot)).some((n) => n.startsWith('greenproof-run-'))).toBe(true);
+    child.kill('SIGINT');
+    expect(await exit).toBe(130);
+    expect(pgrep()).toBe(false);
+    expect(await readdir(tmpRoot)).toEqual([]);
   });
 });

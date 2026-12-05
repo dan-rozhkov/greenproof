@@ -2,10 +2,10 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
-import { corruptionRuleSchema, type CorruptionRule } from './corruptions/schema.js';
+import { corruptionRuleSchema, uniqueCorruptionIds, type CorruptionRule } from './corruptions/schema.js';
 
 export interface GreenproofConfig {
-  app: { base_url: string; base_url_env: string };
+  app: { base_url: string; base_url_env: string; insecure_tls: boolean };
   run: { install?: string; command: string; single?: string; junit?: string; timeout_minutes: number; args?: Record<string, string> };
   env: Record<string, string>;
   corruptions?: CorruptionRule[];
@@ -18,7 +18,7 @@ const scalar = z.union([z.string(), z.number(), z.boolean()]).transform(String);
 const secretRef = z.object({ secret: z.string().min(1) }).strict();
 
 const schema = z.object({
-  app: z.object({ base_url: z.string().min(1), base_url_env: z.string().default('BASE_URL') }).strict(),
+  app: z.object({ base_url: z.string().min(1), base_url_env: z.string().default('BASE_URL'), insecure_tls: z.boolean().default(false) }).strict(),
   run: z.object({
     install: z.string().optional(),
     command: z.string().min(1),
@@ -28,7 +28,7 @@ const schema = z.object({
     args: z.record(z.string(), scalar).optional(),
   }).strict(),
   env: z.record(z.string(), z.union([scalar, secretRef])).default({}),
-  corruptions: z.array(corruptionRuleSchema).optional(),
+  corruptions: z.array(corruptionRuleSchema).superRefine(uniqueCorruptionIds).optional(),
   budget: z
     .object({
       max_corruptions_per_area: z.number().int().positive().default(8),

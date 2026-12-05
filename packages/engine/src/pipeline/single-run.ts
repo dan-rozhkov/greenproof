@@ -1,5 +1,5 @@
 import { readFile, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { resolve } from 'node:path';
 import type { GreenproofConfig } from '../config.js';
 import type { RequestLogEntry, GreenproofProxy } from '../proxy/proxy.js';
 import type { CorruptionRule } from '../corruptions/schema.js';
@@ -14,6 +14,7 @@ export interface RunCtx {
   dir: string;
   cfg: GreenproofConfig;
   secretValues: string[];
+  signal?: AbortSignal;
 }
 
 export interface RunOutcome {
@@ -32,7 +33,8 @@ export async function runCommand(
   command: string,
   rule: CorruptionRule | null,
 ): Promise<RunOutcome> {
-  const junit = ctx.cfg.run.junit ? join(ctx.dir, ctx.cfg.run.junit) : undefined;
+  if (ctx.signal?.aborted) throw new Error('aborted');
+  const junit = ctx.cfg.run.junit ? resolve(ctx.dir, ctx.cfg.run.junit) : undefined;
   if (junit) await rm(junit, { force: true });
   proxy.takeLog();
   proxy.setActive(rule);

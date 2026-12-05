@@ -9,5 +9,6 @@ export * from './proxy/proxy.js';
 export * from './report/model.js';
 export * from './pipeline/attribution.js';
 export * from './pipeline/run.js';
+export { killAllActive } from './runner/exec.js';
 export * from './report/verdict.js';
 export * from './report/html.js';

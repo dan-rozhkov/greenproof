@@ -4,7 +4,7 @@ import { deriveCatalog } from '../corruptions/derive.js';
 import { normalizeUrlPath } from '../corruptions/match.js';
 import { CATALOG_VERSION, type CorruptionRule } from '../corruptions/schema.js';
 import { startProxy, type GreenproofProxy, type RequestLogEntry } from '../proxy/proxy.js';
-import { execCommand } from '../runner/exec.js';
+import { execCommand, killAllActive } from '../runner/exec.js';
 import { buildEnv } from '../runner/env.js';
 import { defaultSingleTemplate } from '../runner/single.js';
 import type { Attempt, Report } from '../report/model.js';
@@ -22,6 +22,8 @@ export interface RunOptions {
   now?: () => Date;
   proxyPort?: number;
   caDir?: string;
+  /** Отмена: убивает активные прогоны, останавливает прокси, бросает ошибку 'aborted'. */
+  signal?: AbortSignal;
 }
 
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -67,6 +69,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     summary: { tests: 0, harmful: 0, catchesNothing: 0, uncaughtCorruptions: [] },
   };
   const finish = (): Report => {
+    if (opts.signal?.aborted) throw new Error('aborted'); // прерванный прогон не выдаём за результат
     const end = now();
     rep.finishedAt = end.toISOString();
     rep.durationMs = end.getTime() - started.getTime();
@@ -76,7 +79,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
       // не выдаём ноль за результат: тесты без собственного вердикта помечаем «недоступно»
       const why = rep.sensitivity.reason;
       baseTests = baseTests.map((t) =>
-        t.verdict === undefined && t.baseline !== 'failed' ? { ...t, verdict: 'unavailable' as const, ...(why !== undefined ? { reason: why } : {}) } : t,
+        t.verdict === undefined && t.baseline === 'passed' ? { ...t, verdict: 'unavailable' as const, ...(why !== undefined ? { reason: why } : {}) } : t,
       );
     }
     rep.attempts = sortAttempts(attempts);
@@ -93,17 +96,24 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
   // workers > 1: у клиентского набора один junit-файл и один cwd, параллельные прогоны затёрли бы друг друга
   if (cfg.budget.workers > 1) degraded.add('workers-clamped');
   const proxies: GreenproofProxy[] = [];
+  const onAbort = () => {
+    killAllActive();
+    void Promise.allSettled(proxies.map((p) => p.stop()));
+  };
+  if (opts.signal?.aborted) throw new Error('aborted');
+  opts.signal?.addEventListener('abort', onAbort, { once: true });
   try {
     const caDir = opts.caDir ?? join(opts.workDir, 'ca');
     try {
-      proxies.push(await startProxy({ upstream: cfg.app.base_url, caDir, ...(opts.proxyPort !== undefined ? { port: opts.proxyPort } : {}) }));
+      proxies.push(await startProxy({ upstream: cfg.app.base_url, caDir, ...(cfg.app.insecure_tls ? { insecureUpstream: true } : {}), ...(opts.proxyPort !== undefined ? { port: opts.proxyPort } : {}) }));
     } catch (e) {
       return unavailable(`proxy-failed: ${e instanceof Error ? e.message : String(e)}`);
     }
     const proxy = proxies[0]!;
-    const ctx: RunCtx = { dir: opts.dir, cfg, secretValues };
+    const ctx: RunCtx = { dir: opts.dir, cfg, secretValues, ...(opts.signal ? { signal: opts.signal } : {}) };
 
     if (cfg.run.install) {
+      if (opts.signal?.aborted) throw new Error('aborted');
       const r = await execCommand(cfg.run.install, {
         cwd: opts.dir,
         env: buildEnv(cfg, proxy, {}),
@@ -182,6 +192,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     rep.partial = rep.partial || series.partial;
     return finish();
   } finally {
+    opts.signal?.removeEventListener('abort', onAbort);
     await Promise.allSettled(proxies.map((p) => p.stop()));
   }
 }

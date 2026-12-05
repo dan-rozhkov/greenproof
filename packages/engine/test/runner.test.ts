@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { GreenproofConfig } from '../src/config.js';
 import type { TestCase } from '../src/ids.js';
 import { buildEnv } from '../src/runner/env.js';
-import { execCommand } from '../src/runner/exec.js';
+import { execCommand, killAllActive } from '../src/runner/exec.js';
 import { defaultSingleTemplate, renderSingleCommand } from '../src/runner/single.js';
 
 function alive(marker: string): boolean {
@@ -22,6 +22,23 @@ describe('execCommand', () => {
     expect(Date.now() - t0).toBeLessThan(4000);
     await new Promise((res) => setTimeout(res, 200));
     expect(alive('sleep 7311')).toBe(false);
+  });
+
+  it('таймаут после выхода процесса не помечает прогон как timedOut', async () => {
+    const r = await execCommand("sh -c 'sleep 7313 & echo hi'", { cwd: process.cwd(), env: {}, timeoutMs: 500, secrets: [] });
+    expect(r.exitCode).toBe(0);
+    expect(r.timedOut).toBe(false);
+  });
+
+  it('killAllActive убивает активные группы процессов', async () => {
+    const p = execCommand("sh -c 'sleep 7314 & sleep 7314'", { cwd: process.cwd(), env: {}, timeoutMs: 60_000, secrets: [] });
+    for (let i = 0; i < 100 && !alive('sleep 7314'); i++) await new Promise((res) => setTimeout(res, 100));
+    expect(alive('sleep 7314')).toBe(true);
+    killAllActive();
+    const r = await p;
+    expect(r.timedOut).toBe(false);
+    await new Promise((res) => setTimeout(res, 200));
+    expect(alive('sleep 7314')).toBe(false);
   });
 
   it('маскирует секреты и обрезает вывод', async () => {
@@ -71,7 +88,7 @@ describe('execCommand', () => {
 });
 
 const cfg = (mode: 'base_url' | 'system' | 'both'): GreenproofConfig => ({
-  app: { base_url: 'http://app.test', base_url_env: 'APP_ORIGIN' },
+  app: { base_url: 'http://app.test', base_url_env: 'APP_ORIGIN', insecure_tls: false },
   run: { command: 'x', timeout_minutes: 1 },
   env: { TOKEN: 'abc' },
   budget: { max_corruptions_per_area: 8, max_tests_per_corruption: 10, browser_minutes: 60, workers: 1 },

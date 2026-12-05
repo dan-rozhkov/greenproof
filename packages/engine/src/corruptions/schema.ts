@@ -37,6 +37,15 @@ export const actionSchema: z.ZodType<Action> = z
   })
   .pipe(unionAction) as z.ZodType<Action>;
 
+/** superRefine для массива правил: id должны быть уникальны. */
+export function uniqueCorruptionIds(rules: Array<{ id: string }>, ctx: z.RefinementCtx): void {
+  const seen = new Set<string>();
+  rules.forEach((r, i) => {
+    if (seen.has(r.id)) ctx.addIssue({ code: 'custom', path: [i, 'id'], message: `повторяющийся id поломки "${r.id}"` });
+    seen.add(r.id);
+  });
+}
+
 export const corruptionRuleSchema: z.ZodType<CorruptionRule> = z.object({
   id: z.string().min(1),
   area: z.string().optional(),

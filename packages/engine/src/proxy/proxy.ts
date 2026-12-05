@@ -92,7 +92,8 @@ export async function startProxy(opts: {
       const stripName = rule && 'strip_header' in rule.action ? rule.action.strip_header.toLowerCase() : undefined;
       let stripped = false;
       if (direct) {
-        result.url = new URL(upstreamPrefix + u.pathname + u.search, upstream).toString();
+        // строкой: `//host/x` не должен разрешаться как protocol-relative URL
+        result.url = upstream.origin + upstreamPrefix + u.pathname + u.search;
       }
       if (direct || stripName) {
         const headers: Record<string, HeaderValue> = {};

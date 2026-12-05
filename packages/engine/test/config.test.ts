@@ -22,6 +22,19 @@ describe('loadConfig', () => {
     expect(c.env).toEqual({});
   });
 
+  it('app.insecure_tls: false по умолчанию, можно включить', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), MIN);
+    expect((await loadConfig(dir)).app.insecure_tls).toBe(false);
+    await writeFile(join(dir, 'greenproof.yml'), MIN.replace('http://localhost:3000\n', 'http://localhost:3000\n  insecure_tls: true\n'));
+    expect((await loadConfig(dir)).app.insecure_tls).toBe(true);
+  });
+
+  it('rejects duplicate corruption ids, naming the id', async () => {
+    const rule = (p: string) => `  - id: dup-id\n    match: { method: GET, path: ${p} }\n    action: { fail: 500 }\n`;
+    await writeFile(join(dir, 'greenproof.yml'), `${MIN}corruptions:\n${rule('/a')}${rule('/b')}`);
+    await expect(loadConfig(dir)).rejects.toThrow(/dup-id/);
+  });
+
   it('accepts legacy vgate.yml', async () => {
     await writeFile(join(dir, 'vgate.yml'), MIN);
     expect((await loadConfig(dir)).run.command).toBe('npx playwright test');

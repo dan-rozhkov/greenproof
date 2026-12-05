@@ -88,6 +88,11 @@ npm run greenproof -- run fixtures/suite-playwright --base-url http://127.0.0.1:
 `--json` (JSON в stdout), `--keep-work`. Порт прокси можно задать через
 `GREENPROOF_PROXY_PORT`.
 
+Стенд по HTTPS с самоподписанным или внутренним сертификатом: `--insecure-tls`
+(или `app.insecure_tls: true` в `greenproof.yml`) отключает проверку сертификата
+стенда и в зондировании, и в прокси. По Ctrl-C (SIGINT) и SIGTERM greenproof
+убивает запущенные команды набора, удаляет рабочий каталог и выходит с кодом 130 и 143.
+
 Отчёт: `greenproof-report/index.html` и `greenproof-report/report.json`.
 Перерисовать HTML из JSON: `npm run greenproof -- report greenproof-report/report.json --out <dir>`.
 
