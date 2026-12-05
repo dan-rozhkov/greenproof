@@ -14,19 +14,20 @@ export interface GreenproofConfig {
   webhook?: string;
 }
 
+const scalar = z.union([z.string(), z.number(), z.boolean()]).transform(String);
 const secretRef = z.object({ secret: z.string().min(1) }).strict();
 
 const schema = z.object({
-  app: z.object({ base_url: z.string().min(1), base_url_env: z.string().default('BASE_URL') }),
+  app: z.object({ base_url: z.string().min(1), base_url_env: z.string().default('BASE_URL') }).strict(),
   run: z.object({
     install: z.string().optional(),
     command: z.string().min(1),
     single: z.string().optional(),
     junit: z.string().optional(),
     timeout_minutes: z.number().positive().default(20),
-    args: z.record(z.string(), z.string()).optional(),
-  }),
-  env: z.record(z.string(), z.union([z.string(), secretRef])).default({}),
+    args: z.record(z.string(), scalar).optional(),
+  }).strict(),
+  env: z.record(z.string(), z.union([scalar, secretRef])).default({}),
   corruptions: z.array(corruptionRuleSchema).optional(),
   budget: z
     .object({
@@ -35,13 +36,32 @@ const schema = z.object({
       browser_minutes: z.number().positive().default(60),
       workers: z.number().int().positive().default(1),
     })
+    .strict()
     .default({ max_corruptions_per_area: 8, max_tests_per_corruption: 10, browser_minutes: 60, workers: 1 }),
-  proxy: z.object({ mode: z.enum(['base_url', 'system', 'both']).default('both') }).default({ mode: 'both' }),
+  proxy: z.object({ mode: z.enum(['base_url', 'system', 'both']).default('both') }).strict().default({ mode: 'both' }),
   webhook: z.string().optional(),
-});
+}).strict();
+
+function substituteUrl(field: string, template: string): string {
+  const vars: string[] = [];
+  const value = template.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, name: string) => {
+    const v = process.env[name];
+    if (v === undefined) throw new Error(`${field}: не задана переменная окружения ${name}`);
+    vars.push(name);
+    return v;
+  });
+  const via = vars.length ? ` (после подстановки ${vars.join(', ')})` : '';
+  if (value.trim() === '') throw new Error(`${field}: пустое значение${via}`);
+  try {
+    new URL(value);
+  } catch {
+    throw new Error(`${field}: не похоже на URL${via}`);
+  }
+  return value;
+}
 
 export function secretEnvName(name: string): string {
-  return `GREENPROOF_SECRET_${name.toUpperCase().replace(/-/g, '_')}`;
+  return `GREENPROOF_SECRET_${name.toUpperCase().replace(/[^A-Za-z0-9_]/g, '_')}`;
 }
 
 async function readFirst(dir: string): Promise<string> {
@@ -65,19 +85,18 @@ export async function loadConfig(dir: string): Promise<GreenproofConfig> {
   const c = res.data;
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(c.env)) {
-    if (typeof v === 'string') {
-      env[k] = v;
+    const ref = typeof v === 'string' ? /^secret:(.+)$/.exec(v)?.[1]?.trim() : v.secret;
+    if (ref === undefined) {
+      env[k] = v as string;
       continue;
     }
-    const val = process.env[secretEnvName(v.secret)];
-    if (val === undefined) throw new Error(`Не задан секрет "${v.secret}" (переменная ${secretEnvName(v.secret)}) для env.${k}`);
+    const val = process.env[secretEnvName(ref)];
+    if (val === undefined) throw new Error(`Не задан секрет "${ref}" (переменная ${secretEnvName(ref)}) для env.${k}`);
     env[k] = val;
   }
-  const base_url = c.app.base_url.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, name: string) => {
-    const v = process.env[name];
-    if (v === undefined) throw new Error(`app.base_url: не задана переменная окружения ${name}`);
-    return v;
-  });
+  const base_url = substituteUrl('app.base_url', c.app.base_url);
+  const webhook = c.webhook === undefined ? undefined : substituteUrl('webhook', c.webhook);
   const out: GreenproofConfig = { ...c, app: { ...c.app, base_url }, env };
+  if (webhook !== undefined) out.webhook = webhook;
   return out;
 }

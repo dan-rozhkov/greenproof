@@ -17,9 +17,24 @@ export function testId(file: string, name: string): TestId {
 /** Приводит путь к POSIX; абсолютный путь делает относительным к root, если он внутри root. */
 export function normalizePath(file: string, root?: string): string {
   let p = file.replace(/\\/g, '/');
-  if (root && path.posix.isAbsolute(p)) {
-    const r = path.posix.relative(root.replace(/\\/g, '/'), p);
-    if (r && !r.startsWith('..')) p = r;
+  if (root) {
+    const drive = /^([A-Za-z]):\//;
+    let r0 = root.replace(/\\/g, '/');
+    const dp = drive.exec(p);
+    const dr = drive.exec(r0);
+    if (dp && dr && dp[1]!.toLowerCase() === dr[1]!.toLowerCase()) {
+      // Windows: пути регистронезависимы
+      const lowRoot = r0.slice(2).toLowerCase().replace(/\/+$/, '');
+      const rest = p.slice(2);
+      if (rest.toLowerCase() === lowRoot || rest.toLowerCase().startsWith(lowRoot + '/')) {
+        return normalizePath(rest.slice(lowRoot.length).replace(/^\//, ''));
+      }
+      return p;
+    }
+    if (path.posix.isAbsolute(p) && path.posix.isAbsolute(r0)) {
+      const r = path.posix.relative(r0, p);
+      if (r && r !== '..' && !r.startsWith('../')) p = r;
+    }
   }
   return p.replace(/^\.\//, '');
 }

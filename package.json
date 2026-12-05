@@ -9,7 +9,7 @@
   ],
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -b && tsc -p packages/engine/tsconfig.test.json",
     "build": "tsc -b"
   },
   "devDependencies": {

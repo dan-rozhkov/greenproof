@@ -16,14 +16,26 @@ export type Action =
 
 export const CATALOG_VERSION = '2026-12-05.1';
 
-export const actionSchema: z.ZodType<Action> = z.union([
+const unionAction = z.union([
   z.object({ fail: z.number().int().min(100).max(599) }).strict(),
   z.object({ body: z.string() }).strict(),
-  z.object({ json_path: z.string(), value: z.unknown() }).strict(),
+  z
+    .object({ json_path: z.string(), value: z.unknown() })
+    .strict()
+    .refine((o) => 'value' in o, { message: 'value обязателен для json_path', path: ['value'] }),
   z.object({ delay_ms: z.number().int().nonnegative() }).strict(),
   z.object({ strip_header: z.string() }).strict(),
   z.object({ redirect: z.string() }).strict(),
-]) as z.ZodType<Action>;
+]);
+
+export const actionSchema: z.ZodType<Action> = z
+  .unknown()
+  .superRefine((v, ctx) => {
+    if (v && typeof v === 'object' && 'json_path' in v && !('value' in v)) {
+      ctx.addIssue({ code: 'custom', message: 'value обязателен для json_path', path: ['value'] });
+    }
+  })
+  .pipe(unionAction) as z.ZodType<Action>;
 
 export const corruptionRuleSchema: z.ZodType<CorruptionRule> = z.object({
   id: z.string().min(1),
