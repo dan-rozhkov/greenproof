@@ -64,6 +64,7 @@ describe('pipeline e2e', () => {
     vi.stubEnv('APP_ORIGIN', app.url);
     const cfg = await loadConfig(fixtureDir('suite-node'));
     cfg.corruptions = rules;
+    cfg.budget.browser_minutes = 10_000; // бюджет не должен влиять на состав отчёта в проверке повторяемости
     const r = await runSensitivity({ dir: fixtureDir('suite-node'), config: cfg, workDir: join(work, 'node') });
     console.log(JSON.stringify({ tests: r.tests, attempts: r.attempts.map((a) => ({ t: a.testId, c: a.corruptionId, s: a.status, reason: a.reason, msg: a.evidence.failureMessage?.slice(0, 300) })) }, null, 1));
     expect(r.sensitivity.status).toBe('available');

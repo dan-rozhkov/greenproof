@@ -8,7 +8,7 @@ import { execCommand } from '../runner/exec.js';
 import { buildEnv } from '../runner/env.js';
 import { defaultSingleTemplate } from '../runner/single.js';
 import type { Attempt, Report } from '../report/model.js';
-import { buildCorruptionRows, buildSummary, buildVerdicts, defaultSignals, sortAttempts, type BaseTest } from '../report/verdict.js';
+import { maskReport, buildCorruptionRows, buildSummary, buildVerdicts, defaultSignals, sortAttempts, type BaseTest } from '../report/verdict.js';
 import { runBaseline } from './baseline.js';
 import { Budget } from './budget.js';
 import { runSeries, singleCommandFor } from './series.js';
@@ -30,13 +30,10 @@ const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 export function safeBaseUrl(raw: string): string {
   try {
     const u = new URL(raw);
-    u.username = '';
-    u.password = '';
-    u.search = '';
-    u.hash = '';
-    return u.toString();
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '(неверный адрес)';
+    return u.origin;
   } catch {
-    return '(не удалось разобрать)';
+    return '(неверный адрес)';
   }
 }
 
@@ -45,6 +42,9 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
   const started = now();
   const cfg = opts.config;
   const budget = new Budget(cfg.budget.browser_minutes * 60_000);
+  const secretValues = Object.entries(process.env)
+    .filter(([k, v]) => k.startsWith('GREENPROOF_SECRET_') && v)
+    .map(([, v]) => v!);
   const degraded = new Set<Report['degraded'][number]>();
   let baseTests: BaseTest[] = [];
   let rules: CorruptionRule[] = [];
@@ -83,7 +83,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     rep.tests = buildVerdicts(rep.attempts, baseTests);
     rep.corruptions = buildCorruptionRows(rules, rep.attempts);
     rep.summary = buildSummary(rep.tests, rep.corruptions, rep.attempts);
-    return rep;
+    return maskReport(rep, secretValues);
   };
   const unavailable = (reason: string): Report => {
     rep.sensitivity = { status: 'unavailable', reason };
@@ -101,9 +101,6 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
       return unavailable(`proxy-failed: ${e instanceof Error ? e.message : String(e)}`);
     }
     const proxy = proxies[0]!;
-    const secretValues = Object.entries(process.env)
-      .filter(([k, v]) => k.startsWith('GREENPROOF_SECRET_') && v)
-      .map(([, v]) => v!);
     const ctx: RunCtx = { dir: opts.dir, cfg, secretValues };
 
     if (cfg.run.install) {

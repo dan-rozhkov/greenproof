@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { renderHtml, writeReport } from '../src/report/html.js';
+import { safeBaseUrl } from '../src/pipeline/run.js';
 import { ReportSchema, type Attempt, type Report } from '../src/report/model.js';
-import { buildCorruptionRows, buildSummary, buildVerdicts, defaultSignals, stripVolatile, type BaseTest } from '../src/report/verdict.js';
+import { maskReport, buildCorruptionRows, buildSummary, buildVerdicts, defaultSignals, stripVolatile, type BaseTest } from '../src/report/verdict.js';
 
 const test = (id: string, extra: Partial<BaseTest> = {}): BaseTest => ({ id, file: 'f', name: id, baseline: 'passed', visited: [], ...extra });
 const att = (testId: string, corruptionId: string, status: Attempt['status'], reason?: string): Attempt => ({
@@ -28,7 +29,8 @@ describe('buildVerdicts', () => {
     ['чуть ниже 0.7', ['caught', 'caught', 'caught', 'caught', 'caught', 'caught', 'missed', 'missed', 'missed', 'missed'], 'partial', 0.6],
     ['случайные по 0.5', ['accidental', 'accidental'], 'partial', 0.5],
     ['всё мимо', ['missed', 'missed'], 'catches_nothing', 0],
-    ['нет применимых', ['not_applicable', 'indeterminate', 'skipped_budget'], 'not_targeted', null],
+    ['нет применимых', ['not_applicable', 'not_applicable'], 'not_targeted', null],
+    ['только неопределённые', ['not_applicable', 'indeterminate', 'skipped_budget'], 'indeterminate', null],
     ['пустой список', [], 'not_targeted', null],
   ])('%s', (_n, statuses, verdict, value) => {
     const r = verdictOf(statuses);
@@ -166,5 +168,65 @@ describe('renderHtml', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('review fixes', () => {
+  it('1: maskReport маскирует секрет во всех строках', () => {
+    const r = sample();
+    r.config.command = 'npm test --token=hunter2xyz';
+    r.attempts[0]!.evidence.failureMessage = 'got hunter2xyz in body';
+    r.attempts[0]!.evidence.output = 'out hunter2xyz';
+    const m = maskReport(r, ['hunter2xyz']);
+    expect(JSON.stringify(m)).not.toContain('hunter2xyz');
+    expect(m.config.command).toBe('npm test --token=***');
+    expect(renderHtml(m)).not.toContain('hunter2xyz');
+    expect(JSON.stringify(r)).toContain('hunter2xyz');
+  });
+
+  it('2: skipped_budget / indeterminate без applicable -> indeterminate', () => {
+    const a = buildVerdicts([att('t', 'c', 'skipped_budget', 'clean-rerun-skipped')], [test('t')])[0]!;
+    expect(a).toMatchObject({ verdict: 'indeterminate', reason: 'skipped_budget' });
+    const b = buildVerdicts([att('t', 'c', 'indeterminate', 'clean-rerun-failed')], [test('t')])[0]!;
+    expect(b).toMatchObject({ verdict: 'indeterminate', reason: 'clean-rerun-failed' });
+    expect(buildVerdicts([att('t', 'c', 'not_applicable')], [test('t')])[0]!.verdict).toBe('not_targeted');
+  });
+
+  it('3: baseline skipped -> indeterminate', () => {
+    const t = buildVerdicts([], [test('t', { baseline: 'skipped' })])[0]!;
+    expect(t).toMatchObject({ verdict: 'indeterminate', reason: 'skipped-in-baseline' });
+    expect(renderHtml(sample({ tests: [t] }))).toContain('пропущен в наборе');
+  });
+
+  it('5: evidence включает skipped_budget с запросами или ошибкой', () => {
+    const r = sample();
+    const a = r.attempts.find((x) => x.status === 'skipped_budget')!;
+    a.evidence.failureMessage = 'boom-from-budget';
+    expect(renderHtml(r)).toContain('boom-from-budget');
+  });
+
+  it('6: safeBaseUrl только origin', () => {
+    expect(safeBaseUrl('http://u:p@host:3000/a/b?token=1#x')).toBe('http://host:3000');
+    expect(safeBaseUrl('javascript:alert(1)')).toBe('(неверный адрес)');
+    expect(safeBaseUrl('ftp://h/')).toBe('(неверный адрес)');
+  });
+
+  it('7: stripVolatile нормализует мс в failureMessage', () => {
+    const r = sample();
+    r.attempts[0]!.evidence.failureMessage = 'Timeout 5000ms and 123ms';
+    expect(stripVolatile(r).attempts[0]!.evidence.failureMessage).toBe('Timeout Nms and Nms');
+  });
+
+  it('8: ничего не проверено -> явный текст вместо плиток', () => {
+    const tests = buildVerdicts([att('a', 'r1', 'skipped_budget')], [test('a')]);
+    const html = renderHtml(sample({ tests, attempts: [att('a', 'r1', 'skipped_budget')], summary: buildSummary(tests, [], []) }));
+    expect(html).toContain('Ничего не проверено');
+    expect(html).not.toContain('class="big"');
+  });
+
+  it('9: легенда без дублей', () => {
+    const html = renderHtml(sample());
+    expect(html).toContain('⏸ не проверено: бюджет');
+    expect(html).not.toContain('(не проверено, бюджет)');
   });
 });

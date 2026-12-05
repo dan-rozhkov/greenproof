@@ -19,6 +19,7 @@ export const REASON_RU: Record<string, string> = {
   'clean-rerun-skipped': 'контрольный прогон пропущен: бюджет',
   'test-not-selected': 'команда не выбрала этот тест',
   skipped_budget: 'не проверено: бюджет',
+  'skipped-in-baseline': 'пропущен в наборе',
   'fails-in-baseline': 'падает уже без поломок',
   'fails-in-isolation': 'падает при одиночном запуске',
   'no-traffic-through-proxy': 'трафик не шёл через прокси',
@@ -135,14 +136,20 @@ function matrix(r: Report): string {
     })
     .join('');
   const legend = (Object.keys(CELL) as Attempt['status'][])
-    .map((k) => `<span class="${CELL[k].cls}">${esc(CELL[k].text)}${k === 'skipped_budget' ? ' (не проверено, бюджет)' : ''}</span>`)
+    .map((k) => `<span class="${CELL[k].cls}">${esc(k === 'skipped_budget' ? '⏸ не проверено: бюджет' : CELL[k].text)}</span>`)
     .join('');
   return `<div class="legend" aria-label="Легенда">${legend}<span class="n">· пара не проверялась</span></div>
 <div class="wrap"><table><caption>Матрица: тест × поломка</caption><thead><tr><th scope="col">тест</th>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
 function evidence(r: Report): string {
-  const failing = r.attempts.filter((a) => a.status === 'caught' || a.status === 'accidental' || a.status === 'indeterminate');
+  const failing = r.attempts.filter(
+    (a) =>
+      a.status === 'caught' ||
+      a.status === 'accidental' ||
+      a.status === 'indeterminate' ||
+      (a.status === 'skipped_budget' && (a.evidence.requests.length > 0 || a.evidence.failureMessage !== undefined)),
+  );
   if (failing.length === 0) return '<p class="mut">Падений с поломкой не было.</p>';
   const name = new Map(r.tests.map((t) => [t.id, t.name]));
   return failing
@@ -167,8 +174,12 @@ export function renderHtml(r: Report): string {
   if (r.partial) banners.push('<div class="banner" role="status"><strong>проверено частично:</strong> бюджет закончился раньше, чем проверены все пары.</div>');
   for (const d of r.degraded) banners.push(`<div class="banner" role="status">Ограничение: ${esc(DEGRADED_RU[d])}</div>`);
 
+  const nothingScored = !r.tests.some((t) => t.score.applicable > 0);
+  const whyNothing = [...new Set(r.tests.filter((t) => t.reason).map((t) => reasonRu(t.reason!)))].join('; ') || 'нет применимых проверок';
   const summary = unavailable
-    ? `<p>Проверка чувствительности не состоялась, поэтому оценок тестам нет.</p>${r.summary.harmful ? `<div class="big"><div><strong>${r.summary.harmful}</strong>тестов падают без поломок</div></div>` : ''}`
+    ?  `<p>Проверка чувствительности не состоялась, поэтому оценок тестам нет.</p>${r.summary.harmful ? `<div class="big"><div><strong>${r.summary.harmful}</strong>тестов падают без поломок</div></div>` : ''}`
+    : nothingScored
+    ? `<p>Ничего не проверено: ${esc(whyNothing)}.</p>${r.summary.harmful ? `<div class="big"><div><strong>${r.summary.harmful}</strong>тестов падают без поломок</div></div>` : ''}`
     : `<div class="big">
 <div><strong>${r.summary.catchesNothing} из ${scored.length}</strong>тестов ничего не ловят</div>
 <div><strong>${r.summary.uncaughtCorruptions.length}</strong>поломок, которые не поймал никто</div>

@@ -32,10 +32,13 @@ export function buildVerdicts(attempts: Attempt[], tests: BaseTest[]): TestRepor
         applicable++;
       }
       const value = applicable === 0 ? null : (caught + ACCIDENTAL_WEIGHT * accidental) / applicable;
+      const mine = attempts.filter((a) => a.testId === t.id);
+      const unresolved = mine.find((a) => a.status === 'skipped_budget') ?? mine.find((a) => a.status === 'indeterminate');
       let verdict: Verdict;
       if (t.verdict !== undefined) verdict = t.verdict;
       else if (t.baseline === 'failed') verdict = 'harmful';
-      else if (value === null) verdict = 'not_targeted';
+      else if (t.baseline === 'skipped') verdict = 'indeterminate';
+      else if (value === null) verdict = unresolved ? 'indeterminate' : 'not_targeted';
       else if (value >= STRONG_THRESHOLD) verdict = 'strong';
       else if (value === 0) verdict = 'catches_nothing';
       else verdict = 'partial';
@@ -48,7 +51,12 @@ export function buildVerdicts(attempts: Attempt[], tests: BaseTest[]): TestRepor
         score: { caught, accidental, applicable, value },
         visited: [...t.visited].sort(cmp),
       };
-      const reason = t.reason ?? (t.verdict === undefined && t.baseline === 'failed' ? 'fails-in-baseline' : undefined);
+      let reason = t.reason;
+      if (reason === undefined && t.verdict === undefined) {
+        if (t.baseline === 'failed') reason = 'fails-in-baseline';
+        else if (t.baseline === 'skipped') reason = 'skipped-in-baseline';
+        else if (value === null && unresolved) reason = unresolved.status === 'skipped_budget' ? 'skipped_budget' : (unresolved.reason ?? 'indeterminate');
+      }
       if (reason !== undefined) out.reason = reason;
       return out;
     })
@@ -97,6 +105,23 @@ export const sortAttempts = (attempts: Attempt[]): Attempt[] =>
 const VOLATILE_KEYS = new Set(['startedAt', 'finishedAt', 'durationMs', 'usedMinutes']);
 
 /** Убирает всё, что меняется от прогона к прогону: времена, израсходованные минуты, вывод команд. */
+const maskString = (s: string, secrets: string[]): string => {
+  let out = s;
+  for (const sec of [...secrets].filter((x) => x !== '').sort((a, b) => b.length - a.length)) out = out.split(sec).join('***');
+  return out;
+};
+
+/** Маскирует значения секретов во всех строках отчёта (и в ключах значений-объектов не трогает). */
+export function maskReport<T>(report: T, secrets: string[]): T {
+  const walk = (v: unknown): unknown => {
+    if (typeof v === 'string') return maskString(v, secrets);
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]));
+    return v;
+  };
+  return walk(report) as T;
+}
+
 export function stripVolatile<T>(report: T): T {
   const walk = (v: unknown, parent: string | undefined): unknown => {
     if (Array.isArray(v)) return v.map((x) => walk(x, parent));
@@ -105,7 +130,7 @@ export function stripVolatile<T>(report: T): T {
       for (const [k, x] of Object.entries(v)) {
         if (VOLATILE_KEYS.has(k)) continue;
         if (k === 'output' && parent === 'evidence') continue;
-        out[k] = walk(x, k);
+        out[k] = k === 'failureMessage' && typeof x === 'string' ? x.replace(/\d+ms/g, 'Nms') : walk(x, k);
       }
       return out;
     }
