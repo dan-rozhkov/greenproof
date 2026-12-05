@@ -7,6 +7,8 @@ export { GitHubAccessError, GitHubConfigError, GitHubRateLimitError, createGitHu
 export { verifyWebhook } from './github/webhook.js';
 export { createSecretStore, SecretDecryptError, type SecretStore } from './secrets.js';
 export { normalizeRepoName } from './routes/repos.js';
-export { enqueue, type RunRow, type RunStatus, type RunSource, type EnqueueInput } from './runs.js';
+export { enqueue, claim, heartbeat, finish, requeueExpired, type ClaimedRun, type FinishInput, type RunRow, type RunStatus, type RunSource, type EnqueueInput } from './runs.js';
 export { linkInstallation } from './installations.js';
 export { reprocessPendingDeliveries } from './routes/github.js';
+export { runRetention } from './retention.js';
+export { startSweeper, type Sweeper } from './sweeper.js';

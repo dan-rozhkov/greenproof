@@ -5,6 +5,7 @@ import type { ServiceConfig } from './config.js';
 import type { GitHubClient } from './github/app.js';
 import { registerGithubRoutes } from './routes/github.js';
 import { registerReportRoutes } from './routes/reports.js';
+import { registerWorkerRoutes } from './routes/worker.js';
 import { registerRepoRoutes } from './routes/repos.js';
 import type { SecretStore } from './secrets.js';
 
@@ -41,6 +42,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   registerRepoRoutes(app, deps);
   registerReportRoutes(app, deps);
   registerGithubRoutes(app, deps);
+  registerWorkerRoutes(app, deps);
   app.get('/healthz', async () => ({ ok: true }));
   return app;
 }

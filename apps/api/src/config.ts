@@ -12,6 +12,7 @@ const Env = z.object({
   GITHUB_PRIVATE_KEY: z.string().optional(),
   GITHUB_WEBHOOK_SECRET: z.string().optional(),
   GITHUB_API_URL: z.string().url().default('https://api.github.com'),
+  GREENPROOF_WORKER_TOKEN: z.string().min(16, 'не короче 16 символов').optional(),
   GREENPROOF_RETENTION_DAYS: z.coerce.number().int().positive().default(30),
   NODE_ENV: z.string().optional(),
 }).refine((e) => e.NODE_ENV !== 'production' || e.PUBLIC_URL !== undefined, { path: ['PUBLIC_URL'], message: 'обязателен при NODE_ENV=production (ссылки на отчёты строятся от него)' });
@@ -27,6 +28,8 @@ export interface ServiceConfig {
   githubWebhookSecret?: string;
   githubApiUrl: string;
   retentionDays: number;
+  /** Токен воркеров (/v1/worker/*); без него эти маршруты отвечают 503. */
+  workerToken?: string;
 }
 
 /** Пустая строка в env считается незаданной значением. */
@@ -44,5 +47,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (e.GITHUB_APP_ID !== undefined) cfg.githubAppId = e.GITHUB_APP_ID;
   if (e.GITHUB_PRIVATE_KEY !== undefined) cfg.githubPrivateKey = e.GITHUB_PRIVATE_KEY;
   if (e.GITHUB_WEBHOOK_SECRET !== undefined) cfg.githubWebhookSecret = e.GITHUB_WEBHOOK_SECRET;
+  if (e.GREENPROOF_WORKER_TOKEN !== undefined) cfg.workerToken = e.GREENPROOF_WORKER_TOKEN;
   return cfg;
 }
