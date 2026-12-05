@@ -14,6 +14,8 @@ export interface RequestLogEntry {
   contentType?: string;
   /** Хост не совпадает с upstream: поломки не применяются, derive пропускает. */
   thirdParty?: boolean;
+  /** Ответ породил сам прокси (ошибка upstream, обрыв), а не стенд. */
+  proxyGenerated?: boolean;
 }
 
 export interface GreenproofProxy {
@@ -223,6 +225,7 @@ export async function startProxy(opts: {
       path: st.path,
       status,
       ...(st.thirdParty ? { thirdParty: true } : {}),
+      proxyGenerated: true,
     });
   };
   await server.on('response', (res) => flushLeft(res.id, res.statusCode));

@@ -4,7 +4,7 @@ import type { FinishInput } from '@greenproof/api';
 import { WorkerApiError, type ClaimResponse, type WorkerApi } from '../src/api-client.js';
 import { loadWorkerConfig } from '../src/config.js';
 import { writeEnvFile } from '../src/docker.js';
-import { createLogBuffer, executeRun, mapStandFailure } from '../src/execute.js';
+import { createLogBuffer, executeRun, mapStandFailure, reportLooksSuspicious } from '../src/execute.js';
 
 const RUN = '11111111-1111-4111-8111-111111111111';
 const cfg = loadWorkerConfig({ GREENPROOF_API_URL: 'http://127.0.0.1:1', GREENPROOF_WORKER_TOKEN: 'worker-token-0123456789' });
@@ -113,5 +113,15 @@ describe('mapStandFailure', () => {
   it('другая ошибка — null', () => {
     expect(mapStandFailure(2, 'Ошибка конфигурации')).toBeNull();
     expect(mapStandFailure(1, 'отвечает не то приложение')).toBeNull();
+  });
+});
+
+describe('reportLooksSuspicious', () => {
+  const rep = (degraded: string[], baselines: string[]) => ({ degraded, tests: baselines.map((baseline) => ({ baseline })) }) as never;
+  it('stand-suspect, no-junit и все красные — подозрительно', () => {
+    expect(reportLooksSuspicious(rep(['stand-suspect'], ['passed']))).toBe(true);
+    expect(reportLooksSuspicious(rep(['no-junit'], ['passed']))).toBe(true);
+    expect(reportLooksSuspicious(rep([], ['failed', 'failed']))).toBe(true);
+    expect(reportLooksSuspicious(rep([], ['passed', 'failed']))).toBe(false);
   });
 });

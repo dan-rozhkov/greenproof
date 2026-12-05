@@ -98,6 +98,22 @@ describe('greenproof CLI', () => {
     expect(r.stderr).toMatch(/статус 404, ожидался 200/);
   });
 
+  it('чужой сервер без app.expect: в сводке жёлтая строка про stand-suspect', { timeout: 120_000 }, async () => {
+    const foreign = createHttpServer((_q, s) => { s.writeHead(404); s.end('x'); });
+    await new Promise<void>((r) => foreign.listen(0, '127.0.0.1', r));
+    const dir = join(tmp, 'suite-foreign');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'greenproof.yml'), 'app:\n  base_url: http://127.0.0.1:1\nrun:\n  command: "true"\n');
+    try {
+      const r = await run(['run', dir, '--base-url', `http://127.0.0.1:${(foreign.address() as AddressInfo).port}`, '--out', join(tmp, 'out-foreign')]);
+      expect(r.code, r.stderr).toBe(0);
+      expect(r.stdout).toContain('Похоже, на http://127.0.0.1:');
+      expect(r.stdout).toContain('отвечает не то приложение');
+    } finally {
+      await new Promise<void>((r) => foreign.close(() => r()));
+    }
+  });
+
   it('unreachable stand: exit 2, mentions model B, no run starts', async () => {
     const out = join(tmp, 'out-down');
     const r = await run(['run', suite, '--base-url', 'http://127.0.0.1:1', '--out', out]);

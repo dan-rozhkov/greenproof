@@ -1,3 +1,4 @@
+import { isStandSuspect } from './stand-suspect.js';
 import { join } from 'node:path';
 import type { GreenproofConfig } from '../config.js';
 import { deriveCatalog } from '../corruptions/derive.js';
@@ -129,8 +130,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     budget.add(base.outcome.durationMs); // baseline — браузерное время; install в минуты не входит
     if (base.degraded) degraded.add(base.degraded);
     if (cfg.app.expect === undefined) {
-      const reached = base.outcome.log.some((e) => !e.thirdParty);
-      if (!reached || base.tests.every((t) => t.status === 'failed')) degraded.add('stand-suspect');
+      if (isStandSuspect(base.outcome.log, base.tests)) degraded.add('stand-suspect');
     }
     baseTests = base.tests
       .map((t): BaseTest => {

@@ -56,12 +56,21 @@ export async function checkStand(
   }
   const own = opts.dispatcher ? undefined : new Agent({ connect: { rejectUnauthorized: !cfg.app.insecure_tls } });
   try {
-    const res = await request(probeUrl, {
-      method: 'GET',
-      dispatcher: opts.dispatcher ?? own!,
-      headers: target.authorization ? { authorization: target.authorization } : {},
-      signal: AbortSignal.timeout(10_000),
-    });
+    const headers = target.authorization ? { authorization: target.authorization } : {};
+    let current = probeUrl;
+    let res = await request(current, { method: 'GET', dispatcher: opts.dispatcher ?? own!, headers, signal: AbortSignal.timeout(10_000) });
+    for (let hops = 0; expect && res.statusCode >= 300 && res.statusCode < 400 && !res.headers['x-greenproof-egress']; hops++) {
+      const loc = res.headers.location;
+      res.body.destroy();
+      let next: URL | undefined;
+      try { next = typeof loc === 'string' ? new URL(loc, current) : undefined; } catch { /* битый location */ }
+      // только тот же хост (http→https допустим), не больше 3 переходов
+      if (!next || hops >= 3 || next.hostname !== probeUrl.hostname) {
+        return { ok: false, code: 'stand_mismatch', message: `На ${origin} отвечает не то приложение: ${expect.path} ${next && next.hostname !== probeUrl.hostname ? 'перенаправляет на другой хост' : 'уходит в слишком длинную цепочку редиректов'} (статус ${res.statusCode}).` };
+      }
+      current = next;
+      res = await request(current, { method: 'GET', dispatcher: opts.dispatcher ?? own!, headers, signal: AbortSignal.timeout(10_000) });
+    }
     // ответ самого egress-прокси (запрет/недоступность), а не стенда
     if (res.headers['x-greenproof-egress']) {
       res.body.destroy();
@@ -87,18 +96,19 @@ export async function checkStand(
     }
     const statusOk = expect.status !== undefined ? res.statusCode === expect.status : res.statusCode >= 200 && res.statusCode < 300;
     if (!statusOk) {
-      const want = expect.status !== undefined ? String(expect.status) : '2xx';
+      const want = expect.status !== undefined ? `${expect.status} (app.expect.status)` : '2xx';
       return {
         ok: false,
         code: 'stand_mismatch',
-        message: `На ${origin} отвечает не то приложение: ${expect.path} вернул статус ${res.statusCode}, ожидался ${want} (app.expect в greenproof.yml).`,
+        message: `На ${origin} отвечает не то приложение: ${expect.path} вернул статус ${res.statusCode}, ожидался ${want}.`,
       };
     }
     if (expect.contains !== undefined && !body.includes(expect.contains)) {
+      const ct = res.headers['content-type'];
       return {
         ok: false,
         code: 'stand_mismatch',
-        message: `На ${origin} отвечает не то приложение: в ответе ${expect.path} нет подстроки "${cut(expect.contains)}" (app.expect.contains). Начало ответа: "${cut(body.replace(/\s+/g, ' ').trim())}"`,
+        message: `На ${origin} отвечает не то приложение: ${expect.path} вернул статус ${res.statusCode}, тип ${typeof ct === 'string' ? ct : 'не указан'}, ${Buffer.byteLength(body)} байт; подстрока "${cut(expect.contains)}" (app.expect.contains) не найдена.`,
       };
     }
     return { ok: true };

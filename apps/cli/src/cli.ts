@@ -149,6 +149,7 @@ function summary(r: Report, htmlPath: string): string {
         : 'Поломок, которые не поймал никто: 0',
     );
   }
+  if (r.degraded.includes('stand-suspect')) lines.push(pc.yellow(`Похоже, на ${r.config.base_url} отвечает не то приложение: базовый прогон не дошёл до стенда или упал целиком. Задайте app.expect в greenproof.yml.`));
   if (r.partial) lines.push(pc.yellow('Проверено частично: бюджет закончился раньше, чем проверены все пары.'));
   lines.push(`Отчёт: ${htmlPath}`);
   return lines.join('\n');

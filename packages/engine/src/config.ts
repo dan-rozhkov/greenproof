@@ -25,7 +25,7 @@ const schema = z.object({
     base_url_env: z.string().default('BASE_URL'),
     insecure_tls: z.boolean().default(false),
     expect: z.object({
-      path: z.string().regex(/^\/(?!\/)\S*$/, 'должен быть путём вида /api/health (начинается с /, без схемы и хоста)'),
+      path: z.string().regex(/^\/(?!\/)[^\s#]*$/, 'должен быть путём вида /api/health (начинается с /, без схемы, хоста и #)'),
       status: z.number().int().min(100).max(599).optional(),
       contains: z.string().min(1).optional(),
     }).strict().optional(),

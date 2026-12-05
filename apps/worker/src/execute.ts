@@ -37,6 +37,11 @@ export function mapStandFailure(code: number | null, stderr: string): { code: 's
   return null;
 }
 
+/** Отчёт выглядит подозрительно: нет junit, стенд под подозрением или все тесты красные на baseline. */
+export function reportLooksSuspicious(r: { degraded: string[]; tests: { baseline: string }[] }): boolean {
+  return r.degraded.includes('no-junit') || r.degraded.includes('stand-suspect') || (r.tests.length > 0 && r.tests.every((t) => t.baseline === 'failed'));
+}
+
 function maskAll(text: string, secrets: string[]): string {
   let out = text;
   for (const s of secrets.filter((x) => x.length >= 4).sort((a, b) => b.length - a.length)) out = out.split(s).join('***');
@@ -186,8 +191,8 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
         if (!parsed.success) {
           return new Fail('report_invalid', `Отчёт раннера не соответствует схеме: ${parsed.error.issues.slice(0, 3).map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`);
         }
-        if (parsed.data.degraded.includes('no-junit') || (parsed.data.tests.length > 0 && parsed.data.tests.every((t) => t.baseline === 'failed'))) {
-          append('\nВНИМАНИЕ: отчёт выглядит подозрительно (нет junit или базовый прогон упал для всех тестов). Проверьте вывод набора выше: возможно, набор не запустился.\n');
+        if (reportLooksSuspicious(parsed.data)) {
+          append('\nВНИМАНИЕ: отчёт выглядит подозрительно (нет junit, базовый прогон упал для всех тестов или на base_url отвечает не то приложение). Проверьте вывод набора выше: возможно, набор не запустился.\n');
         }
         return { report: parsed.data };
       }

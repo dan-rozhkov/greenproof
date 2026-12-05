@@ -151,7 +151,7 @@ describe('app.expect', () => {
     await writeFile(join(dir, 'greenproof.yml'), withExpect('{ path: /health }'));
     expect((await loadConfig(dir)).app.expect).toEqual({ path: '/health' });
   });
-  it.each(['health', 'http://evil.test/x', '//evil.test/x', '"/a b"'])('отвергает path %s', async (p) => {
+  it.each(['health', 'http://evil.test/x', '//evil.test/x', '"/a b"', '"/a#frag"'])('отвергает path %s', async (p) => {
     await writeFile(join(dir, 'greenproof.yml'), withExpect(`{ path: ${p} }`));
     await expect(loadConfig(dir)).rejects.toThrow(/app\.expect\.path/);
   });
