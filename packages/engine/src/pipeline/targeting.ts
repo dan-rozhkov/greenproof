@@ -1,12 +1,12 @@
 import { matchRule } from '../corruptions/match.js';
 import type { CorruptionRule } from '../corruptions/schema.js';
-import type { ReportTest } from '../report/model.js';
+import type { BaseTest } from '../report/verdict.js';
 
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
-export interface Pair { rule: CorruptionRule; test: ReportTest }
+export interface Pair { rule: CorruptionRule; test: BaseTest }
 
-function visits(rule: CorruptionRule, t: ReportTest, raw?: string[]): boolean {
+function visits(rule: CorruptionRule, t: BaseTest, raw?: string[]): boolean {
   return [...t.visited, ...(raw ?? [])].some((v) => {
     const i = v.indexOf(' ');
     return matchRule(rule, { method: v.slice(0, i), path: v.slice(i + 1) });
@@ -16,7 +16,7 @@ function visits(rule: CorruptionRule, t: ReportTest, raw?: string[]): boolean {
 /** Пары (правило × тест) в порядке (rule.id, test.id); не больше maxTests тестов на правило. */
 export function targetPairs(
   catalog: CorruptionRule[],
-  tests: ReportTest[],
+  tests: BaseTest[],
   maxTests: number,
   rawVisited?: Map<string, string[]>,
 ): Pair[] {

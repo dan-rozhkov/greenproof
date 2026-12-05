@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { targetPairs } from '../src/pipeline/targeting.js';
 import { targetResult } from '../src/pipeline/single-run.js';
-import type { ReportTest } from '../src/report/model.js';
+import type { BaseTest } from '../src/report/verdict.js';
 
-const t: ReportTest = { id: 'a::x', file: 'a', name: 'x', baseline: 'passed', visited: ['GET /api/items/:id'] };
+const t: BaseTest = { id: 'a::x', file: 'a', name: 'x', baseline: 'passed', visited: ['GET /api/items/:id'] };
 
 describe('targetPairs', () => {
   it('правило с конкретным id матчится по сырым путям', () => {

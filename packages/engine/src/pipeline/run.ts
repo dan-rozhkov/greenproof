@@ -7,7 +7,8 @@ import { startProxy, type GreenproofProxy, type RequestLogEntry } from '../proxy
 import { execCommand } from '../runner/exec.js';
 import { buildEnv } from '../runner/env.js';
 import { defaultSingleTemplate } from '../runner/single.js';
-import type { Report, ReportTest } from '../report/model.js';
+import type { Attempt, Report } from '../report/model.js';
+import { buildCorruptionRows, buildSummary, buildVerdicts, defaultSignals, sortAttempts, type BaseTest } from '../report/verdict.js';
 import { runBaseline } from './baseline.js';
 import { Budget } from './budget.js';
 import { runSeries, singleCommandFor } from './series.js';
@@ -25,28 +26,63 @@ export interface RunOptions {
 
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
+/** Адрес без логина, пароля, query и fragment: в отчёт не должны попасть секреты. */
+export function safeBaseUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    u.username = '';
+    u.password = '';
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return '(не удалось разобрать)';
+  }
+}
+
 export async function runSensitivity(opts: RunOptions): Promise<Report> {
   const now = opts.now ?? (() => new Date());
   const started = now();
   const cfg = opts.config;
   const budget = new Budget(cfg.budget.browser_minutes * 60_000);
+  const degraded = new Set<Report['degraded'][number]>();
+  let baseTests: BaseTest[] = [];
+  let rules: CorruptionRule[] = [];
+  let attempts: Attempt[] = [];
   const rep: Report = {
+    schemaVersion: 1,
     catalogVersion: CATALOG_VERSION,
     startedAt: started.toISOString(),
     finishedAt: '',
     durationMs: 0,
+    config: { command: cfg.run.command, mode: cfg.proxy.mode, base_url: safeBaseUrl(cfg.app.base_url) },
+    degraded: [],
     partial: false,
-    sensitivity: { status: 'ok' },
+    sensitivity: { status: 'available' },
     budget: { limitMinutes: cfg.budget.browser_minutes, usedMinutes: 0 },
+    signals: defaultSignals(),
     tests: [],
     corruptions: [],
     attempts: [],
+    summary: { tests: 0, harmful: 0, catchesNothing: 0, uncaughtCorruptions: [] },
   };
   const finish = (): Report => {
     const end = now();
     rep.finishedAt = end.toISOString();
     rep.durationMs = end.getTime() - started.getTime();
     rep.budget.usedMinutes = budget.usedMinutes;
+    rep.degraded = [...degraded].sort(cmp);
+    if (rep.sensitivity.status === 'unavailable') {
+      // не выдаём ноль за результат: тесты без собственного вердикта помечаем «недоступно»
+      const why = rep.sensitivity.reason;
+      baseTests = baseTests.map((t) =>
+        t.verdict === undefined && t.baseline !== 'failed' ? { ...t, verdict: 'unavailable' as const, ...(why !== undefined ? { reason: why } : {}) } : t,
+      );
+    }
+    rep.attempts = sortAttempts(attempts);
+    rep.tests = buildVerdicts(rep.attempts, baseTests);
+    rep.corruptions = buildCorruptionRows(rules, rep.attempts);
+    rep.summary = buildSummary(rep.tests, rep.corruptions, rep.attempts);
     return rep;
   };
   const unavailable = (reason: string): Report => {
@@ -55,7 +91,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
   };
 
   // workers > 1: у клиентского набора один junit-файл и один cwd, параллельные прогоны затёрли бы друг друга
-  if (cfg.budget.workers > 1) rep.degraded = ['workers-clamped'];
+  if (cfg.budget.workers > 1) degraded.add('workers-clamped');
   const proxies: GreenproofProxy[] = [];
   try {
     const caDir = opts.caDir ?? join(opts.workDir, 'ca');
@@ -82,10 +118,10 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
 
     const base = await runBaseline(ctx, proxy);
     budget.add(base.outcome.durationMs); // baseline — браузерное время; install в минуты не входит
-    if (base.degraded) rep.degraded = [...(rep.degraded ?? []), base.degraded];
-    rep.tests = base.tests
-      .map((t): ReportTest => {
-        const rt: ReportTest = { id: t.id, file: t.file, name: t.name, baseline: t.status, visited: [] };
+    if (base.degraded) degraded.add(base.degraded);
+    baseTests = base.tests
+      .map((t): BaseTest => {
+        const rt: BaseTest = { id: t.id, file: t.file, name: t.name, baseline: t.status, visited: [] };
         if (t.status === 'failed') {
           rt.verdict = 'harmful';
           rt.reason = 'fails-in-baseline';
@@ -98,13 +134,16 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
 
     // Трассировка: одиночный прогон каждого зелёного теста
     const template = cfg.run.single ?? defaultSingleTemplate(cfg.run.command);
-    const green = rep.tests.filter((t) => t.baseline === 'passed');
+    const green = baseTests.filter((t) => t.baseline === 'passed');
     const traceLogs: RequestLogEntry[] = [];
     const rawVisited = new Map<string, string[]>();
     let traced = 0;
     for (const t of green) {
       const cmd = singleCommandFor(ctx, template, t);
-      if (cmd === undefined) return unavailable('no-single-command');
+      if (cmd === undefined) {
+        degraded.add('no-single');
+        return unavailable('no-single-command');
+      }
       if (!budget.canAfford()) {
         t.verdict = 'indeterminate';
         t.reason = 'skipped_budget';
@@ -138,11 +177,11 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
 
     const catalog: CorruptionRule[] =
       cfg.corruptions ?? deriveCatalog(traceLogs, { maxPerArea: cfg.budget.max_corruptions_per_area });
-    rep.corruptions = catalog;
-    const eligible = rep.tests.filter((t) => t.baseline === 'passed' && t.verdict === undefined);
+    rules = catalog;
+    const eligible = baseTests.filter((t) => t.baseline === 'passed' && t.verdict === undefined);
     const pairs = targetPairs(catalog, eligible, cfg.budget.max_tests_per_corruption, rawVisited);
     const series = await runSeries(ctx, proxy, template, pairs, budget);
-    rep.attempts = series.attempts;
+    attempts = series.attempts;
     rep.partial = rep.partial || series.partial;
     return finish();
   } finally {

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,7 +6,9 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import type { CorruptionRule } from '../src/corruptions/schema.js';
 import { runSensitivity } from '../src/pipeline/run.js';
-import type { Report } from '../src/report/model.js';
+import { writeReport } from '../src/report/html.js';
+import { ReportSchema, type Report } from '../src/report/model.js';
+import { stripVolatile } from '../src/report/verdict.js';
 // @ts-expect-error plain ESM without types
 import { startDemoApp } from '../../../fixtures/demo-app/server.mjs';
 
@@ -40,8 +42,14 @@ describe('pipeline e2e', () => {
     cfg.corruptions = rules;
     const r = await runSensitivity({ dir: fixtureDir('suite-playwright'), config: cfg, workDir: join(work, 'pw') });
     console.log(JSON.stringify({ tests: r.tests, attempts: r.attempts.map((a) => ({ t: a.testId, c: a.corruptionId, s: a.status, reason: a.reason, msg: a.evidence.failureMessage?.slice(0, 300) })) }, null, 1));
-    expect(r.sensitivity.status).toBe('ok');
+    expect(r.sensitivity.status).toBe('available');
+    expect(ReportSchema.safeParse(r).success).toBe(true);
     expect(r.tests.find((t) => t.name === 'expects broken page ok')?.verdict).toBe('harmful');
+    expect(r.tests.find((t) => t.name === 'url only')?.verdict).toBe('catches_nothing');
+    expect(r.tests.find((t) => t.name === 'shows pro plan')?.score.caught).toBeGreaterThan(0);
+    expect(r.summary.harmful).toBe(1);
+    const out = await writeReport(join(work, 'pw-report'), r);
+    if (process.env.GREENPROOF_SAMPLE_HTML) await copyFile(out.html, process.env.GREENPROOF_SAMPLE_HTML);
     expect(r.attempts.some((a) => a.testId.includes('expects broken'))).toBe(false);
     expect(status(r, 'shows pro plan', 'api-500-plan')).toBe('caught');
     expect(status(r, 'shows pro plan', 'plan-downgraded')).toBe('caught');
@@ -58,9 +66,14 @@ describe('pipeline e2e', () => {
     cfg.corruptions = rules;
     const r = await runSensitivity({ dir: fixtureDir('suite-node'), config: cfg, workDir: join(work, 'node') });
     console.log(JSON.stringify({ tests: r.tests, attempts: r.attempts.map((a) => ({ t: a.testId, c: a.corruptionId, s: a.status, reason: a.reason, msg: a.evidence.failureMessage?.slice(0, 300) })) }, null, 1));
-    expect(r.sensitivity.status).toBe('ok');
+    expect(r.sensitivity.status).toBe('available');
     const caught = r.attempts.filter((a) => a.testId.endsWith('::plan is pro') && a.status === 'caught');
     expect(caught.length).toBeGreaterThan(0);
     expect(status(r, 'plan is pro', 'api-500-plan')).toBe('caught');
+    expect(ReportSchema.safeParse(r).success).toBe(true);
+
+    // повторяемость: второй прогон даёт тот же JSON без времён и вывода команд
+    const r2 = await runSensitivity({ dir: fixtureDir('suite-node'), config: cfg, workDir: join(work, 'node2') });
+    expect(stripVolatile(r2)).toEqual(stripVolatile(r));
   });
 });
