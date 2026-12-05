@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import OpenAI from 'openai';
 import { z } from 'zod';
 import {
-  createModelClient, createOpenAITransport, toStrictSchema, extractJson, ModelAuthError, ModelBudgetError, ModelConfigError, ModelOutputError, ModelRefusalError, type Transport,
+  createModelClient, createOpenAITransport, toStrictSchema, stripOptionalNulls, extractJson, ModelAuthError, ModelBudgetError, ModelConfigError, ModelOutputError, ModelRefusalError, type Transport,
 } from '../src/model.js';
 
 const schema = z.object({ answer: z.string() });
@@ -111,7 +111,7 @@ describe('боевой транспорт (подменённый client)', () =
     choices: [{ finish_reason: 'stop', message: { content: '{"answer":"x"}', refusal: null }, ...over }],
     usage: { prompt_tokens: 1000, completion_tokens: 1000, ...usage },
   });
-  const mk = (fn: () => unknown, m: Partial<typeof model> & Record<string, unknown> = {}) => {
+  const mk = (fn: () => unknown, m: Record<string, unknown> = {}) => {
     const create = vi.fn(async (..._a: unknown[]) => fn());
     const client = { chat: { completions: { create } } };
     return { create, c: createModelClient({ model: { ...model, ...m } as any, budgetUsd: 5, secrets: [], transport: createOpenAITransport(client) }) };
@@ -125,9 +125,11 @@ describe('боевой транспорт (подменённый client)', () =
     const a = args(create);
     expect(a.model).toBe('test-model');
     expect(a.messages.map((m: any) => m.role)).toEqual(['system', 'user']);
-    expect(a.max_completion_tokens).toBe(16000);
+    expect(a.max_tokens).toBe(16000);
+    expect(a.max_completion_tokens).toBeUndefined();
+    expect(a.response_format.json_schema.name).toBe('response');
     expect(a.reasoning_effort).toBeUndefined();
-    expect(a.response_format).toMatchObject({ type: 'json_schema', json_schema: { name: 'p', strict: true } });
+    expect(a.response_format).toMatchObject({ type: 'json_schema', json_schema: { name: 'response', strict: true } });
     expect(c.spentUsd).toBeCloseTo(0.024, 6);
     expect(c.spentTokens).toBe(2000);
   });
@@ -145,6 +147,99 @@ describe('боевой транспорт (подменённый client)', () =
     await gen(b.c);
     expect(b.c.spentUsd).toBe(0);
     expect(b.c.costKnown).toBe(false);
+  });
+  it('схема в системном промпте во всех режимах; json_schema тоже', async () => {
+    const { create, c } = mk(() => resp());
+    await gen(c);
+    expect(args(create).messages[0].content).toContain('"answer"');
+  });
+  it('JSON с обёрткой ``` разбирается в любом режиме', async () => {
+    const { c } = mk(() => resp({ message: { content: '```json\n{"answer":"w"}\n```' } }));
+    expect(await gen(c)).toEqual({ answer: 'w' });
+  });
+  it('OpenRouter: provider/usage по умолчанию, extra_body перекрывает; api.openai.com -> max_completion_tokens; max_tokens_param', async () => {
+    const or = mk(() => resp(), { base_url: 'https://openrouter.ai/api/v1' });
+    await gen(or.c);
+    expect(args(or.create)).toMatchObject({ provider: { require_parameters: true }, usage: { include: true }, max_tokens: 16000 });
+    const ov = mk(() => resp(), { base_url: 'https://openrouter.ai/api/v1', extra_body: { provider: { order: ['x'] } } });
+    await gen(ov.c);
+    expect(args(ov.create).provider).toEqual({ order: ['x'] });
+    expect(args(ov.create).usage).toEqual({ include: true });
+    const oa = mk(() => resp(), { base_url: 'https://api.openai.com/v1' });
+    await gen(oa.c);
+    expect(args(oa.create).max_completion_tokens).toBe(16000);
+    expect(args(oa.create).max_tokens).toBeUndefined();
+    const ex = mk(() => resp(), { base_url: 'https://api.openai.com/v1', max_tokens_param: 'max_tokens' });
+    await gen(ex.c);
+    expect(args(ex.create).max_tokens).toBe(16000);
+    expect(args(ex.create).max_completion_tokens).toBeUndefined();
+    const plain = mk(() => resp());
+    await gen(plain.c);
+    expect(args(plain.create).provider).toBeUndefined();
+  });
+  it('стоимость неизвестна при явном budgetUsd -> warnings', async () => {
+    const t: Transport = () => ok({ answer: 'a' });
+    const c = createModelClient({ model: { ...model, price: undefined }, budgetUsd: 5, budgetUsdExplicit: true, secrets: [], transport: t });
+    await c.generate({ purpose: 'p', system: 's', payload: {}, schema });
+    expect(c.warnings).toHaveLength(1);
+    expect(c.warnings![0]).toMatch(/model_usd/);
+    const q = createModelClient({ model: { ...model, price: undefined }, budgetUsd: 5, secrets: [], transport: t });
+    await q.generate({ purpose: 'p', system: 's', payload: {}, schema });
+    expect(q.warnings).toHaveLength(0);
+  });
+  it('400/422 -> ModelConfigError; 429/500 -> ModelOutputError; текст очищен от ключа', async () => {
+    process.env.GP_TEST_KEY = 'sk-abc123';
+    try {
+      const e400 = new OpenAI.BadRequestError(400, { message: 'bad sk-abc123' }, 'bad sk-abc123', new Headers());
+      const err = await gen(mk(() => { throw e400; }, { api_key_env: 'GP_TEST_KEY' }).c).catch((x) => x);
+      expect(err).toBeInstanceOf(ModelConfigError);
+      expect(err.message).toMatch(/провайдер отклонил запрос: .*\(проверьте structured \/ max_tokens_param \/ reasoning_effort\)/);
+      expect(err.message).not.toContain('sk-abc123');
+      const e422 = new OpenAI.UnprocessableEntityError(422, { message: 'x' }, 'x', new Headers());
+      expect(await gen(mk(() => { throw e422; }).c).catch((x) => x)).toBeInstanceOf(ModelConfigError);
+      const e429 = new OpenAI.RateLimitError(429, { message: 'slow down' }, 'slow down', new Headers());
+      const r = await gen(mk(() => { throw e429; }).c).catch((x) => x);
+      expect(r).toBeInstanceOf(ModelOutputError);
+      expect(r.message).toMatch(/slow down/);
+      const e500 = new OpenAI.InternalServerError(500, { message: 'boom' }, 'boom', new Headers());
+      expect(await gen(mk(() => { throw e500; }).c).catch((x) => x)).toBeInstanceOf(ModelOutputError);
+    } finally { delete process.env.GP_TEST_KEY; }
+  });
+  it('ответ без choices / с error / finish_reason error -> ModelOutputError с текстом провайдера', async () => {
+    const a = await gen(mk(() => ({ error: { message: 'upstream down' } })).c).catch((x) => x);
+    expect(a).toBeInstanceOf(ModelOutputError);
+    expect(a.message).toMatch(/upstream down/);
+    await expect(gen(mk(() => ({ choices: [], usage: {} })).c)).rejects.toBeInstanceOf(ModelOutputError);
+    await expect(gen(mk(() => resp({ finish_reason: 'error', error: { message: 'mid-stream' } })).c)).rejects.toThrow(/mid-stream/);
+  });
+  it('словарь (z.record) в json_schema -> ModelConfigError', async () => {
+    const { c } = mk(() => resp());
+    await expect(c.generate({ purpose: 'p', system: 's', payload: {}, schema: z.object({ m: z.record(z.string(), z.string()) }) })).rejects.toBeInstanceOf(ModelConfigError);
+  });
+  it('клиент SDK создаётся с явным baseURL без утечки OPENAI_* из env', async () => {
+    const saved = { o: process.env.OPENAI_ORG_ID, p: process.env.OPENAI_PROJECT_ID, b: process.env.OPENAI_BASE_URL };
+    process.env.OPENAI_ORG_ID = 'org-leak'; process.env.OPENAI_PROJECT_ID = 'proj-leak'; process.env.OPENAI_BASE_URL = 'https://leak.example/v1';
+    const fetchMock = vi.fn(async (_u: unknown, _i: unknown) => new Response(JSON.stringify(resp()), { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const c = createModelClient({ model: { ...model, headers: { 'X-Title': 'gp' } }, budgetUsd: 5, secrets: [], transport: createOpenAITransport() });
+      await gen(c);
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(String(url)).toMatch(/^https:\/\/llm\.example\/v1\/chat\/completions/);
+      const h = new Headers((init as RequestInit).headers);
+      expect(h.get('openai-organization')).toBeNull();
+      expect(h.get('openai-project')).toBeNull();
+      expect(h.get('x-title')).toBe('gp');
+    } finally {
+      vi.unstubAllGlobals();
+      for (const [k, v] of [['OPENAI_ORG_ID', saved.o], ['OPENAI_PROJECT_ID', saved.p], ['OPENAI_BASE_URL', saved.b]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+  });
+  it('stripOptionalNulls: $ref и anyOf', () => {
+    const sch = z.toJSONSchema(z.object({ x: z.union([z.object({ a: z.string(), b: z.string().optional() }), z.array(z.string())]) }));
+    expect(stripOptionalNulls({ x: { a: '1', b: null } }, sch)).toEqual({ x: { a: '1' } });
+    const ref = { $defs: { D: { type: 'object', properties: { a: {}, b: {} }, required: ['a'] } }, type: 'object', properties: { d: { $ref: '#/$defs/D' } }, required: ['d'] };
+    expect(stripOptionalNulls({ d: { a: 1, b: null } }, ref)).toEqual({ d: { a: 1 } });
   });
   it('json_object: схема в системном промпте', async () => {
     const { create, c } = mk(() => resp(), { structured: 'json_object' });
@@ -249,7 +344,8 @@ describe('кассета и режим', () => {
   it('неизвестный GREENPROOF_MODEL_MODE -> ошибка без вызова', async () => {
     process.env.GREENPROOF_MODEL_MODE = 'live';
     const t = vi.fn<Transport>(() => ok({ answer: 'a' }));
-    await expect(createModelClient({ model, budgetUsd: 5, secrets: [], transport: t }).generate({ purpose: 'p', system: 's', payload: {}, schema })).rejects.toThrow(/GREENPROOF_MODEL_MODE/);
+    const bad = { api_key_env: 'K', structured: 'json_schema' as const };
+    expect(() => createModelClient({ model: bad, budgetUsd: 5, secrets: [], transport: t })).toThrow(/GREENPROOF_MODEL_MODE/);
     expect(t).not.toHaveBeenCalled();
   });
   it('повреждённая кассета -> ModelOutputError', async () => {

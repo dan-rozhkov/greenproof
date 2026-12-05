@@ -21,6 +21,8 @@ export type Transport = (body: {
   headers?: Record<string, string>;
   baseUrl?: string;
   apiKeyEnv?: string;
+  maxTokensParam?: 'max_completion_tokens' | 'max_tokens';
+  extraBody?: Record<string, unknown>;
 }) => Promise<{
   /** Уже разобранное значение (кассета, тесты). */
   value?: unknown;
@@ -41,6 +43,8 @@ export interface ModelClient {
   readonly spentTokens?: number;
   /** Известна ли стоимость хотя бы одного вызова. */
   readonly costKnown?: boolean;
+  /** Предупреждения для человека (например, стоимость неизвестна при заданном model_usd). */
+  readonly warnings?: readonly string[];
 }
 
 export class ModelBudgetError extends Error {}
@@ -77,6 +81,8 @@ export function toStrictSchema(node: unknown): unknown {
         props[name] = required.has(name) ? strict : { anyOf: [strict, { type: 'null' }] };
       }
       out.properties = props;
+    } else if (k === 'additionalProperties' && v !== false && v !== null && typeof v === 'object') {
+      throw new ModelConfigError('Схема не поддерживается в strict-режиме (словарь с произвольными ключами): используйте structured: json_object');
     } else if (k === 'oneOf') {
       out.anyOf = toStrictSchema(v);
     } else if (k === 'required') {
@@ -96,17 +102,35 @@ export function toStrictSchema(node: unknown): unknown {
 }
 
 /** Убирает `null` у полей, которые в исходной схеме необязательны (strict-режим вернул их как null). */
-export function stripOptionalNulls(value: unknown, original: unknown): unknown {
-  const sch = original as Record<string, any> | null;
-  if (!sch || typeof sch !== 'object') return value;
-  if (Array.isArray(value)) return value.map((v) => stripOptionalNulls(v, sch.items));
+export function stripOptionalNulls(value: unknown, original: unknown, root: unknown = original): unknown {
+  if (!original || typeof original !== 'object') return value;
+  let sch = original as Record<string, any>;
+  for (let i = 0; i < 20 && typeof sch.$ref === 'string'; i++) {
+    const m = /^#\/\$defs\/(.+)$/.exec(sch.$ref);
+    const next = m ? (root as Record<string, any>)?.$defs?.[m[1]!] : undefined;
+    if (!next) return value;
+    sch = next;
+  }
+  const branches: unknown[] | undefined = Array.isArray(sch.anyOf) ? sch.anyOf : Array.isArray(sch.oneOf) ? sch.oneOf : undefined;
+  if (branches) {
+    const isArr = Array.isArray(value);
+    const isObj = !isArr && value !== null && typeof value === 'object';
+    for (const br of branches) {
+      const r = br as Record<string, any>;
+      const t = r?.type;
+      const fits = isArr ? t === 'array' : isObj ? t === 'object' || r?.properties !== undefined || r?.$ref !== undefined : false;
+      if (fits) return stripOptionalNulls(value, br, root);
+    }
+    return value;
+  }
+  if (Array.isArray(value)) return value.map((v) => stripOptionalNulls(v, sch.items, root));
   if (value && typeof value === 'object') {
     const required = new Set<string>(Array.isArray(sch.required) ? sch.required : []);
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
       const sub = sch.properties?.[k];
       if (v === null && sub && !required.has(k)) continue;
-      out[k] = sub ? stripOptionalNulls(v, sub) : v;
+      out[k] = sub ? stripOptionalNulls(v, sub, root) : v;
     }
     return out;
   }
@@ -121,6 +145,16 @@ export function extractJson(text: string): string {
   const b = text.lastIndexOf('}');
   return a >= 0 && b > a ? text.slice(a, b + 1) : text.trim();
 }
+
+function hostOf(u: string | undefined): string {
+  try {
+    return new URL(u ?? '').hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+const isOpenRouter = (host: string): boolean => host === 'openrouter.ai' || host.endsWith('.openrouter.ai');
 
 function safeUrl(u: string | undefined): string {
   if (!u) return '(не задан)';
@@ -141,30 +175,44 @@ export function createOpenAITransport(client?: OpenAILike): Transport {
     const key = b.apiKeyEnv ? process.env[b.apiKeyEnv] || undefined : undefined;
     const scrub = (t: string): string => (key ? t.split(key).join('***') : t);
     try {
-      const c = client ?? (lazy ??= new OpenAI({ baseURL: b.baseUrl, apiKey: key ?? 'none' }) as unknown as OpenAILike);
+      if (!client && !b.baseUrl) throw new ModelConfigError(NO_MODEL_MESSAGE);
+      const c =
+        client ??
+        (lazy ??= new OpenAI({
+          baseURL: b.baseUrl,
+          apiKey: key ?? 'none',
+          organization: null,
+          project: null,
+          defaultHeaders: b.headers,
+        }) as unknown as OpenAILike);
       const jsonSchema = z.toJSONSchema(b.schema) as Record<string, unknown>;
-      let system = b.system;
+      const system = `${b.system}\n\nОтвет — один JSON-объект строго по этой JSON Schema, без пояснений:\n${JSON.stringify(jsonSchema)}`;
       let response_format: unknown;
       if (b.structured === 'json_schema') {
-        response_format = { type: 'json_schema', json_schema: { name: b.purpose, strict: true, schema: toStrictSchema(jsonSchema) } };
-      } else {
-        if (b.structured === 'json_object') response_format = { type: 'json_object' };
-        system += `\n\nОтвет — один JSON-объект строго по этой JSON Schema, без пояснений:\n${JSON.stringify(jsonSchema)}`;
+        response_format = { type: 'json_schema', json_schema: { name: 'response', strict: true, schema: toStrictSchema(jsonSchema) } };
+      } else if (b.structured === 'json_object') {
+        response_format = { type: 'json_object' };
       }
       const res = await c.chat.completions.create(
         {
+          ...(b.extraBody ?? {}),
           model: b.model,
           messages: [
             { role: 'system', content: system },
             { role: 'user', content: b.user },
           ],
           ...(response_format ? { response_format } : {}),
-          max_completion_tokens: b.maxTokens,
+          [b.maxTokensParam ?? 'max_completion_tokens']: b.maxTokens,
           ...(b.reasoningEffort ? { reasoning_effort: b.reasoningEffort } : {}),
         },
         b.headers && Object.keys(b.headers).length > 0 ? { headers: b.headers } : undefined,
       );
-      const choice = res.choices?.[0];
+      const choice = res?.choices?.[0];
+      const providerMsg = (x: any): string | undefined => (x?.message ?? (typeof x === 'string' ? x : undefined)) as string | undefined;
+      if (!choice || res.error || choice.finish_reason === 'error') {
+        const m = providerMsg(res?.error) ?? providerMsg(choice?.error) ?? 'ответ без choices';
+        throw new ModelOutputError(`Провайдер вернул ошибку: ${scrub(String(m))}`);
+      }
       const usage = res.usage ?? {};
       const inputTokens = Number(usage.prompt_tokens ?? 0);
       const outputTokens = Number(usage.completion_tokens ?? 0);
@@ -180,14 +228,22 @@ export function createOpenAITransport(client?: OpenAILike): Transport {
       if (choice?.finish_reason === 'content_filter') return { ...base, stop: 'refusal', refusalCategory: 'content_filter' };
       if (choice?.finish_reason === 'length') return { ...base, stop: 'max_tokens' };
       const raw = typeof choice?.message?.content === 'string' ? choice.message.content : '';
-      const text = b.structured === 'prompt' ? extractJson(raw) : raw;
-      return { ...base, text, stop: 'end_turn' };
+      return { ...base, text: raw, stop: 'end_turn' };
     } catch (e) {
       if (e instanceof OpenAI.AuthenticationError) {
         throw new ModelAuthError(`Нет доступа к модели: задайте переменную ${b.apiKeyEnv ?? 'GREENPROOF_LLM_API_KEY'}`, { cause: e });
       }
       if (e instanceof OpenAI.PermissionDeniedError || e instanceof OpenAI.NotFoundError) {
         throw new ModelAuthError(`Нет доступа к модели ${b.model}: ${scrub(e.message)}`, { cause: e });
+      }
+      if (e instanceof OpenAI.BadRequestError || e instanceof OpenAI.UnprocessableEntityError) {
+        throw new ModelConfigError(
+          `провайдер отклонил запрос: ${scrub(e.message)} (проверьте structured / max_tokens_param / reasoning_effort)`,
+          { cause: e },
+        );
+      }
+      if (e instanceof OpenAI.RateLimitError || e instanceof OpenAI.InternalServerError) {
+        throw new ModelOutputError(`Провайдер недоступен: ${scrub(e.message)}`, { cause: e });
       }
       if (e instanceof OpenAI.APIConnectionError) {
         throw new ModelOutputError(`Нет соединения с ${safeUrl(b.baseUrl)}: ${scrub(e.message)}`, { cause: e });
@@ -211,12 +267,17 @@ export function createModelClient(opts: {
   model: ExploreConfig['model'];
   budgetUsd: number;
   budgetTokens?: number;
+  /** `budget.model_usd` задан явно: если стоимость так и не стала известна, выдаётся предупреждение. */
+  budgetUsdExplicit?: boolean;
   secrets: string[];
   transport?: Transport;
 }): ModelClient {
+  const mode = process.env.GREENPROOF_MODEL_MODE || undefined;
+  if (mode !== undefined && mode !== 'replay' && mode !== 'record') {
+    throw new Error(`Неизвестный GREENPROOF_MODEL_MODE "${mode}": допустимо replay или record`);
+  }
   const baseUrl = opts.model.base_url || process.env.GREENPROOF_LLM_BASE_URL || undefined;
   const modelId = opts.model.id || process.env.GREENPROOF_LLM_MODEL || undefined;
-  const mode = process.env.GREENPROOF_MODEL_MODE || undefined;
   // Кассета в режиме replay модель не зовёт: настройки модели ей не нужны.
   if (mode !== 'replay') {
     if (!baseUrl || !modelId) throw new ModelConfigError(NO_MODEL_MESSAGE);
@@ -228,6 +289,13 @@ export function createModelClient(opts: {
   }
   const budgetTokens = opts.budgetTokens ?? 300_000;
   const price = opts.model.price;
+  const host = hostOf(baseUrl);
+  const maxTokensParam = opts.model.max_tokens_param ?? (host === 'api.openai.com' ? 'max_completion_tokens' : 'max_tokens');
+  const extraBody = {
+    ...(isOpenRouter(host) ? { provider: { require_parameters: true }, usage: { include: true } } : {}),
+    ...(opts.model.extra_body ?? {}),
+  };
+  const warnings: string[] = [];
   const transport = opts.transport ?? createOpenAITransport();
   let spent = 0;
   let tokens = 0;
@@ -243,6 +311,9 @@ export function createModelClient(opts: {
     get costKnown() {
       return costKnown;
     },
+    get warnings() {
+      return warnings;
+    },
     async generate<T>(req: { purpose: string; system: string; payload: unknown; schema: z.ZodType<T>; maxTokens?: number }): Promise<T> {
       if (costKnown && spent >= opts.budgetUsd) {
         throw new ModelBudgetError(`Бюджет модели исчерпан: потрачено $${spent.toFixed(4)} из $${opts.budgetUsd}`);
@@ -253,9 +324,6 @@ export function createModelClient(opts: {
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(req.purpose)) throw new Error(`Недопустимый purpose "${req.purpose}"`);
       const user = JSON.stringify(redact(req.payload, opts.secrets), null, 2);
       const hash = createHash('sha256').update(req.system + user).digest('hex');
-      if (mode !== undefined && mode !== 'replay' && mode !== 'record') {
-        throw new Error(`Неизвестный GREENPROOF_MODEL_MODE "${mode}": допустимо replay или record`);
-      }
       const cassetteDir = process.env.GREENPROOF_MODEL_CASSETTE;
       const file = cassetteDir ? join(cassetteDir, `${req.purpose}.json`) : undefined;
       if (mode && !file) throw new Error('GREENPROOF_MODEL_CASSETTE не задан для режима кассеты');
@@ -296,8 +364,13 @@ export function createModelClient(opts: {
           headers: opts.model.headers,
           baseUrl,
           apiKeyEnv: opts.model.api_key_env,
+          maxTokensParam,
+          extraBody,
         });
         account(r.inputTokens, r.outputTokens, r.costUsd);
+        if (opts.budgetUsdExplicit && !costKnown && warnings.length === 0) {
+          warnings.push('Стоимость вызовов неизвестна: budget.model_usd не действует, работает только лимит токенов (задайте explore.model.price)');
+        }
         if (r.stop === 'refusal') {
           throw new ModelRefusalError(`Модель отказалась отвечать${r.refusalCategory ? ` (${r.refusalCategory})` : ''}`);
         }
@@ -305,8 +378,12 @@ export function createModelClient(opts: {
         if (r.text !== undefined) {
           try {
             value = JSON.parse(r.text);
-          } catch (e) {
-            throw new ModelOutputError(`Ответ модели не JSON: ${(e as Error).message}`, { cause: e });
+          } catch {
+            try {
+              value = JSON.parse(extractJson(r.text));
+            } catch (e) {
+              throw new ModelOutputError(`Ответ модели не JSON: ${(e as Error).message}`, { cause: e });
+            }
           }
           if (opts.model.structured === 'json_schema') {
             value = stripOptionalNulls(value, z.toJSONSchema(req.schema as z.ZodType<unknown>));

@@ -22,7 +22,13 @@ export interface ExploreConfig {
     /** $ за 1M токенов. */
     price?: { input: number; output: number };
     headers?: Record<string, string>;
+    /** Доп. поля тела запроса; перекрывают умолчания для известных провайдеров (OpenRouter). */
+    extra_body?: Record<string, unknown>;
+    /** Имя поля лимита ответа; по умолчанию max_completion_tokens для api.openai.com, иначе max_tokens. */
+    max_tokens_param?: 'max_completion_tokens' | 'max_tokens';
   };
+  /** `budget.model_usd` явно задан в конфиге (иначе действует умолчание). */
+  model_usd_explicit: boolean;
 }
 
 export const AREA_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -85,6 +91,8 @@ const schema = z
         reasoning_effort: z.enum(['low', 'medium', 'high']).optional(),
         price: z.object({ input: z.number().nonnegative(), output: z.number().nonnegative() }).strict().optional(),
         headers: z.record(z.string(), z.string()).optional(),
+        extra_body: z.record(z.string(), z.unknown()).optional(),
+        max_tokens_param: z.enum(['max_completion_tokens', 'max_tokens']).optional(),
       })
       .strict()
       .transform((m) => ({
@@ -103,5 +111,6 @@ export function loadExploreConfig(raw: unknown): ExploreConfig {
     const msg = res.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ');
     throw new Error(`Некорректный блок explore: ${msg}`);
   }
-  return res.data as ExploreConfig;
+  const rawBudget = (raw as { budget?: { model_usd?: unknown } } | undefined)?.budget;
+  return { ...res.data, model_usd_explicit: rawBudget?.model_usd !== undefined } as ExploreConfig;
 }
