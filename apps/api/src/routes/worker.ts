@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { UploadReportSchema } from '@greenproof/engine';
+import { settleGateChecks } from '../gate.js';
 import { GitHubAccessError } from '../github/app.js';
 import { claim, finish, heartbeat, type FinishInput } from '../runs.js';
 import { createSecretStore, type SecretStore } from '../secrets.js';
@@ -113,6 +114,12 @@ export function registerWorkerRoutes(app: FastifyInstance, deps: ServerDeps): vo
       input = sanitizeForJsonb({ error: e.data.error, ...(e.data.log !== undefined ? { log: e.data.log } : {}) });
     }
     if (!(await finish(db, req.params.id, att.data, input))) return reply.code(409).send(conflict);
+    // Закрыть проверку гейта: сбой не должен ломать ответ воркеру, sweeper повторит.
+    try {
+      await settleGateChecks(deps, req.params.id, { warn: (m) => req.log.warn(m) });
+    } catch (e) {
+      req.log.error({ err: e }, 'гейт: settleGateChecks упал');
+    }
     return { ok: true };
   });
 }

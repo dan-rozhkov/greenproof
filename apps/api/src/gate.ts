@@ -1,6 +1,6 @@
 import type { Pool } from 'pg';
 import { z } from 'zod';
-import { needsRun, parseEnvironmentFilter, parseGatePolicy, type GatePolicy } from '@greenproof/engine';
+import { evaluateGate, matchTargets, needsRun, parseEnvironmentFilter, parseGatePolicy, type GatePolicy, type Report } from '@greenproof/engine';
 import {
   CHECK_RUN_NAME,
   GateTooLargeError,
@@ -325,4 +325,104 @@ export async function expireGateChecks(deps: ServerDeps, log: Log = console): Pr
     }, log);
   }
   return expired.length;
+}
+
+const FAILURE_HINTS: Record<string, string> = {
+  stand_unavailable: 'Стенд недоступен из контейнера greenproof. Проверьте адрес preview-деплоя и gate.stand_auth.',
+  stand_mismatch: 'На адресе стенда отвечает не то приложение.',
+  timeout: 'Прогон прерван по таймауту.',
+  worker_lost: 'Воркер перестал отвечать во время прогона.',
+  config_missing: 'В коммите PR нет greenproof.yml.',
+  config_error: 'Ошибка конфигурации greenproof в коммите PR.',
+  report_invalid: 'Отчёт прогона не принят.',
+  github_access_revoked: 'Доступ приложения greenproof к репозиторию отозван.',
+};
+const TITLE_MAX = 200;
+
+interface SettleRow extends GateCheckRow {
+  run_status: 'done' | 'failed' | 'expired';
+  report: Report | null;
+  error_code: string | null;
+  share_token: string;
+}
+
+/**
+ * Закрывает проверки, чьи прогоны завершились (done/failed/expired): считает решение `evaluateGate` и обновляет check run.
+ * Идемпотентно: `state = 'done'` ставится атомарно, повторный вызов ничего не обновляет. Инфраструктурный сбой прогона —
+ * `neutral` с кодом ошибки (текст ошибки и журнал прогона в проверку не попадают). Возвращает число закрытых.
+ */
+export async function settleGateChecks(deps: ServerDeps, onlyRunId?: string, log: Log = console): Promise<number> {
+  const { db, github } = deps;
+  if (!github) return 0;
+  const rows = (
+    await db.query<SettleRow>(
+      `SELECT g.*, r.status AS run_status, r.report, r.error_code, r.share_token
+       FROM gate_checks g JOIN runs r ON r.id = g.run_id
+       WHERE g.state IN ('queued', 'running') AND r.status IN ('done', 'failed', 'expired')
+         AND ($1::uuid IS NULL OR g.run_id = $1)
+       ORDER BY g.created_at`,
+      [onlyRunId ?? null],
+    )
+  ).rows;
+  let closed = 0;
+  for (const c of rows) {
+    const claimed = await db.query(`UPDATE gate_checks SET state = 'done', updated_at = now() WHERE id = $1 AND state IN ('queued', 'running')`, [c.id]);
+    if (claimed.rowCount !== 1) continue;
+    try {
+      const target = await repoTarget(db, c.repo_id);
+      if (!target) throw new Error('репозиторий проверки не привязан к установке');
+      const out = await decide(deps, c, target);
+      if (c.check_run_id !== null) {
+        await github.updateCheckRun(target.installationId, target.fullName, Number(c.check_run_id), {
+          status: 'completed',
+          conclusion: out.conclusion,
+          output: { title: out.title.slice(0, TITLE_MAX), summary: out.summary },
+          ...(out.detailsUrl ? { detailsUrl: out.detailsUrl } : {}),
+        });
+      }
+      await db.query('UPDATE gate_checks SET conclusion = $2 WHERE id = $1', [c.id, out.conclusion]);
+      closed++;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message.slice(0, 200) : 'ошибка';
+      if (e instanceof GitHubPermissionError) {
+        // права не обновлены: повтор не поможет, проверка остаётся как есть
+        log.warn(`гейт: проверка ${c.id} не обновлена, нет прав приложения (${msg})`);
+        continue;
+      }
+      // остальные сбои (лимит, сеть) — вернуть в работу: следующий проход sweeper повторит
+      await db.query(`UPDATE gate_checks SET state = $2, updated_at = now() WHERE id = $1 AND state = 'done' AND conclusion IS NULL`, [c.id, c.state]);
+      log.warn(`гейт: не удалось закрыть проверку ${c.id}: ${msg}`);
+    }
+  }
+  return closed;
+}
+
+async function decide(
+  deps: ServerDeps,
+  c: SettleRow,
+  target: { installationId: number; fullName: string },
+): Promise<{ conclusion: 'success' | 'failure' | 'neutral'; title: string; summary: string; detailsUrl?: string }> {
+  if (c.run_status !== 'done' || !c.report) {
+    const code = c.error_code ?? c.run_status;
+    return {
+      conclusion: 'neutral',
+      title: `Прогон не выполнен: ${code}`,
+      summary: `Прогон не выполнен (${code}). ${FAILURE_HINTS[code] ?? 'Это не вина автора PR: проверка нейтральна.'}`,
+    };
+  }
+  const report = c.report;
+  const { byTest } = matchTargets(c.changed_files, report.tests);
+  const baseSources: Record<string, string | null> = {};
+  for (const path of new Set(byTest.values())) {
+    baseSources[path] = await deps.github!.getFile(target.installationId, target.fullName, path, c.base_sha);
+  }
+  const g = evaluateGate(report, c.policy, { changedFiles: c.changed_files, baseSources });
+  const publicUrl = deps.config.publicUrl;
+  return {
+    conclusion: g.conclusion,
+    title: g.title,
+    summary: g.summaryMarkdown,
+    // публичный репозиторий: проверку видят все, а отчёт содержит пути запросов и вывод тестов — ссылки нет
+    ...(c.private && publicUrl ? { detailsUrl: `${publicUrl.replace(/\/+$/, '')}/r/${c.run_id}/${c.share_token}` } : {}),
+  };
 }
