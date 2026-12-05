@@ -1,0 +1,189 @@
+import { chmodSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { GitHubAccessError } from '@greenproof/api';
+import { ReportSchema, secretEnvName } from '@greenproof/engine';
+import { WorkerApiError, type ClaimResponse, type WorkerApi } from './api-client.js';
+import { cloneRepo } from './clone.js';
+import type { WorkerConfig } from './config.js';
+import { cleanupRun, createNetwork, names, runRunner, startEgress, writeEnvFile, type EnvFile, type RunnerHandle } from './docker.js';
+import { apiAllowEntry, buildAllowList, EgressAllowError } from './egress/proxy.js';
+
+export interface ExecuteDeps {
+  api: WorkerApi;
+  config: WorkerConfig;
+  /** Строка журнала воркера (на stderr/в тесте); секреты и токен маскируются до вызова. */
+  log?: (line: string) => void;
+  /** Подмена клонирования в тестах. */
+  clone?: typeof cloneRepo;
+  /** Жёсткая остановка (второй SIGTERM): убить контейнер, прибрать, не публиковать результат. */
+  signal?: AbortSignal;
+}
+
+export const STAND_MESSAGE = 'Прогон не начат: стенд недоступен — base_url не задан или не отвечает. Укажите доступный из интернета base_url в настройках репозитория или запустите агента в CI (модель B).';
+const LOG_LIMIT = 4 * 1024 * 1024;
+const VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const RESERVED = /^(GREENPROOF_|(http|https|no|all)_proxy$)/i;
+
+function maskAll(text: string, secrets: string[]): string {
+  let out = text;
+  for (const s of secrets.filter((x) => x.length >= 4).sort((a, b) => b.length - a.length)) out = out.split(s).join('***');
+  return out;
+}
+
+class Fail extends Error {
+  constructor(public code: string, message: string) { super(message); }
+}
+
+const tail = (s: string, n = 1500) => (s.length > n ? `…${s.slice(-n)}` : s).trim();
+
+/**
+ * Один прогон целиком: токен → клон → сеть/egress/раннер → отчёт → finish. Уборка (контейнеры, сеть, клон, env-файл)
+ * всегда в finally. Потеря аренды (409 на heartbeat или finish) — остановиться без публикации результата.
+ */
+export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Promise<void> {
+  const { api, config } = deps;
+  const runId = claimed.run.id;
+  const attempt = claimed.run.attempt;
+  const secretValues = Object.values(claimed.secrets);
+  const maskList = [...secretValues]; // токен добавляется сюда и остаётся: маскируем и после того, как он отброшен
+  const mask = (t: string) => maskAll(t, maskList);
+  const wlog = (line: string) => deps.log?.(mask(`[${runId}] ${line}`));
+
+  let runLog = '';
+  const append = (text: string) => {
+    runLog += mask(text);
+    if (runLog.length > LOG_LIMIT) runLog = `…(начало журнала обрезано)\n${runLog.slice(-LOG_LIMIT)}`;
+  };
+
+  let lost = false;
+  let runner: RunnerHandle | undefined;
+  const onLost = () => {
+    lost = true;
+    void runner?.kill();
+  };
+  const hb = setInterval(() => {
+    api.heartbeat(runId, attempt, config.leaseSec).then(
+      (ok) => { if (!ok) { wlog('аренда потеряна (409 на heartbeat), останавливаюсь'); onLost(); } },
+      (e: unknown) => wlog(`heartbeat не удался: ${(e as Error).message}`),
+    );
+  }, config.heartbeatMs);
+  const onAbort = () => { wlog('получена команда остановки, прерываю прогон'); lost = true; void runner?.kill(); };
+  deps.signal?.addEventListener('abort', onAbort);
+  if (deps.signal?.aborted) lost = true;
+
+  let parent: string | undefined;
+  let envFile: EnvFile | undefined;
+  try {
+    const outcome = await (async (): Promise<{ report: unknown } | Fail | 'lost'> => {
+      // 1. стенд: без base_url прогон не начинается (достижимость проверяет CLI раннера через egress)
+      const baseUrl = claimed.base_url;
+      let baseOk = false;
+      try { baseOk = baseUrl !== null && ['http:', 'https:'].includes(new URL(baseUrl).protocol); } catch { /* не URL */ }
+      if (!baseOk || baseUrl === null) return new Fail('stand_unavailable', STAND_MESSAGE);
+
+      const env: Record<string, string> = {};
+      for (const [k, v] of Object.entries(claimed.variables)) {
+        if (!VAR_NAME.test(k) || RESERVED.test(k)) return new Fail('invalid_variable', `Переменная "${k}" недопустима: имя должно быть вида [A-Za-z_][A-Za-z0-9_]* и не начинаться с GREENPROOF_.`);
+        env[k] = String(v);
+      }
+      for (const [k, v] of Object.entries(claimed.secrets)) env[secretEnvName(k)] = v;
+
+      let allow: string[];
+      try {
+        allow = buildAllowList({ baseUrl, apiUrl: config.apiUrl, repoAllow: claimed.egress_allow });
+      } catch (e) {
+        if (e instanceof EgressAllowError) return new Fail('invalid_egress_allow', e.message);
+        throw e;
+      }
+
+      // 2. токен установки → клон → токен отбрасывается
+      let token: string | undefined;
+      try {
+        token = (await api.installationToken(runId, attempt)).token;
+        maskList.push(token);
+      } catch (e) {
+        if (e instanceof WorkerApiError) {
+          if (e.status === 409) return 'lost';
+          if (e.code === 'github_access_revoked' || e.code === 'submodule_access_denied') return new Fail(e.code, e.message);
+        }
+        throw e;
+      }
+      if (lost) return 'lost';
+      parent = mkdtempSync(join(config.tmpDir ?? tmpdir(), 'gp-clone-'));
+      chmodSync(parent, 0o755); // контейнер (не root) должен дойти до смонтированного каталога
+      const src = join(parent, 'src');
+      try {
+        const r = await (deps.clone ?? cloneRepo)({
+          repo: claimed.repo.full_name, sha: claimed.commit_sha ?? '', token, dest: src,
+          ...(config.gitBaseUrl ? { gitBaseUrl: config.gitBaseUrl } : {}),
+        });
+        append(r.log);
+      } catch (e) {
+        if (e instanceof GitHubAccessError) return new Fail(e.code, e.message);
+        throw e;
+      } finally {
+        token = undefined;
+      }
+      if (lost) return 'lost';
+      if (!existsSync(join(src, 'greenproof.yml')) && !existsSync(join(src, 'vgate.yml'))) {
+        return new Fail('config_missing', `В коммите ${claimed.commit_sha?.slice(0, 7)} нет greenproof.yml (или vgate.yml) в корне репозитория.`);
+      }
+
+      // 3. сеть, egress, раннер
+      await createNetwork(config, runId);
+      const proxy = await startEgress(config, runId, { allow, trusted: [apiAllowEntry(config.apiUrl)] });
+      env.GREENPROOF_EGRESS_PROXY = proxy;
+      envFile = writeEnvFile(env, config.tmpDir);
+      if (lost) return 'lost';
+      wlog('запускаю контейнер раннера');
+      runner = runRunner(config, runId, {
+        srcDir: src, envFile, baseUrl, network: names(runId).network, timeoutSec: config.runTimeoutSec,
+        onStderr: (c) => append(c),
+      });
+      const res = await runner.done;
+      envFile.dispose();
+      if (lost) return 'lost';
+
+      if (res.timedOut) return new Fail('timeout', `Прогон прерван по таймауту ${config.runTimeoutSec} с.`);
+      if (res.code === 0) {
+        if (res.stdoutTruncated) return new Fail('report_invalid', 'Отчёт раннера слишком большой.');
+        let json: unknown;
+        try { json = JSON.parse(res.stdout); } catch { return new Fail('report_invalid', 'Раннер завершился успешно, но отчёт не является JSON.'); }
+        const parsed = ReportSchema.safeParse(json);
+        if (!parsed.success) {
+          return new Fail('report_invalid', `Отчёт раннера не соответствует схеме: ${parsed.error.issues.slice(0, 3).map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`);
+        }
+        return { report: parsed.data };
+      }
+      if (res.code === 2 && /Стенд недоступен|Сертификат стенда/.test(res.stderr)) {
+        return new Fail('stand_unavailable', tail(res.stderr.split('\n').filter((l) => /Стенд недоступен|Сертификат стенда/.test(l)).join('\n')) + ' Или запустите агента в CI (модель B).');
+      }
+      if (res.code === 2) return new Fail('config_error', `Ошибка конфигурации greenproof: ${tail(res.stderr)}`);
+      return new Fail('runner_failed', `Раннер завершился с кодом ${res.code}: ${tail(res.stderr)}`);
+    })().catch((e: unknown): Fail | 'lost' => {
+      if (e instanceof WorkerApiError && e.status === 409) return 'lost';
+      const msg = (e as Error).message ?? String(e);
+      wlog(`внутренняя ошибка: ${msg}`);
+      append(`\n${(e as Error).stack ?? msg}\n`);
+      return new Fail('internal_error', `Внутренняя ошибка воркера: ${tail(msg, 500)}`);
+    });
+
+    if (outcome === 'lost' || lost) { wlog('результат не публикуется: аренда потеряна или воркер остановлен'); return; }
+    const input = outcome instanceof Fail
+      ? { error: { code: outcome.code, message: mask(outcome.message) }, log: runLog }
+      : { report: outcome.report };
+    try {
+      const ok = await api.finish(runId, attempt, input);
+      wlog(ok ? `завершён: ${'report' in input ? 'done' : `failed (${outcome instanceof Fail ? outcome.code : ''})`}` : 'finish отклонён (409): прогон перехвачен другим воркером');
+    } catch (e) {
+      wlog(`finish не удался: ${(e as Error).message}`);
+    }
+  } finally {
+    clearInterval(hb);
+    deps.signal?.removeEventListener('abort', onAbort);
+    await cleanupRun(config, runId);
+    envFile?.dispose();
+    if (parent) rmSync(parent, { recursive: true, force: true });
+  }
+}

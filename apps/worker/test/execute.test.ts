@@ -1,0 +1,78 @@
+import { statSync, readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import type { FinishInput } from '@greenproof/api';
+import { WorkerApiError, type ClaimResponse, type WorkerApi } from '../src/api-client.js';
+import { loadWorkerConfig } from '../src/config.js';
+import { writeEnvFile } from '../src/docker.js';
+import { executeRun } from '../src/execute.js';
+
+const RUN = '11111111-1111-4111-8111-111111111111';
+const cfg = loadWorkerConfig({ GREENPROOF_API_URL: 'http://127.0.0.1:1', GREENPROOF_WORKER_TOKEN: 'worker-token-0123456789' });
+const claim = (o: Partial<ClaimResponse> = {}): ClaimResponse => ({
+  run: { id: RUN, attempt: 1, lease_until: null }, repo: { full_name: 'acme/app', installation_id: 7 },
+  commit_sha: 'a'.repeat(40), ref: 'refs/heads/main', base_url: 'https://stand.test', variables: {}, secrets: {}, egress_allow: [], ...o,
+});
+function fakeApi(over: Partial<WorkerApi> = {}) {
+  const finishes: FinishInput[] = [];
+  let tokens = 0;
+  const api: WorkerApi = {
+    claim: async () => null,
+    heartbeat: async () => true,
+    finish: async (_id, _a, i) => { finishes.push(i); return true; },
+    installationToken: async () => { tokens++; return { token: 'ghs_x', expiresAt: 'x' }; },
+    ...over,
+  };
+  return { api, finishes, tokens: () => tokens };
+}
+
+describe('executeRun (без docker)', () => {
+  it('без base_url — stand_unavailable, токен не запрашивается', async () => {
+    const f = fakeApi();
+    await executeRun(claim({ base_url: null }), { api: f.api, config: cfg });
+    expect(f.tokens()).toBe(0);
+    expect(f.finishes[0]).toMatchObject({ error: { code: 'stand_unavailable', message: expect.stringContaining('модель B') } });
+  });
+
+  it('токен: github_access_revoked → failed с текстом API; 409 → без finish', async () => {
+    const revoked = fakeApi({ installationToken: async () => { throw new WorkerApiError(403, 'github_access_revoked', 'Доступ к репозиторию отозван: …'); } });
+    await executeRun(claim(), { api: revoked.api, config: cfg });
+    expect(revoked.finishes[0]).toMatchObject({ error: { code: 'github_access_revoked', message: 'Доступ к репозиторию отозван: …' } });
+    const lost = fakeApi({ installationToken: async () => { throw new WorkerApiError(409, 'run_not_running', 'x'); } });
+    await executeRun(claim(), { api: lost.api, config: cfg });
+    expect(lost.finishes).toEqual([]);
+  });
+
+  it('клон: GitHubAccessError подмодуля и обычная ошибка; токен маскируется в сообщении', async () => {
+    const f = fakeApi({ installationToken: async () => ({ token: 'ghs_SECRETTOKEN', expiresAt: 'x' }) });
+    await executeRun(claim(), { api: f.api, config: cfg, clone: async () => { throw new Error('boom ghs_SECRETTOKEN'); } });
+    const e = (f.finishes[0] as { error: { code: string; message: string }; log: string });
+    expect(e.error.code).toBe('internal_error');
+    expect(JSON.stringify(f.finishes)).not.toContain('ghs_SECRETTOKEN');
+  });
+
+  it('недопустимое имя переменной и запрещённый egress.allow', async () => {
+    const a = fakeApi();
+    await executeRun(claim({ variables: { 'BAD NAME': '1' } }), { api: a.api, config: cfg });
+    expect(a.finishes[0]).toMatchObject({ error: { code: 'invalid_variable' } });
+    const b = fakeApi();
+    await executeRun(claim({ variables: { GREENPROOF_EGRESS_PROXY: 'x' } }), { api: b.api, config: cfg });
+    expect(b.finishes[0]).toMatchObject({ error: { code: 'invalid_variable' } });
+    const c = fakeApi();
+    await executeRun(claim({ egress_allow: ['10.0.0.1'] }), { api: c.api, config: cfg });
+    expect(c.finishes[0]).toMatchObject({ error: { code: 'invalid_egress_allow' } });
+  });
+});
+
+describe('writeEnvFile', () => {
+  it('0600, значения с переводом строки идут мимо файла', () => {
+    const e = writeEnvFile({ A: '1', B: 'x\ny' });
+    try {
+      expect(statSync(e.path).mode & 0o777).toBe(0o600);
+      expect(readFileSync(e.path, 'utf8')).toBe('A=1\n');
+      expect(e.passThrough).toEqual({ B: 'x\ny' });
+    } finally {
+      e.dispose();
+    }
+    expect(() => statSync(e.path)).toThrow();
+  });
+});

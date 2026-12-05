@@ -7,6 +7,7 @@ import { runRetention } from '../src/retention.js';
 import { startSweeper } from '../src/sweeper.js';
 import { buildServer } from '../src/server.js';
 import type { SecretStore } from '../src/secrets.js';
+import { GitHubAccessError, type GitHubClient } from '../src/github/app.js';
 import { createTestDb, type TestDb } from './helpers.js';
 
 const SHA = 'a'.repeat(40);
@@ -222,6 +223,46 @@ describe('очередь прогонов', () => {
       expect((await post(app, `/v1/worker/runs/${r.id}/finish`, { report: REPORT })).statusCode).toBe(400);
       expect((await post(app, `/v1/worker/runs/${r.id}/heartbeat`, { attempt: 2 })).statusCode).toBe(409);
       expect((await post(app, `/v1/worker/runs/${r.id}/finish`, { attempt: 2, report: REPORT })).statusCode).toBe(409);
+    });
+
+    describe('POST /v1/worker/runs/:id/token', () => {
+      const ghServer = (gh?: GitHubClient) => buildServer({ db: t.pool, config: loadConfig({ DATABASE_URL: 'x', GREENPROOF_WORKER_TOKEN: TOKEN }), secrets, ...(gh ? { github: gh } : {}) });
+      const okGh = (calls: number[]): GitHubClient => ({ installationToken: async (id) => { calls.push(id); return { token: 'ghs_tok', expiresAt: '2030-01-01T00:00:00Z' }; }, getFile: async () => null });
+
+      it('выдаёт токен установки своей попытки', async () => {
+        const calls: number[] = [];
+        const app = ghServer(okGh(calls));
+        const r = await mk();
+        await post(app, '/v1/worker/claim', {});
+        const res = await post(app, `/v1/worker/runs/${r.id}/token`, { attempt: 1 });
+        expect(res.statusCode).toBe(200);
+        expect(res.json()).toEqual({ token: 'ghs_tok', expiresAt: '2030-01-01T00:00:00Z' });
+        expect(calls).toEqual([7]);
+      });
+
+      it('чужая попытка, не running, без attempt, не uuid, без токена воркера', async () => {
+        const calls: number[] = [];
+        const app = ghServer(okGh(calls));
+        const r = await mk();
+        await post(app, '/v1/worker/claim', {});
+        expect((await post(app, `/v1/worker/runs/${r.id}/token`, { attempt: 2 })).statusCode).toBe(409);
+        expect((await post(app, `/v1/worker/runs/${r.id}/token`, {})).statusCode).toBe(400);
+        expect((await post(app, '/v1/worker/runs/nope/token', { attempt: 1 })).statusCode).toBe(404);
+        expect((await post(app, `/v1/worker/runs/${r.id}/token`, { attempt: 1 }, {})).statusCode).toBe(401);
+        await post(app, `/v1/worker/runs/${r.id}/finish`, { attempt: 1, report: REPORT });
+        expect((await post(app, `/v1/worker/runs/${r.id}/token`, { attempt: 1 })).statusCode).toBe(409);
+        expect(calls).toEqual([]);
+      });
+
+      it('GitHubAccessError — 403 с кодом github_access_revoked и текстом; без GitHub-клиента — 503', async () => {
+        const gh: GitHubClient = { installationToken: async () => { throw GitHubAccessError.revoked('acme/app'); }, getFile: async () => null };
+        const r = await mk();
+        await post(ghServer(gh), '/v1/worker/claim', {});
+        const res = await post(ghServer(gh), `/v1/worker/runs/${r.id}/token`, { attempt: 1 });
+        expect(res.statusCode).toBe(403);
+        expect(res.json()).toMatchObject({ error: 'github_access_revoked', message: expect.stringContaining('Переустановите приложение') });
+        expect((await post(ghServer(), `/v1/worker/runs/${r.id}/token`, { attempt: 1 })).statusCode).toBe(503);
+      });
     });
 
     it('finish с ошибкой пишет failed и код', async () => {

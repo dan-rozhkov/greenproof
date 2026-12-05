@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { ReportSchema } from '@greenproof/engine';
+import { GitHubAccessError } from '../github/app.js';
 import { claim, finish, heartbeat, type FinishInput } from '../runs.js';
 import { createSecretStore, type SecretStore } from '../secrets.js';
 import type { ServerDeps } from '../server.js';
@@ -61,6 +62,27 @@ export function registerWorkerRoutes(app: FastifyInstance, deps: ServerDeps): vo
     if (!body.success) return reply.code(400).send({ error: 'bad_request', message: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ') });
     if (!(await heartbeat(db, req.params.id, body.data.leaseSec, body.data.attempt))) return reply.code(409).send(conflict);
     return { ok: true };
+  });
+
+  // Токен установки по требованию воркера: ключ App остаётся только в API. Только для running-прогона своей попытки.
+  app.post<{ Params: { id: string } }>('/v1/worker/runs/:id/token', { onRequest: auth }, async (req, reply) => {
+    if (!UUID.test(req.params.id)) return reply.code(404).send(badId);
+    const body = z.object({ attempt: Attempt }).safeParse(req.body ?? {});
+    if (!body.success) return reply.code(400).send({ error: 'bad_request', message: 'Нужен attempt (целое >= 1) из ответа claim' });
+    if (!deps.github) return reply.code(503).send({ error: 'github_disabled', message: 'GitHub App не настроен' });
+    const row = (await db.query(
+      `SELECT r.installation_id FROM runs u JOIN repos r ON r.id = u.repo_id WHERE u.id = $1 AND u.status = 'running' AND u.attempts = $2`,
+      [req.params.id, body.data.attempt],
+    )).rows[0] as { installation_id: string | number | null } | undefined;
+    if (!row || row.installation_id === null) return reply.code(409).send(conflict);
+    try {
+      const t = await deps.github.installationToken(Number(row.installation_id));
+      reply.header('cache-control', 'no-store');
+      return { token: t.token, expiresAt: t.expiresAt };
+    } catch (e) {
+      if (e instanceof GitHubAccessError) return reply.code(403).send({ error: e.code, message: e.message });
+      throw e;
+    }
   });
 
   app.post<{ Params: { id: string } }>('/v1/worker/runs/:id/finish', { bodyLimit: REPORT_BODY_LIMIT, onRequest: auth }, async (req, reply) => {
