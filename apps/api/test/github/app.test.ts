@@ -1,6 +1,6 @@
 import { createHmac, createVerify, generateKeyPairSync } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { GitHubAccessError, createGitHubClient } from '../../src/github/app.js';
+import { GitHubAccessError, GitHubConfigError, GitHubRateLimitError, createGitHubClient } from '../../src/github/app.js';
 import { verifyWebhook } from '../../src/github/webhook.js';
 import { startFakeGitHub, type FakeGitHub } from './fake-github.js';
 
@@ -50,12 +50,12 @@ describe('installationToken', () => {
     await c.installationToken(1);
     expect(fake.tokenRequests).toHaveLength(1);
     fake.installations.set(1, { status: 201, token: 'tok2', expiresAt: future(120) });
-    nowMs += 90_000; // осталось < 5 минут
+    nowMs += 90_000;
     expect((await c.installationToken(1)).token).toBe('tok2');
     expect(fake.tokenRequests).toHaveLength(2);
   });
 
-  it.each([404, 401, 403])('%i → github_access_revoked с русским текстом', async (status) => {
+  it.each([404, 403])('%i → github_access_revoked с русским текстом', async (status) => {
     fake.installations.set(7, { status });
     const err = await mk().installationToken(7).catch((e) => e);
     expect(err).toBeInstanceOf(GitHubAccessError);
@@ -68,28 +68,103 @@ describe('installationToken', () => {
   it('несуществующая установка → github_access_revoked', async () => {
     await expect(mk().installationToken(99)).rejects.toMatchObject({ code: 'github_access_revoked' });
   });
+
+  it('401 → GitHubConfigError (JWT отклонён), не revoked', async () => {
+    fake.installations.set(7, { status: 401 });
+    const err = await mk().installationToken(7).catch((e) => e);
+    expect(err).toBeInstanceOf(GitHubConfigError);
+    expect(err.code).toBe('github_app_misconfigured');
+    expect(err.message).toBe('GitHub отклонил JWT приложения: проверьте GITHUB_APP_ID, ключ и часы сервера');
+  });
+
+  it('403/429 с лимитом → GitHubRateLimitError с retryAfterSec', async () => {
+    fake.rateLimit = { status: 403, headers: { 'x-ratelimit-remaining': '0', 'retry-after': '42' } };
+    const e1 = await mk().installationToken(1).catch((e) => e);
+    expect(e1).toBeInstanceOf(GitHubRateLimitError);
+    expect(e1.retryAfterSec).toBe(42);
+    fake.rateLimit = { status: 429, headers: { 'retry-after': '5' } };
+    expect(await mk().installationToken(1).catch((e) => e)).toBeInstanceOf(GitHubRateLimitError);
+  });
+
+  it('параллельные запросы делят один выпуск; сбой не кэшируется', async () => {
+    fake.installations.set(1, { status: 201, token: 'tok', expiresAt: future(60) });
+    const c = mk();
+    await Promise.all([c.installationToken(1), c.installationToken(1), c.installationToken(1)]);
+    expect(fake.tokenRequests).toHaveLength(1);
+    fake.installations.set(2, { status: 403 });
+    const c2 = mk();
+    await expect(c2.installationToken(2)).rejects.toBeInstanceOf(GitHubAccessError);
+    fake.installations.set(2, { status: 201, token: 'ok', expiresAt: future(60) });
+    expect((await c2.installationToken(2)).token).toBe('ok');
+  });
+
+  it('ответ без token/expires_at → ошибка', async () => {
+    fake.installations.set(1, { status: 201 });
+    await expect(mk().installationToken(1)).rejects.toThrow(/некорректный ответ/);
+  });
+});
+
+describe('приватный ключ', () => {
+  it('PEM с литеральными \\n (из env)', async () => {
+    fake.installations.set(1, { status: 201, token: 't', expiresAt: future(60) });
+    await mk(pem.trim().replace(/\n/g, '\\n')).installationToken(1);
+    expect(fake.tokenRequests[0]).toMatch(/^Bearer ey/);
+  });
 });
 
 describe('getFile', () => {
+  beforeEach(() => fake.installations.set(1, { status: 201, token: 'T', expiresAt: future(60) }));
+
   it('читает raw содержимое, шлёт Accept и ref', async () => {
     fake.files.set('o/r@main:dir/greenproof.yml', 'a: 1\n');
-    expect(await mk().getFile('T', 'o/r', 'dir/greenproof.yml', 'main')).toBe('a: 1\n');
-    expect(fake.lastFileRequest).toMatchObject({
-      accept: 'application/vnd.github.raw',
-      authorization: 'Bearer T',
-    });
+    expect(await mk().getFile(1, 'o/r', 'dir/greenproof.yml', 'main')).toBe('a: 1\n');
+    expect(fake.lastFileRequest).toMatchObject({ accept: 'application/vnd.github.raw', authorization: 'Bearer T' });
     expect(fake.lastFileRequest!.url).toContain('ref=main');
   });
-  it('404 → null', async () => {
-    expect(await mk().getFile('T', 'o/r', 'greenproof.yml', 'main')).toBeNull();
+
+  it('404 файла при видимом репозитории → null', async () => {
+    fake.repos.add('o/r');
+    expect(await mk().getFile(1, 'o/r', 'greenproof.yml', 'main')).toBeNull();
   });
-  it('403 → GitHubAccessError с репозиторием в тексте', async () => {
-    fake.forbiddenRepos.add('o/r');
-    const err = await mk().getFile('T', 'o/r', 'greenproof.yml', 'main').catch((e) => e);
+
+  it('404 файла и 404 репозитория → github_access_revoked с репозиторием', async () => {
+    fake.repos.add('o/other');
+    const err = await mk().getFile(1, 'o/r', 'greenproof.yml', 'main').catch((e) => e);
     expect(err).toBeInstanceOf(GitHubAccessError);
     expect(err.code).toBe('github_access_revoked');
     expect(err.message).toContain('o/r');
+  });
+
+  it('403 → GitHubAccessError и сброс кэша токена', async () => {
+    fake.forbiddenRepos.add('o/r');
+    const c = mk();
+    const err = await c.getFile(1, 'o/r', 'greenproof.yml', 'main').catch((e) => e);
+    expect(err).toBeInstanceOf(GitHubAccessError);
     expect(err.message).toContain('Переустановите приложение.');
+    await c.installationToken(1);
+    expect(fake.tokenRequests).toHaveLength(2);
+  });
+
+  it('401 по токену из кэша → токен перевыпускается, запрос повторяется', async () => {
+    fake.files.set('o/r@main:f', 'x');
+    const c = mk();
+    await c.installationToken(1);
+    fake.badTokens.add('T');
+    fake.installations.set(1, { status: 201, token: 'T2', expiresAt: future(60) });
+    expect(await c.getFile(1, 'o/r', 'f', 'main')).toBe('x');
+    expect(fake.tokenRequests).toHaveLength(2);
+  });
+
+  it('лимит → GitHubRateLimitError', async () => {
+    const c = mk();
+    await c.installationToken(1);
+    fake.rateLimit = { status: 403, headers: { 'x-ratelimit-remaining': '0' } };
+    expect(await c.getFile(1, 'o/r', 'f', 'main').catch((e) => e)).toBeInstanceOf(GitHubRateLimitError);
+  });
+
+  it('JSON-ответ (каталог/подмодуль) → null', async () => {
+    fake.jsonPaths.add('o/r@main:greenproof.yml');
+    expect(await mk().getFile(1, 'o/r', 'greenproof.yml', 'main')).toBeNull();
   });
 });
 
