@@ -1,6 +1,11 @@
 import { test, expect } from '@playwright/test';
 import { login } from './helpers';
 
+// Корзина живёт в памяти стенда: каждый тест начинает с пустой.
+test.beforeEach(async ({ request }) => {
+  await request.post('/api/test/reset');
+});
+
 // Единственный тест, который видит двойное добавление: проверяет число позиций в ответе сервера.
 test('добавить позицию', async ({ page }) => {
   await login(page);
