@@ -28,7 +28,7 @@ export const REASON_RU: Record<string, string> = {
   'no-tests-found': 'тесты не найдены',
   'no-single-command': 'не задана команда одиночного запуска',
 };
-const reasonRu = (r: string): string => {
+export const reasonRu = (r: string): string => {
   const known = REASON_RU[r];
   if (known !== undefined) return known;
   const head = r.split(':')[0]!;

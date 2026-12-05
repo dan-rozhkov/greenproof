@@ -109,7 +109,67 @@ describe('детерминизм и запись', () => {
     expect(ExploreReportSchema.parse(JSON.parse(await readFile(json, 'utf8'))).area).toBe('dashboard');
     expect(await readFile(html, 'utf8')).toContain('<!DOCTYPE html>');
   });
+  it('два прогона с разным временем: JSON после stripVolatile и HTML равны', async () => {
+    const d1 = await mkdtemp(join(tmpdir(), 'gp-rep-'));
+    const d2 = await mkdtemp(join(tmpdir(), 'gp-rep-'));
+    const a = await writeExploreReport(d1, base());
+    const b = await writeExploreReport(d2, { ...base(), startedAt: '2027-01-01T00:00:00.000Z', finishedAt: '2027-01-01T00:01:00.000Z', durationMs: 9 });
+    const j = async (f: string) => stripVolatile(JSON.parse(await readFile(f, 'utf8')));
+    expect(await j(a.json)).toEqual(await j(b.json));
+    expect(await readFile(a.html, 'utf8')).toBe(await readFile(b.html, 'utf8'));
+    await rm(d1, { recursive: true, force: true });
+    await rm(d2, { recursive: true, force: true });
+  });
   it('отвергает область с путём', async () => {
     await expect(writeExploreReport(dir, { ...base(), area: '../x' })).rejects.toThrow();
+  });
+});
+
+describe('правки по ревью', () => {
+  it('unavailable: все строки неизвестны независимо от статуса', () => {
+    const r = base();
+    r.sensitivity = { status: 'unavailable', reason: 'no-traffic-through-proxy' };
+    r.map![0]!.status = 'hole';
+    const html = renderExploreHtml(r);
+    expect(html).toContain('<td class="u">неизвестно: чувствительность недоступна</td>');
+    expect(html).not.toContain('>дыра</td>');
+    expect(html).toContain('трафик не шёл через прокси (no-traffic-through-proxy)');
+  });
+  it('indeterminate переведён', () => {
+    const r = base();
+    r.map![0]!.status = 'indeterminate';
+    expect(renderExploreHtml(r)).toContain('<td class="d">не определено: прогон неполный</td>');
+  });
+  it('наблюдения: черновик и карта раздельно, с дедупом', () => {
+    const r = base();
+    r.droppedObserves = [
+      { law: 'L2', observe: 'GET /a $.x', reason: 'json-path-not-observed' },
+      { law: 'L2', observe: 'GET /a $.x', reason: 'json-path-not-observed' },
+    ];
+    r.map![0]!.dropped = [
+      { observe: 'GET /b $.y', reason: 'json-path-unsupported' },
+      { observe: 'GET /b $.y', reason: 'json-path-unsupported' },
+    ];
+    const html = renderExploreHtml(r);
+    expect(html).toContain('Отброшенные наблюдения черновика: 1');
+    expect(html).toContain('Отброшено при построении карты: 1');
+  });
+  it('деньги', () => {
+    const r = base();
+    r.model.spentUsd = 0.004;
+    expect(renderExploreHtml(r)).toContain('&lt;$0.01 из $5.00');
+    r.model.spentUsd = 0.456;
+    expect(renderExploreHtml(r)).toContain('$0.46 из $5.00');
+  });
+  it('map [] и null — одно сообщение', () => {
+    const m = 'Нет принятых законов — карта не построена';
+    expect(renderExploreHtml({ ...base(), map: [] })).toContain(m);
+    expect(renderExploreHtml({ ...base(), map: null })).toContain(m);
+  });
+  it('легенда и класс таблицы без break-all', () => {
+    const html = renderExploreHtml(base());
+    expect(html).toContain('class="legend"');
+    expect(html).toContain('class="laws"');
+    expect(html).toContain('overflow-wrap:anywhere');
   });
 });
