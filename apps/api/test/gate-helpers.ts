@@ -88,3 +88,22 @@ export function useGateEnv(configEnv: Record<string, string> = {}): GateEnv {
   };
   return env;
 }
+
+export type V = 'strong' | 'catches_nothing' | 'harmful' | 'partial';
+export const mkTest = (name: string, verdict: V, value: number | null, file = 'checkout.spec.ts') => ({
+  id: `${file}::${name}`,
+  file,
+  name,
+  baseline: 'passed',
+  verdict,
+  score: { caught: value === null ? 0 : Math.round(value * 6), accidental: 0, applicable: value === null ? 0 : 6, value },
+  visited: [],
+});
+export const mkReport = (tests: ReturnType<typeof mkTest>[]) => ({
+  schemaVersion: 1, catalogVersion: 'x', startedAt: 'a', finishedAt: 'b', durationMs: 1,
+  config: { command: 'c', mode: 'both', base_url: 'https://pr-42.preview.example.com' },
+  degraded: [], partial: false, sensitivity: { status: 'available' }, budget: { limitMinutes: 60, usedMinutes: 1 },
+  signals: [], tests, corruptions: [], attempts: [],
+  summary: { tests: tests.length, harmful: 0, catchesNothing: 0, uncaughtCorruptions: [] },
+});
+

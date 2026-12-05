@@ -225,5 +225,9 @@ base64-кодированный), данные входа и `storageState`, coo
 - run: echo "${{ steps.gp.outputs.report-url }}"
 ```
 
+Гейт на PR: `greenproof run --gate --base-ref origin/main` (или `gate: true` в action)
+оценивает только тесты, изменённые PR; код выхода `5` — новые тесты ничего не ловят
+(`neutral` и `success` — `0`). Хостед-вариант — проверка `greenproof / test strength` в PR.
+
 Env сервиса и воркера, создание GitHub App, админ-команды и модель угроз:
 `docs/07-operations.md`.

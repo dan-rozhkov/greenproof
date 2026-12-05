@@ -28,6 +28,15 @@ inputs:
     required: false
     default: 'greenproof-report'
 
+  gate:
+    description: "'true' — режим гейта: оценить только тесты, изменённые PR (код выхода 5, если новые тесты ничего не ловят). Нужен actions/checkout с fetch-depth: 0 (база PR должна быть в клоне). Для pull_request-события."
+    required: false
+    default: 'false'
+  base-ref:
+    description: Базовый коммит PR для режима гейта (например origin/main). Пусто и задан GITHUB_BASE_REF (событие pull_request) — берётся origin/<GITHUB_BASE_REF>.
+    required: false
+    default: ''
+
 outputs:
   report-url:
     description: Ссылка на загруженный отчёт. Ссылка даёт доступ к отчёту любому, у кого она есть.
@@ -94,6 +103,8 @@ runs:
         GP_CATALOG: ${{ inputs.catalog }}
         GP_DIR: ${{ inputs.working-directory }}
         GP_OUT: ${{ inputs.out }}
+        GP_GATE: ${{ inputs.gate }}
+        GP_BASE_REF: ${{ inputs.base-ref }}
       run: |
         set -euo pipefail
         if [ -n "${GREENPROOF_TOKEN}" ]; then echo "::add-mask::${GREENPROOF_TOKEN}"; fi
@@ -109,6 +120,15 @@ runs:
         log="${RUNNER_TEMP:-/tmp}/greenproof-run.log"
         args=(run "${GP_DIR:-.}" --base-url "${GP_BASE_URL}" --out "${out}" --upload)
         if [ -n "${GP_CATALOG}" ]; then args+=(--catalog "${GP_CATALOG}"); fi
+        if [ "${GP_GATE}" = "true" ]; then
+          ref="${GP_BASE_REF}"
+          if [ -z "${ref}" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then ref="origin/${GITHUB_BASE_REF}"; fi
+          if [ -z "${ref}" ]; then
+            echo "::error::greenproof: для gate: true задайте base-ref или запускайте action на событии pull_request"
+            exit 2
+          fi
+          args+=(--gate --base-ref "${ref}")
+        fi
         # pipefail: код выхода CLI сохраняется, несмотря на tee. Ссылку печатает и сам CLI.
         "${GP_NODE_BIN}/node" "${GITHUB_ACTION_PATH}/apps/cli/bin/greenproof.js" "${args[@]}" 2>&1 | tee "${log}"
         url="$(sed -n 's/^Ссылка на отчёт: //p' "${log}" | tail -n 1)"

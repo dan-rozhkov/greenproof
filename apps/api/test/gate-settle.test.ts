@@ -2,29 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { claim } from '../src/runs.js';
 import { settleGateChecks } from '../src/gate.js';
 import { startSweeper } from '../src/sweeper.js';
-import { BASE_SHA, HEAD_SHA, REPO, gateYml, prEvent, useGateEnv } from './gate-helpers.js';
+import { BASE_SHA, HEAD_SHA, REPO, mkReport, mkTest, prEvent, useGateEnv } from './gate-helpers.js';
 
 const TOKEN = 'w'.repeat(20);
 const FILE = 'e2e/checkout.spec.ts';
 const DEPLOY = 'https://pr-42.preview.example.com';
-
-type V = 'strong' | 'catches_nothing' | 'harmful' | 'partial';
-const mkTest = (name: string, verdict: V, value: number | null) => ({
-  id: `checkout.spec.ts::${name}`,
-  file: 'checkout.spec.ts',
-  name,
-  baseline: 'passed',
-  verdict,
-  score: { caught: value === null ? 0 : Math.round(value * 6), accidental: 0, applicable: value === null ? 0 : 6, value },
-  visited: [],
-});
-const mkReport = (tests: ReturnType<typeof mkTest>[]) => ({
-  schemaVersion: 1, catalogVersion: 'x', startedAt: 'a', finishedAt: 'b', durationMs: 1,
-  config: { command: 'c', mode: 'both', base_url: DEPLOY },
-  degraded: [], partial: false, sensitivity: { status: 'available' }, budget: { limitMinutes: 60, usedMinutes: 1 },
-  signals: [], tests, corruptions: [], attempts: [],
-  summary: { tests: tests.length, harmful: 0, catchesNothing: 0, uncaughtCorruptions: [] },
-});
 
 describe('итог прогона → check run', () => {
   const e = useGateEnv({ GREENPROOF_WORKER_TOKEN: TOKEN });
