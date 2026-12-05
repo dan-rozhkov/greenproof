@@ -11,6 +11,8 @@ export interface RequestLogEntry {
   status: number;
   corruptedBy?: string;
   contentType?: string;
+  /** Хост не совпадает с upstream: поломки не применяются, derive пропускает. */
+  thirdParty?: boolean;
 }
 
 export interface GreenproofProxy {
@@ -27,7 +29,13 @@ function headerString(v: HeaderValue | undefined): string | undefined {
   return Array.isArray(v) ? v[0] : v;
 }
 
-export async function startProxy(opts: { upstream: string; port?: number; caDir: string }): Promise<GreenproofProxy> {
+export async function startProxy(opts: {
+  upstream: string;
+  port?: number;
+  caDir: string;
+  /** Не проверять TLS-сертификаты upstream (по умолчанию false). */
+  insecureUpstream?: boolean;
+}): Promise<GreenproofProxy> {
   const ca = await ensureCa(opts.caDir);
   const server = getLocal({ https: { certPath: ca.certPath, keyPath: ca.keyPath } });
   const upstream = new URL(opts.upstream);
@@ -37,83 +45,103 @@ export async function startProxy(opts: { upstream: string; port?: number; caDir:
   const pendingDelays = new Set<() => void>();
   let stopped = false;
 
+  /** true, если задержка отработала полностью; false, если прервана stop(). */
   const delay = (ms: number) =>
-    new Promise<void>((resolve) => {
-      if (stopped) return resolve();
+    new Promise<boolean>((resolve) => {
+      if (stopped) return resolve(false);
       const done = () => {
         clearTimeout(t);
         pendingDelays.delete(done);
-        resolve();
+        resolve(!stopped);
       };
       const t = setTimeout(done, ms);
       pendingDelays.add(done);
     });
 
   // Состояние запроса между beforeRequest и beforeResponse.
-  const inflight = new Map<string, { entryHost: string; path: string; rule: CorruptionRule | null }>();
+  const inflight = new Map<
+    string,
+    { method: string; entryHost: string; path: string; rule: CorruptionRule | null; thirdParty: boolean }
+  >();
+
+  const norm = (u: URL) => `${u.hostname.toLowerCase()}:${u.port || (u.protocol === 'https:' ? '443' : '80')}`;
+  const upstreamKey = norm(upstream);
+  const upstreamPrefix = upstream.pathname.replace(/\/+$/, '');
 
   function classify(req: CompletedRequest, proxyPort: number) {
-    const u = new URL(req.url);
-    const hostHeader = headerString(req.headers.host as HeaderValue | undefined);
-    const portNum = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
-    const direct = !/^https?:/i.test(req.url) || (LOCAL_HOSTS.has(u.hostname) && portNum === proxyPort && u.protocol === 'http:' && hostHeader === u.host);
-    return { u, direct };
+    const absolute = /^https?:/i.test(req.url);
+    const u = new URL(req.url, `http://127.0.0.1:${proxyPort}`);
+    const key = norm(u);
+    // origin-form запрос или цель — сам прокси (никогда не пропускаем на себя)
+    const self = !absolute || (LOCAL_HOSTS.has(u.hostname.toLowerCase()) && key.endsWith(`:${proxyPort}`) && u.protocol === 'http:');
+    const direct = self;
+    const thirdParty = !direct && key !== upstreamKey;
+    return { u, direct, thirdParty };
   }
 
   await server.forAnyRequest().thenPassThrough({
-    ignoreHostHttpsErrors: true,
+    ...(opts.insecureUpstream ? { ignoreHostHttpsErrors: true } : {}),
     beforeRequest: async (req) => {
-      const { u, direct } = classify(req, server.port);
+      const { u, direct, thirdParty } = classify(req, server.port);
       const path = u.pathname;
       const entryHost = direct ? upstream.host : u.host;
-      const rule = active && matchRule(active, { method: req.method, path }) ? active : null;
-      const target = direct ? new URL(u.pathname + u.search, upstream).toString() : undefined;
+      const rule = !thirdParty && active && matchRule(active, { method: req.method, path }) ? active : null;
       const result: { url?: string; headers?: Record<string, HeaderValue>; response?: any } = {};
-      if (target) result.url = target;
+      const stripName = rule && 'strip_header' in rule.action ? rule.action.strip_header.toLowerCase() : undefined;
+      let stripped = false;
+      if (direct) {
+        result.url = new URL(upstreamPrefix + u.pathname + u.search, upstream).toString();
+      }
+      if (direct || stripName) {
+        const headers: Record<string, HeaderValue> = {};
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (v === undefined || k.startsWith(':')) continue;
+          if (stripName && k.toLowerCase() === stripName) {
+            stripped = true;
+            continue;
+          }
+          headers[k] = v as HeaderValue;
+        }
+        if (direct) {
+          for (const k of Object.keys(headers)) if (k.toLowerCase() === 'host') delete headers[k];
+          headers.host = upstream.host;
+        }
+        result.headers = headers;
+      }
 
-      const logShort = (status: number, contentType: string | undefined, corrupted: boolean) =>
-        log.push({
-          method: req.method,
-          host: entryHost,
-          path,
-          status,
-          ...(corrupted && rule ? { corruptedBy: rule.id } : {}),
-          ...(contentType ? { contentType } : {}),
-        });
+      const effective = rule && stripName && !stripped ? null : rule; // ничего не удалили: поломка не сработала
+      inflight.set(req.id, { method: req.method, entryHost, path, rule: effective, thirdParty });
 
       if (rule) {
         const a = rule.action;
         if ('fail' in a || 'body' in a || 'redirect' in a) {
           const out = applyAction(a, { status: 0, headers: {}, body: Buffer.alloc(0) });
           if (out !== 'not_applicable') {
-            logShort(out.status, headerString(out.headers['content-type']), true);
+            const ct = headerString(out.headers['content-type']);
+            inflight.delete(req.id);
+            log.push({
+              method: req.method,
+              host: entryHost,
+              path,
+              status: out.status,
+              corruptedBy: rule.id,
+              ...(ct ? { contentType: ct } : {}),
+            });
             return { response: { statusCode: out.status, headers: out.headers, body: out.body } };
           }
-        } else if ('strip_header' in a) {
-          const name = a.strip_header.toLowerCase();
-          const had = Object.keys(req.headers).some((k) => k.toLowerCase() === name);
-          if (had) {
-            const headers: Record<string, HeaderValue> = {};
-            for (const [k, v] of Object.entries(req.headers)) {
-              if (k.toLowerCase() !== name && v !== undefined) headers[k] = v as HeaderValue;
-            }
-            result.headers = headers;
-          } else {
-            // ничего не удалили: поломка не сработала
-            inflight.set(req.id, { entryHost, path, rule: null });
-            return result;
-          }
         } else if ('delay_ms' in a) {
-          await delay(a.delay_ms);
+          if (!(await delay(a.delay_ms))) {
+            inflight.delete(req.id);
+            return { response: 'close' as const };
+          }
         }
       }
-      inflight.set(req.id, { entryHost, path, rule });
       return result;
     },
     beforeResponse: async (res, req) => {
       const st = inflight.get(req.id);
       inflight.delete(req.id);
-      const { u, direct } = classify(req, server.port);
+      const { u, direct, thirdParty } = classify(req, server.port);
       const entryHost = st?.entryHost ?? (direct ? upstream.host : u.host);
       const path = st?.path ?? u.pathname;
       const rule = st?.rule ?? null;
@@ -152,10 +180,27 @@ export async function startProxy(opts: { upstream: string; port?: number; caDir:
         status,
         ...(corrupted && rule ? { corruptedBy: rule.id } : {}),
         ...(contentType ? { contentType } : {}),
+        ...((st?.thirdParty ?? thirdParty) ? { thirdParty: true } : {}),
       });
       return override;
     },
   });
+
+  // Запросы без ответа от beforeResponse: ошибка upstream (mockttp сам отдаёт 502) или обрыв клиента.
+  const flushLeft = (id: string, status: number) => {
+    const st = inflight.get(id);
+    if (!st) return;
+    inflight.delete(id);
+    log.push({
+      method: st.method,
+      host: st.entryHost,
+      path: st.path,
+      status,
+      ...(st.thirdParty ? { thirdParty: true } : {}),
+    });
+  };
+  await server.on('response', (res) => flushLeft(res.id, 0));
+  await server.on('abort', (req) => flushLeft(req.id, 0));
 
   await server.start(opts.port);
 

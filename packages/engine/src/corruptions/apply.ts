@@ -41,7 +41,11 @@ function setPath(root: unknown, steps: Step[], value: unknown): boolean {
   }
   if (cur === null || typeof cur !== 'object') return false;
   const last = steps[steps.length - 1]!;
-  if (typeof last === 'number' ? !Array.isArray(cur) : Array.isArray(cur)) return false;
+  if (typeof last === 'number') {
+    if (!Array.isArray(cur) || last >= cur.length) return false;
+  } else if (Array.isArray(cur) || !Object.prototype.hasOwnProperty.call(cur, last)) {
+    return false;
+  }
   cur[last] = value;
   return true;
 }

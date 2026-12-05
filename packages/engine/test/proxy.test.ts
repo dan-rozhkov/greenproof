@@ -17,7 +17,7 @@ let extra: Array<{ close: (cb?: () => void) => unknown }> = [];
 
 beforeEach(async () => {
   app = await startDemoApp(0);
-  proxy = await startProxy({ upstream: app!.url, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
+  proxy = await startProxy({ upstream: app!.url, insecureUpstream: true, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
 });
 afterEach(async () => {
   await proxy?.stop();
@@ -107,7 +107,7 @@ describe('proxy reverse mode', () => {
     });
     await new Promise<void>((r) => gz.listen(0, '127.0.0.1', r));
     extra.push(gz);
-    const p2 = await startProxy({ upstream: `http://127.0.0.1:${(gz.address() as any).port}`, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
+    const p2 = await startProxy({ upstream: `http://127.0.0.1:${(gz.address() as any).port}`, insecureUpstream: true, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
     try {
       p2.setActive(rule('g', { json_path: '$.a.b', value: 2 }, '/x'));
       const r = await fetch(`http://127.0.0.1:${p2.port}/x`);
@@ -156,7 +156,9 @@ describe('proxy forward mode', () => {
     await new Promise<void>((r) => target.listen(0, '127.0.0.1', r));
     extra.push(target);
     const port = (target.address() as any).port;
-    // upstream cert is untrusted by proxy by default; the proxy trusts via ignoreHostHttpsErrors for test targets
+    await proxy!.stop();
+    // the HTTPS target is the app under test (first-party), so rules apply to it
+    proxy = await startProxy({ upstream: `https://localhost:${port}`, insecureUpstream: true, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
     const agent = new ProxyAgent({ uri: base(), requestTls: { ca: await readFile(proxy!.caCertPath, 'utf8') } });
     const r = await ufetch(`https://localhost:${port}/secure/1`, { dispatcher: agent });
     expect(await r.json()).toEqual({ secure: true });
@@ -170,5 +172,90 @@ describe('proxy forward mode', () => {
     log = proxy!.takeLog();
     expect(log[0]).toMatchObject({ status: 503, corruptedBy: 's' });
     await agent.close();
+  });
+});
+
+describe('proxy review fixes', () => {
+  const waitLog = async (n: number) => {
+    const acc: any[] = [];
+    for (let i = 0; i < 40 && acc.length < n; i++) {
+      acc.push(...proxy!.takeLog());
+      if (acc.length < n) await new Promise((r) => setTimeout(r, 50));
+    }
+    return acc;
+  };
+
+  it('forwards the upstream Host header on reverse requests', async () => {
+    const seen: string[] = [];
+    const h = createHttp((q, s) => { seen.push(String(q.headers.host)); s.end('ok'); });
+    await new Promise<void>((r) => h.listen(0, '127.0.0.1', r));
+    extra.push(h);
+    const up = `127.0.0.1:${(h.address() as any).port}`;
+    const p2 = await startProxy({ upstream: `http://${up}`, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
+    try {
+      await fetch(`http://localhost:${p2.port}/a`);
+      p2.setActive(rule('s', { strip_header: 'x-a' }, '/b'));
+      await fetch(`http://localhost:${p2.port}/b`, { headers: { 'x-a': '1' } });
+      expect(seen).toEqual([up, up]);
+    } finally { await p2.stop(); }
+  });
+
+  it('logs status 0 when upstream is down', async () => {
+    await app!.stop();
+    const r = await fetch(`${base()}/api/plan`, { headers: auth }).catch(() => undefined);
+    void r;
+    const log = await waitLog(1);
+    expect(log[0]).toMatchObject({ path: '/api/plan', status: 0 });
+    app = undefined;
+  });
+
+  it('logs aborted delayed request', async () => {
+    proxy!.setActive(rule('d', { delay_ms: 30000 }));
+    const ac = new AbortController();
+    const p = fetch(`${base()}/api/plan`, { headers: auth, signal: ac.signal }).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 150));
+    ac.abort();
+    await p;
+    const log = await waitLog(1);
+    expect(log[0]).toMatchObject({ path: '/api/plan', status: 0 });
+  });
+
+  it('does not corrupt third-party hosts and flags them', async () => {
+    const other = createHttp((_q, s) => { s.writeHead(200, { 'content-type': 'application/json' }); s.end('{"x":1}'); });
+    await new Promise<void>((r) => other.listen(0, '127.0.0.1', r));
+    extra.push(other);
+    const ourl = `http://localhost:${(other.address() as any).port}`;
+    proxy!.setActive(rule('all', { fail: 500 }, '/**', '*'));
+    const agent = new ProxyAgent(base());
+    const r = await ufetch(`${ourl}/api/x`, { dispatcher: agent });
+    expect(r.status).toBe(200);
+    await r.text();
+    await agent.close();
+    const log = proxy!.takeLog();
+    expect(log[0]).toMatchObject({ thirdParty: true, status: 200 });
+    expect(log[0]!.corruptedBy).toBeUndefined();
+  });
+
+  it('joins upstream path prefix', async () => {
+    const paths: string[] = [];
+    const h = createHttp((q, s) => { paths.push(q.url!); s.end('ok'); });
+    await new Promise<void>((r) => h.listen(0, '127.0.0.1', r));
+    extra.push(h);
+    const p2 = await startProxy({ upstream: `http://127.0.0.1:${(h.address() as any).port}/app/`, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
+    try {
+      await fetch(`http://127.0.0.1:${p2.port}/api/x?q=1`);
+      expect(paths).toEqual(['/app/api/x?q=1']);
+      expect(p2.takeLog()[0]!.path).toBe('/api/x');
+    } finally { await p2.stop(); }
+  });
+
+  it('reuses an existing CA in caDir', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'gp-ca-'));
+    const a = await startProxy({ upstream: app!.url, caDir: dir });
+    const c1 = await readFile(a.caCertPath, 'utf8');
+    await a.stop();
+    const b = await startProxy({ upstream: app!.url, caDir: dir });
+    expect(await readFile(b.caCertPath, 'utf8')).toBe(c1);
+    await b.stop();
   });
 });

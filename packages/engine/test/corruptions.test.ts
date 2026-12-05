@@ -64,6 +64,10 @@ describe('applyAction', () => {
     expect(applyAction({ json_path: '$.a.b', value: 1 }, res('{"x":1}'))).toBe('not_applicable');
     expect(applyAction({ json_path: '$..a', value: 1 }, res('{"a":1}'))).toBe('not_applicable');
   });
+  it('json_path does not create keys or sparse array entries', () => {
+    expect(applyAction({ json_path: '$.a.c', value: 1 }, res('{"a":{"b":1}}'))).toBe('not_applicable');
+    expect(applyAction({ json_path: '$.a[3]', value: 1 }, res('{"a":[1]}'))).toBe('not_applicable');
+  });
   it('delay_ms and strip_header leave response unchanged', () => {
     const base = res('{"a":1}');
     expect(applyAction({ delay_ms: 10 }, base)).toEqual(base);
@@ -108,6 +112,15 @@ describe('deriveCatalog', () => {
     for (const r of a) if (!r.id.startsWith('drop-auth')) perArea.set(r.area!, (perArea.get(r.area!) ?? 0) + 1);
     for (const n of perArea.values()) expect(n).toBeLessThanOrEqual(2);
     expect(perArea.get('/api/plan')).toBe(2);
+  });
+  it('keeps a spread of templates under the cap', () => {
+    const l = [e('GET', '/api/a/x', 'application/json'), e('GET', '/api/a/y', 'application/json'), e('GET', '/api/a/z', 'application/json')];
+    const kept = deriveCatalog(l, { maxPerArea: 3 }).filter((r) => !r.id.startsWith('drop-auth'));
+    expect(new Set(kept.map((r) => r.id.split(':')[0])).size).toBe(3);
+  });
+  it('skips third-party entries', () => {
+    const l = [{ ...e('GET', '/api/p', 'application/json'), thirdParty: true }];
+    expect(deriveCatalog(l, { maxPerArea: 8 })).toEqual([]);
   });
   it('exports templates and version', () => {
     expect(DEFAULT_TEMPLATES.length).toBe(6);
