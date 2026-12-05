@@ -162,6 +162,23 @@ describe('getFile', () => {
     expect(await c.getFile(1, 'o/r', 'f', 'main').catch((e) => e)).toBeInstanceOf(GitHubRateLimitError);
   });
 
+  it('429 на contents и на проверке репозитория → GitHubRateLimitError', async () => {
+    const c = mk();
+    await c.installationToken(1);
+    fake.rateLimit = { status: 429, headers: { 'retry-after': '7' } };
+    const e = await c.getFile(1, 'o/r', 'f', 'main').catch((x) => x);
+    expect(e).toBeInstanceOf(GitHubRateLimitError);
+    expect(e.retryAfterSec).toBe(7);
+  });
+
+  it('429 только на проверке репозитория (после 404 файла) → GitHubRateLimitError', async () => {
+    const c = mk();
+    await c.installationToken(1);
+    fake.repoStatus = 429;
+    const e = await c.getFile(1, 'o/r', 'missing', 'main').catch((x) => x);
+    expect(e).toBeInstanceOf(GitHubRateLimitError);
+  });
+
   it('JSON-ответ (каталог/подмодуль) → null', async () => {
     fake.jsonPaths.add('o/r@main:greenproof.yml');
     expect(await mk().getFile(1, 'o/r', 'greenproof.yml', 'main')).toBeNull();

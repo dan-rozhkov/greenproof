@@ -17,6 +17,9 @@ export interface FakeGitHub {
   /** заголовки ответа на любой запрос с лимитом, статус; пока задано, отвечает всем */
   rateLimit?: { status: number; headers: Record<string, string> };
   repoRequests: number;
+  /** принудительный статус для GET /repos/{repo} */
+  repoStatus?: number;
+  
   /** токены, которые сервер считает недействительными (401 на contents) */
   badTokens: Set<string>;
   lastFileRequest?: { url: string; accept?: string; authorization?: string };
@@ -52,6 +55,7 @@ export async function startFakeGitHub(): Promise<FakeGitHub> {
     if (req.method === 'GET' && rp) {
       fake.repoRequests++;
       const ok = fake.repos.size === 0 || fake.repos.has(rp[1]!);
+      if (fake.repoStatus) return void res.writeHead(fake.repoStatus, { 'retry-after': '3' }).end('{}');
       return void res.writeHead(ok ? 200 : 404).end('{}');
     }
     const c = /^\/repos\/([^/]+\/[^/]+)\/contents\/(.+)$/.exec(url.pathname);

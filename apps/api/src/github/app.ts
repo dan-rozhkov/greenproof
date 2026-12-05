@@ -149,10 +149,10 @@ export function createGitHubClient(opts: GitHubClientOptions): GitHubClient & { 
     const res = await fetch(url, {
       headers: { authorization: `Bearer ${token}`, accept, 'user-agent': 'greenproof', 'x-github-api-version': '2022-11-28' },
     });
+    const limited = await rateLimitOf(res);
+    if (limited) throw limited;
     if (res.status === 401 || res.status === 403) {
       cache.delete(installationId);
-      const limited = await rateLimitOf(res);
-      if (limited) throw limited;
       if (res.status === 401 && retry401) {
         await drain(res);
         return request(installationId, url, accept, false);
