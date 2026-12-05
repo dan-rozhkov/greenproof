@@ -33,3 +33,27 @@ describe('migrate', () => {
     } finally { await t2.drop(); }
   });
 });
+
+describe('migrate: ошибки', () => {
+  it('пробрасывает исходную ошибку SQL, а не ошибку отката', async () => {
+    const { mkdtemp, writeFile } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    const dir = await mkdtemp(path.join(tmpdir(), 'gpmig-'));
+    await writeFile(path.join(dir, '001_bad.sql'), 'SELECT * FROM table_that_does_not_exist;');
+    const queries: string[] = [];
+    let released: unknown = 'не вызван';
+    const client = {
+      query: async (q: string) => {
+        queries.push(q);
+        if (q === 'ROLLBACK' || q.startsWith('SELECT pg_advisory_unlock')) throw new Error('соединение потеряно');
+        if (q.includes('table_that_does_not_exist')) throw new Error('исходная ошибка SQL');
+        return { rows: [] };
+      },
+      release: (e?: unknown) => { released = e; },
+    };
+    const db = { connect: async () => client } as never;
+    await expect(migrate(db, dir)).rejects.toThrow('исходная ошибка SQL');
+    expect(released).toBeTruthy();
+  });
+});

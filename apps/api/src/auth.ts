@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -15,7 +15,7 @@ export function hashToken(token: string): string {
 }
 
 /** Выпускает токен `gp_<32 hex>`; в БД уходит только SHA-256, открытый токен возвращается один раз. */
-export async function issueToken(db: Pool, tenantId: string): Promise<string> {
+export async function issueToken(db: Pool | PoolClient, tenantId: string): Promise<string> {
   const token = `gp_${randomBytes(16).toString('hex')}`;
   await db.query('INSERT INTO api_tokens (tenant_id, token_sha256) VALUES ($1, $2)', [tenantId, hashToken(token)]);
   return token;
@@ -26,7 +26,7 @@ const UNAUTHORIZED = { error: 'unauthorized', message: 'Нужен действ�
 export function makeRequireToken(db: Pool) {
   return async function requireToken(request: FastifyRequest, reply: FastifyReply): Promise<void> {
     const header = request.headers.authorization;
-    const m = typeof header === 'string' ? /^Bearer (\S+)$/.exec(header) : null;
+    const m = typeof header === 'string' ? /^Bearer +(\S+)$/i.exec(header) : null;
     const token = m?.[1];
     // Неверный формат отсекаем до обращения к БД.
     if (token === undefined || !TOKEN_RE.test(token)) {

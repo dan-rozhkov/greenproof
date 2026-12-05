@@ -13,8 +13,19 @@ const db = createPool(loadConfig().databaseUrl);
 try {
   await migrate(db);
   const tenantId = randomUUID();
-  await db.query('INSERT INTO tenants (id, name) VALUES ($1, $2)', [tenantId, name]);
-  const token = await issueToken(db, tenantId);
+  const client = await db.connect();
+  let token: string;
+  try {
+    await client.query('BEGIN');
+    await client.query('INSERT INTO tenants (id, name) VALUES ($1, $2)', [tenantId, name]);
+    token = await issueToken(client, tenantId);
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
   console.log(`tenantId: ${tenantId}`);
   console.log(`token: ${token}`);
   console.log('Токен показан один раз, сохраните его.');

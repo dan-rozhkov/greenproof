@@ -21,6 +21,14 @@ declare module 'fastify' {
 
 export function buildServer(deps: ServerDeps): FastifyInstance {
   const app = Fastify({ logger: false, bodyLimit: 20 * 1024 * 1024 });
+  app.setErrorHandler((err: Error & { statusCode?: number }, request, reply) => {
+    const status = err.statusCode ?? 500;
+    if (status >= 500) {
+      request.log.error({ err }, 'ошибка запроса');
+      return reply.code(status).send({ error: 'internal_error', message: 'Внутренняя ошибка сервиса' });
+    }
+    return reply.code(status).send({ error: 'bad_request', message: err.message });
+  });
   app.decorateRequest('tenantId', '');
   app.decorate('requireToken', makeRequireToken(deps.db));
   app.get('/healthz', async () => ({ ok: true }));

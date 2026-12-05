@@ -14,7 +14,8 @@ CREATE TABLE api_tokens (
 
 CREATE TABLE installations (
   id bigint PRIMARY KEY,
-  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  -- NULL до привязки установки админом (link-installation)
+  tenant_id uuid REFERENCES tenants(id) ON DELETE CASCADE,
   account_login text NOT NULL,
   suspended_at timestamptz,
   deleted_at timestamptz
@@ -22,12 +23,13 @@ CREATE TABLE installations (
 
 CREATE TABLE repos (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  tenant_id uuid REFERENCES tenants(id) ON DELETE CASCADE,
   installation_id bigint REFERENCES installations(id),
-  full_name text NOT NULL UNIQUE,
+  full_name text NOT NULL,
   base_url text,
   variables jsonb NOT NULL DEFAULT '{}',
-  egress_allow text[] NOT NULL DEFAULT '{}'
+  egress_allow text[] NOT NULL DEFAULT '{}',
+  UNIQUE NULLS NOT DISTINCT (tenant_id, full_name)
 );
 
 CREATE TABLE repo_secrets (

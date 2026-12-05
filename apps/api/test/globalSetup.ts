@@ -24,11 +24,17 @@ export async function setup(): Promise<void> {
   if (process.env.GREENPROOF_TEST_DATABASE_URL) return;
   const password = 'gp_test_pw';
   container = execFileSync('docker', ['run', '-d', '--rm', '-e', `POSTGRES_PASSWORD=${password}`, '-p', '127.0.0.1::5432', 'postgres:16-alpine'], { encoding: 'utf8' }).trim();
+  try {
   const mapped = execFileSync('docker', ['port', container, '5432/tcp'], { encoding: 'utf8' }).trim().split('\n')[0]!;
   const port = mapped.slice(mapped.lastIndexOf(':') + 1);
   const url = `postgres://postgres:${password}@127.0.0.1:${port}/postgres`;
   await waitReady(url);
   process.env.GREENPROOF_TEST_DATABASE_URL = url;
+  } catch (e) {
+    execFileSync('docker', ['stop', container], { stdio: 'ignore' });
+    container = null;
+    throw e;
+  }
 }
 
 export async function teardown(): Promise<void> {

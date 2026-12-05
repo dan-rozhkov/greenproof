@@ -3,11 +3,8 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import type { Pool } from 'pg';
 
-/**
- * SQL читается из src/db/migrations относительно корня пакета: путь верен и из src/db, и из dist/db,
- * поэтому копировать файлы в dist при сборке не нужно.
- */
-export const DEFAULT_MIGRATIONS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../src/db/migrations');
+/** SQL лежит рядом с модулем: src/db/migrations; сборка копирует его в dist/db/migrations. */
+export const DEFAULT_MIGRATIONS_DIR = fileURLToPath(new URL('./migrations', import.meta.url));
 
 const LOCK_KEY = 7_340_002;
 
@@ -16,6 +13,7 @@ export async function migrate(db: Pool, dir: string = DEFAULT_MIGRATIONS_DIR): P
   const files = (await readdir(dir)).filter((f) => f.endsWith('.sql')).sort();
   const client = await db.connect();
   const applied: string[] = [];
+  let broken = false;
   try {
     await client.query('SELECT pg_advisory_lock($1)', [LOCK_KEY]);
     await client.query(`CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -33,16 +31,22 @@ export async function migrate(db: Pool, dir: string = DEFAULT_MIGRATIONS_DIR): P
         await client.query('COMMIT');
         applied.push(name);
       } catch (err) {
-        await client.query('ROLLBACK');
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          broken = true;
+        }
         throw err;
       }
     }
   } finally {
     try {
       await client.query('SELECT pg_advisory_unlock($1)', [LOCK_KEY]);
-    } finally {
-      client.release();
+    } catch {
+      broken = true;
     }
+    // Сломанное соединение выбрасываем из пула, чтобы не потерять advisory-lock.
+    client.release(broken ? new Error('соединение миграции повреждено') : undefined);
   }
   return applied;
 }

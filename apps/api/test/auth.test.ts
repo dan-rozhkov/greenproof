@@ -76,4 +76,39 @@ describe('токены API', () => {
     }
     expect(queries).toBe(0);
   });
+
+  it('схема Bearer регистронезависима, допускает несколько пробелов', async () => {
+    const id = await tenant(t.pool);
+    const token = await issueToken(t.pool, id);
+    const s = app();
+    for (const h of [`bearer ${token}`, `BEARER   ${token}`]) {
+      const r = await s.inject({ url: '/_whoami', headers: { authorization: h } });
+      expect(r.statusCode).toBe(200);
+    }
+  });
+
+  it('5xx отдаёт общий русский текст без деталей, 4xx сохраняют сообщение', async () => {
+    const s = app();
+    s.get('/_boom', async () => { throw new Error('секретная деталь: пароль БД'); });
+    s.get('/_bad', async () => { throw Object.assign(new Error('плохой запрос'), { statusCode: 400 }); });
+    const r5 = await s.inject({ url: '/_boom' });
+    expect(r5.statusCode).toBe(500);
+    expect(r5.body).not.toContain('секретная');
+    expect(r5.json().message).toBe('Внутренняя ошибка сервиса');
+    const r4 = await s.inject({ url: '/_bad' });
+    expect(r4.statusCode).toBe(400);
+    expect(r4.json().message).toBe('плохой запрос');
+  });
+
+  it('issueToken принимает клиента транзакции', async () => {
+    const c = await t.pool.connect();
+    try {
+      await c.query('BEGIN');
+      const id = (await c.query(`INSERT INTO tenants (id, name) VALUES (gen_random_uuid(), 'tx') RETURNING id`)).rows[0].id;
+      const token = await issueToken(c, id);
+      await c.query('ROLLBACK');
+      const r = await t.pool.query('SELECT 1 FROM api_tokens WHERE token_sha256=$1', [hashToken(token)]);
+      expect(r.rowCount).toBe(0);
+    } finally { c.release(); }
+  });
 });
