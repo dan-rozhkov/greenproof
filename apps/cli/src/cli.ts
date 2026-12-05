@@ -20,9 +20,16 @@ class UserError extends Error {}
 
 const MODES = ['base_url', 'system', 'both'] as const;
 
-async function standAvailable(url: string): Promise<boolean> {
+async function standAvailable(raw: string): Promise<boolean> {
   try {
-    await fetch(url, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+    const u = new URL(raw);
+    const headers: Record<string, string> = {};
+    if (u.username || u.password) {
+      headers.authorization = `Basic ${Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString('base64')}`;
+      u.username = '';
+      u.password = '';
+    }
+    await fetch(u, { method: 'GET', headers, redirect: 'manual', signal: AbortSignal.timeout(10_000) });
     return true;
   } catch {
     return false;
@@ -43,6 +50,14 @@ async function readCatalog(file: string) {
     throw new UserError(`Некорректный каталог ${file}: ${msg}`);
   }
   return res.data;
+}
+
+function parsePort(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const t = raw.trim();
+  const n = Number(t);
+  if (!/^\d+$/.test(t) || n < 1 || n > 65535) throw new UserError(`GREENPROOF_PROXY_PORT: ожидается порт 1..65535, получено "${raw}"`);
+  return n;
 }
 
 function summary(r: Report, htmlPath: string): string {
@@ -93,9 +108,7 @@ program
     if (!(await standAvailable(url))) {
       throw new UserError(`Стенд недоступен: ${url}. Укажите доступный base_url или запустите агента в CI (модель B)`);
     }
-    const portEnv = process.env.GREENPROOF_PROXY_PORT;
-    const proxyPort = portEnv ? Number(portEnv) : undefined;
-    if (proxyPort !== undefined && !Number.isInteger(proxyPort)) throw new UserError(`GREENPROOF_PROXY_PORT: не число: ${portEnv}`);
+    const proxyPort = parsePort(process.env.GREENPROOF_PROXY_PORT);
     const workDir = await mkdtemp(join(tmpdir(), 'greenproof-run-'));
     try {
       const report = await runSensitivity({ dir, config, workDir, ...(proxyPort !== undefined ? { proxyPort } : {}) });
@@ -119,7 +132,7 @@ program
       throw new UserError(`Не удалось прочитать ${file}: ${(e as Error).message}`);
     }
     const res = ReportSchema.safeParse(raw);
-    if (!res.success) throw new UserError(`${file}: не похож на отчёт greenproof (${res.error.issues[0]?.message ?? 'ошибка схемы'})`);
+    if (!res.success) throw new UserError(`${file}: не похож на отчёт greenproof (${res.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')})`);
     const out = await writeReport(resolve(o.out), res.data);
     console.log(`Отчёт: ${out.html}`);
   });

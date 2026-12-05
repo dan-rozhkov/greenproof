@@ -78,7 +78,7 @@ WebdriverIO — включая наборы, написанные руками �
 ```bash
 npm install
 npm run build
-npx greenproof run fixtures/suite-playwright --base-url http://127.0.0.1:3000
+npm run greenproof -- run fixtures/suite-playwright --base-url http://127.0.0.1:3000
 ```
 
 Стенд должен быть уже запущен: перед стартом CLI делает `GET` на `base_url`
@@ -89,7 +89,7 @@ npx greenproof run fixtures/suite-playwright --base-url http://127.0.0.1:3000
 `GREENPROOF_PROXY_PORT`.
 
 Отчёт: `greenproof-report/index.html` и `greenproof-report/report.json`.
-Перерисовать HTML из JSON: `npx greenproof report greenproof-report/report.json --out <dir>`.
+Перерисовать HTML из JSON: `npm run greenproof -- report greenproof-report/report.json --out <dir>`.
 
 Коды выхода: `0` — отчёт создан (в том числе с «чувствительность недоступна»);
 `2` — ошибка конфигурации или стенд недоступен; `1` — внутренняя ошибка.

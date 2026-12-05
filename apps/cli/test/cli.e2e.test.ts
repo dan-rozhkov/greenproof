@@ -22,6 +22,13 @@ const run = (args: string[], env: Record<string, string> = {}): Promise<Res> =>
     });
   });
 
+const MINIMAL_REPORT = {
+  schemaVersion: 1, catalogVersion: 'x', startedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:00:01.000Z', durationMs: 1000,
+  config: { command: 'c', mode: 'both', base_url: 'http://127.0.0.1:1' }, degraded: [], partial: false,
+  sensitivity: { status: 'available' }, budget: { limitMinutes: 60, usedMinutes: 0 },
+  signals: [], tests: [], corruptions: [], attempts: [], summary: { tests: 0, harmful: 0, catchesNothing: 0, uncaughtCorruptions: [] },
+};
+
 let app: { url: string; stop(): Promise<void> };
 let tmp: string;
 let catalog: string;
@@ -57,9 +64,10 @@ describe('greenproof CLI', () => {
   });
 
   it('report: re-renders HTML from JSON', async () => {
-    const out = join(tmp, 'out');
+    const input = join(tmp, 'in-report.json');
     const out2 = join(tmp, 'out-re');
-    const r = await run(['report', join(out, 'report.json'), '--out', out2]);
+    await writeFile(input, JSON.stringify(MINIMAL_REPORT));
+    const r = await run(['report', input, '--out', out2]);
     expect(r.code, r.stderr).toBe(0);
     expect(await readFile(join(out2, 'index.html'), 'utf8')).toContain('<html');
   });
@@ -70,6 +78,29 @@ describe('greenproof CLI', () => {
     expect(r.code).toBe(2);
     expect(r.stderr).toContain('Стенд недоступен: http://127.0.0.1:1. Укажите доступный base_url или запустите агента в CI (модель B)');
     await expect(readdir(out)).rejects.toThrow();
+  });
+
+  it('base_url with userinfo is probed without credentials in URL', { timeout: 300_000 }, async () => {
+    const u = new URL(app.url);
+    u.username = 'u';
+    u.password = 'p';
+    const r = await run(['run', suite, '--base-url', u.href.replace(/\/$/, ''), '--catalog', catalog, '--out', join(tmp, 'out-userinfo')]);
+    expect(r.stderr).not.toContain('Стенд недоступен');
+  });
+
+  it.each(['70000', ' ', '0', '12ab'])('invalid GREENPROOF_PROXY_PORT %j: exit 2', async (v) => {
+    const r = await run(['run', suite, '--base-url', app.url, '--catalog', catalog, '--out', join(tmp, 'out-badport')], { GREENPROOF_PROXY_PORT: v });
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('GREENPROOF_PROXY_PORT');
+  });
+
+  it('report: lists schema issues with paths', async () => {
+    const bad = join(tmp, 'bad.json');
+    await writeFile(bad, JSON.stringify({ ...MINIMAL_REPORT, durationMs: 'x', partial: 1 }));
+    const r = await run(['report', bad, '--out', join(tmp, 'out-bad')]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('durationMs');
+    expect(r.stderr).toContain('partial');
   });
 
   it('missing config: exit 2', async () => {
