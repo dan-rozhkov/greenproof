@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+<testsuite name="api" time="0.1" disabled="0" errors="0" tests="3" failures="1" skipped="1" hostname="host">
+	<testcase name="lists users" time="0.0123" classname="test" file="/repo/test/api.test.mjs"/>
+	<testcase name="creates user" time="0.0456" classname="test" file="/repo/test/api.test.mjs">
+		<failure type="testCodeFailure" message="expected 201, got 500">
+[Error [ERR_ASSERTION]: expected 201, got 500] { code: 'ERR_ASSERTION' }
+		</failure>
+	</testcase>
+	<testcase name="deletes user" time="0" classname="test" file="/repo/test/api.test.mjs">
+		<skipped type="skipped" message="todo"/>
+	</testcase>
+</testsuite>
+</testsuites>

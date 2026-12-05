@@ -1,0 +1,33 @@
+import { z } from 'zod';
+
+export interface CorruptionRule {
+  id: string;
+  area?: string;
+  match: { method: string; path: string };
+  action: Action;
+}
+export type Action =
+  | { fail: number }
+  | { body: string }
+  | { json_path: string; value: unknown }
+  | { delay_ms: number }
+  | { strip_header: string }
+  | { redirect: string };
+
+export const CATALOG_VERSION = '2026-12-05.1';
+
+export const actionSchema: z.ZodType<Action> = z.union([
+  z.object({ fail: z.number().int().min(100).max(599) }).strict(),
+  z.object({ body: z.string() }).strict(),
+  z.object({ json_path: z.string(), value: z.unknown() }).strict(),
+  z.object({ delay_ms: z.number().int().nonnegative() }).strict(),
+  z.object({ strip_header: z.string() }).strict(),
+  z.object({ redirect: z.string() }).strict(),
+]) as z.ZodType<Action>;
+
+export const corruptionRuleSchema: z.ZodType<CorruptionRule> = z.object({
+  id: z.string().min(1),
+  area: z.string().optional(),
+  match: z.object({ method: z.string().min(1), path: z.string().min(1) }),
+  action: actionSchema,
+});

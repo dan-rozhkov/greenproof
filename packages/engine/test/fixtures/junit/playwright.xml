@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites id="" name="" tests="4" failures="1" skipped="1" errors="0" time="5.123">
+<testsuite name="login.spec.ts" timestamp="2026-12-05T10:00:00.000Z" hostname="chromium" tests="3" failures="1" skipped="1" time="3.2" errors="0">
+<testcase name="login › shows form" classname="login.spec.ts" time="1.234">
+</testcase>
+<testcase name="login › rejects bad password" classname="login.spec.ts" time="1.5">
+<failure message="login.spec.ts:12:5 › login › rejects bad password" type="FAILURE">
+<![CDATA[  [chromium] › login.spec.ts:12:5 › login › rejects bad password
+
+    Error: expect(received).toBeVisible()
+]]>
+</failure>
+</testcase>
+<testcase name="login › remember me" classname="login.spec.ts" time="0">
+<skipped/>
+</testcase>
+</testsuite>
+<testsuite name="cart.spec.ts" timestamp="2026-12-05T10:00:04.000Z" hostname="chromium" tests="1" failures="0" skipped="0" time="1.9" errors="0">
+<testcase name="cart › adds item" classname="cart.spec.ts" time="1.9">
+</testcase>
+</testsuite>
+</testsuites>
