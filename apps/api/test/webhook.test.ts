@@ -7,6 +7,7 @@ import { GitHubAccessError, GitHubConfigError, GitHubRateLimitError, type GitHub
 import { linkInstallation } from '../src/installations.js';
 import { reprocessPendingDeliveries } from '../src/routes/github.js';
 import { createTestDb, type TestDb } from './helpers.js';
+import { gateStubs } from './github/fake-client.js';
 
 const SECRET = 'whsec';
 const SHA = 'a'.repeat(40);
@@ -16,6 +17,9 @@ class FakeClient implements GitHubClient {
   calls: string[] = [];
   failWith: Error | undefined;
   async installationToken(): Promise<{ token: string; expiresAt: string }> { throw new Error('не используется'); }
+  listPullFiles = gateStubs.listPullFiles;
+  createCheckRun = gateStubs.createCheckRun;
+  updateCheckRun = gateStubs.updateCheckRun;
   async getFile(installationId: number, repo: string, path: string, ref: string): Promise<string | null> {
     this.calls.push(`${installationId}:${repo}@${ref}:${path}`);
     if (this.failWith) throw this.failWith;

@@ -5,7 +5,40 @@ export interface GitHubClient {
   installationToken(installationId: number, opts?: { minValidityMs?: number }): Promise<{ token: string; expiresAt: string }>;
   /** Токен выпускается и кэшируется внутри. null = файла нет (или это каталог/подмодуль). */
   getFile(installationId: number, repo: string, path: string, ref: string): Promise<string | null>;
+  /** Файлы PR (постранично). ≥ 3000 — `GateTooLargeError`; нет прав приложения — `GitHubPermissionError`. */
+  listPullFiles(installationId: number, repo: string, prNumber: number): Promise<{ path: string; status: string }[]>;
+  /** Создаёт check run, возвращает его id. */
+  createCheckRun(installationId: number, repo: string, p: CheckRunParams & { name: string; headSha: string }): Promise<number>;
+  updateCheckRun(installationId: number, repo: string, checkRunId: number, patch: CheckRunParams): Promise<void>;
 }
+
+export interface CheckRunParams {
+  status: 'queued' | 'in_progress' | 'completed';
+  conclusion?: 'success' | 'failure' | 'neutral';
+  output?: { title: string; summary: string };
+  detailsUrl?: string;
+}
+
+/** Приложению не хватает прав (checks / pull_requests): гейт молчит, push-прогоны работают. */
+export class GitHubPermissionError extends Error {
+  code = 'gate_permissions_missing' as const;
+  constructor(what: string) {
+    super(`У приложения greenproof нет прав для ${what}: обновите права приложения (checks: write, pull_requests: read, deployments: read).`);
+    this.name = 'GitHubPermissionError';
+  }
+}
+
+/** GitHub отдаёт не больше 3000 файлов PR и не сообщает о превышении. */
+export class GateTooLargeError extends Error {
+  code = 'gate_too_large' as const;
+  constructor() {
+    super('PR слишком большой: GitHub отдаёт не больше 3000 файлов');
+    this.name = 'GateTooLargeError';
+  }
+}
+
+export const CHECK_RUN_NAME = 'greenproof / test strength';
+const PULL_FILES_LIMIT = 3000;
 
 /** Неверная настройка приложения (JWT отклонён): не «доступ отозван». */
 export class GitHubConfigError extends Error {
@@ -146,10 +179,18 @@ export function createGitHubClient(opts: GitHubClientOptions): GitHubClient & { 
     return p;
   }
 
-  async function request(installationId: number, url: string, accept: string, retry401: boolean): Promise<Response> {
+  async function request(installationId: number, url: string, accept: string, retry401: boolean, init: { method?: string; body?: unknown } = {}): Promise<Response> {
     const { token } = await installationToken(installationId);
     const res = await fetch(url, {
-      headers: { authorization: `Bearer ${token}`, accept, 'user-agent': 'greenproof', 'x-github-api-version': '2022-11-28' },
+      ...(init.method ? { method: init.method } : {}),
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept,
+        'user-agent': 'greenproof',
+        'x-github-api-version': '2022-11-28',
+        ...(init.body !== undefined ? { 'content-type': 'application/json' } : {}),
+      },
+      ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
     });
     const limited = await rateLimitOf(res);
     if (limited) throw limited;
@@ -157,15 +198,66 @@ export function createGitHubClient(opts: GitHubClientOptions): GitHubClient & { 
       cache.delete(installationId);
       if (res.status === 401 && retry401) {
         await drain(res);
-        return request(installationId, url, accept, false);
+        return request(installationId, url, accept, false, init);
       }
     }
     return res;
   }
 
+  const JSON_ACCEPT = 'application/vnd.github+json';
+
+  /** 403/404 «нет прав» на запись/чтение для гейта → GitHubPermissionError; прочие не-2xx — обычная ошибка. */
+  async function checked(res: Response, what: string): Promise<Response> {
+    if (res.ok) return res;
+    await drain(res);
+    if (res.status === 403 || res.status === 401) throw new GitHubPermissionError(what);
+    throw new Error(`GitHub: ${what} завершилось со статусом ${res.status}`);
+  }
+
+  const checkBody = (p: Partial<CheckRunParams>) => ({
+    ...(p.status ? { status: p.status } : {}),
+    ...(p.conclusion ? { conclusion: p.conclusion } : {}),
+    ...(p.output ? { output: p.output } : {}),
+    ...(p.detailsUrl ? { details_url: p.detailsUrl } : {}),
+  });
+
   return {
     appJwt,
     installationToken,
+    async listPullFiles(installationId, repo, prNumber) {
+      const out: { path: string; status: string }[] = [];
+      for (let page = 1; page <= PULL_FILES_LIMIT / 100 + 1; page++) {
+        const res = await checked(
+          await request(installationId, `${api}/repos/${repo}/pulls/${prNumber}/files?per_page=100&page=${page}`, JSON_ACCEPT, true),
+          'чтения файлов PR',
+        );
+        const rows = (await res.json()) as { filename?: unknown; status?: unknown }[];
+        for (const r of rows) out.push({ path: String(r.filename), status: String(r.status) });
+        if (out.length >= PULL_FILES_LIMIT) throw new GateTooLargeError();
+        if (rows.length < 100) break;
+      }
+      return out;
+    },
+    async createCheckRun(installationId, repo, p) {
+      const res = await checked(
+        await request(installationId, `${api}/repos/${repo}/check-runs`, JSON_ACCEPT, true, {
+          method: 'POST',
+          body: { name: p.name, head_sha: p.headSha, ...checkBody(p) },
+        }),
+        'создания проверки',
+      );
+      const json = (await res.json()) as { id?: unknown };
+      if (typeof json.id !== 'number') throw new Error('GitHub: ответ создания проверки без id');
+      return json.id;
+    },
+    async updateCheckRun(installationId, repo, checkRunId, patch) {
+      await drain(
+        await checked(
+          await request(installationId, `${api}/repos/${repo}/check-runs/${checkRunId}`, JSON_ACCEPT, true, { method: 'PATCH', body: checkBody(patch) }),
+          'обновления проверки',
+        ),
+      );
+    },
     async getFile(installationId, repo, path, ref) {
       const encPath = path.split('/').map(encodeURIComponent).join('/');
       const res = await request(

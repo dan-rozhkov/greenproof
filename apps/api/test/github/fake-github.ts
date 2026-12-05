@@ -23,6 +23,12 @@ export interface FakeGitHub {
   /** токены, которые сервер считает недействительными (401 на contents) */
   badTokens: Set<string>;
   lastFileRequest?: { url: string; accept?: string; authorization?: string };
+  /** `${repo}#${pr}` → файлы PR (GET /pulls/{n}/files, постранично по per_page) */
+  pullFiles: Map<string, { filename: string; status: string }[]>;
+  /** все check run, созданные через POST /check-runs, и история их обновлений */
+  checkRuns: Array<{ id: number; repo: string; created: Record<string, unknown>; patches: Record<string, unknown>[]; authorization?: string }>;
+  /** принудительный статус для POST/PATCH check-runs (например 403) */
+  checksStatus?: number;
   close(): Promise<void>;
 }
 
@@ -37,6 +43,8 @@ export async function startFakeGitHub(): Promise<FakeGitHub> {
     jsonPaths: new Set(),
     repoRequests: 0,
     badTokens: new Set(),
+    pullFiles: new Map(),
+    checkRuns: [],
     close: () => new Promise((r) => server.close(() => r())),
   };
   const server = http.createServer((req, res) => {
@@ -50,6 +58,35 @@ export async function startFakeGitHub(): Promise<FakeGitHub> {
       if (inst.status !== 201) return void res.writeHead(inst.status).end('{}');
       res.writeHead(201, { 'content-type': 'application/json' });
       return void res.end(JSON.stringify({ token: inst.token, expires_at: inst.expiresAt }));
+    }
+    const pf = /^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/files$/.exec(url.pathname);
+    if (req.method === 'GET' && pf) {
+      const all = fake.pullFiles.get(`${pf[1]}#${pf[2]}`) ?? [];
+      const per = Number(url.searchParams.get('per_page') ?? 30);
+      const page = Number(url.searchParams.get('page') ?? 1);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return void res.end(JSON.stringify(all.slice((page - 1) * per, page * per)));
+    }
+    const cr = /^\/repos\/([^/]+\/[^/]+)\/check-runs(?:\/(\d+))?$/.exec(url.pathname);
+    if (cr && (req.method === 'POST' || req.method === 'PATCH')) {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        if (fake.checksStatus) return void res.writeHead(fake.checksStatus, { 'content-type': 'application/json' }).end(JSON.stringify({ message: 'Resource not accessible by integration' }));
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+        if (req.method === 'POST') {
+          const rec = { id: 5000 + fake.checkRuns.length, repo: cr[1]!, created: body, patches: [] as Record<string, unknown>[], authorization: req.headers.authorization };
+          fake.checkRuns.push(rec);
+          res.writeHead(201, { 'content-type': 'application/json' });
+          return void res.end(JSON.stringify({ id: rec.id }));
+        }
+        const rec = fake.checkRuns.find((c) => c.id === Number(cr[2]));
+        if (!rec) return void res.writeHead(404).end('{}');
+        rec.patches.push(body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return void res.end(JSON.stringify({ id: rec.id }));
+      });
+      return;
     }
     const rp = /^\/repos\/([^/]+\/[^/]+)$/.exec(url.pathname);
     if (req.method === 'GET' && rp) {
