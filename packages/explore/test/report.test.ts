@@ -29,6 +29,30 @@ const base = (): ExploreReport => ({
   context: { truncated: ['tests/big.spec.ts'] },
 });
 
+describe('модель в отчёте', () => {
+  it('стоимость известна: $X из $Y и токены', () => {
+    const r = base();
+    r.model = { ...r.model, costKnown: true, spentTokens: 1500, budgetTokens: 300000 };
+    const html = renderExploreHtml(r);
+    expect(html).toContain('$0.50 из $5.00');
+    expect(html).toContain('1500 токенов из 300000');
+    expect(html).not.toContain('стоимость неизвестна');
+  });
+  it('стоимость неизвестна, предупреждения экранируются', () => {
+    const r = base();
+    r.model = { ...r.model, costKnown: false, spentTokens: 10, budgetTokens: 300000, warnings: ['нет цены <b>'] };
+    const html = renderExploreHtml(r);
+    expect(html).toContain('стоимость неизвестна');
+    expect(html).toContain('10 токенов из 300000');
+    expect(html).toContain('нет цены &lt;b&gt;');
+    expect(html).not.toContain('$0.50');
+  });
+  it('старый отчёт без новых полей проходит схему', () => {
+    const m = ExploreReportSchema.parse(base()).model;
+    expect(m).toMatchObject({ costKnown: false, spentTokens: 0, budgetTokens: 0, warnings: [] });
+  });
+});
+
 describe('ExploreReportSchema', () => {
   it('принимает пример и подставляет droppedObserves по умолчанию', () => {
     expect(ExploreReportSchema.parse(base()).kind).toBe('laws');
@@ -156,6 +180,7 @@ describe('правки по ревью', () => {
   });
   it('деньги', () => {
     const r = base();
+    r.model.costKnown = true;
     r.model.spentUsd = 0.004;
     expect(renderExploreHtml(r)).toContain('&lt;$0.01 из $5.00');
     r.model.spentUsd = 0.456;

@@ -280,6 +280,11 @@ function exploreSummary(r: ExploreReport, htmlPath: string, laws: boolean): stri
     lines.push(pc.yellow(`Чувствительность недоступна: ${r.sensitivity.reason ?? 'причина не указана'}`));
   }
   for (const row of r.map ?? []) lines.push(`${row.lawId}: ${STATUS_LINE[row.status]}${row.tests.length ? ` (тесты: ${row.tests.length})` : ''}`);
+  if (r.model.called) {
+    const m = r.model;
+    lines.push(`Модель ${m.id}: ${m.costKnown ? `$${m.spentUsd.toFixed(4)} из $${m.budgetUsd}` : 'стоимость неизвестна'}; ${m.spentTokens ?? 0} токенов из ${m.budgetTokens ?? 0}`);
+    for (const w of m.warnings ?? []) lines.push(pc.yellow(`Предупреждение модели: ${w}`));
+  }
   if (r.degraded.includes('model-budget')) lines.push(pc.yellow('Бюджет модели исчерпан: отчёт частичный.'));
   if (r.partial && !r.degraded.includes('model-budget')) lines.push(pc.yellow('Проверено частично: бюджет закончился раньше, чем проверены все пары.'));
   if (laws) lines.push('Оракул и истории появятся в следующей версии — построена карта законов.');
@@ -394,6 +399,9 @@ program
 
     let modelCalled = false;
     let spentUsd = 0;
+    let spentTokens = 0;
+    let costKnown = false;
+    let warnings: string[] = [];
     let dropped: ExploreReport['dropped'] = [];
     let droppedObserves: DroppedObserve[] = [];
     let truncated: string[] = [];
@@ -428,7 +436,7 @@ program
           const mode = process.env.GREENPROOF_MODEL_MODE || undefined;
           if (mode !== undefined && mode !== 'replay' && mode !== 'record') throw new UserError(`Неизвестный GREENPROOF_MODEL_MODE "${mode}": допустимо replay или record`);
           if (mode && !process.env.GREENPROOF_MODEL_CASSETTE) throw new UserError('GREENPROOF_MODEL_CASSETTE не задан для режима кассеты');
-          model = createModelClient({ model: cfg.model, budgetUsd: cfg.budget.model_usd, budgetTokens: cfg.budget.model_tokens, secrets });
+          model = createModelClient({ model: cfg.model, budgetUsd: cfg.budget.model_usd, budgetTokens: cfg.budget.model_tokens, budgetUsdExplicit: cfg.model_usd_explicit, secrets });
           const ctx = await collectContext({ dir, area, areaCfg, walk, ...(cfg.login ? { login: cfg.login } : {}) });
           truncated = ctx.truncated;
           modelCalled = true;
@@ -451,6 +459,10 @@ program
           console.error(pc.yellow(e.message));
         } finally {
           spentUsd = model?.spentUsd ?? 0;
+          spentTokens = model?.spentTokens ?? 0;
+          costKnown = model?.costKnown ?? false;
+          warnings = [...(model?.warnings ?? [])];
+          for (const w of warnings) console.error(pc.yellow(`Предупреждение: ${w}`));
         }
       }
 
@@ -506,7 +518,7 @@ program
         startedAt: startedAt.toISOString(),
         finishedAt: finishedAt.toISOString(),
         durationMs: finishedAt.getTime() - startedAt.getTime(),
-        model: { id: cfg.model.id ?? '', spentUsd, budgetUsd: cfg.budget.model_usd, called: modelCalled },
+        model: { id: cfg.model.id ?? '', spentUsd, budgetUsd: cfg.budget.model_usd, called: modelCalled, costKnown, spentTokens, budgetTokens: cfg.budget.model_tokens, warnings },
         partial: partialModel || (map?.report.partial ?? false),
         degraded,
         laws: laws?.laws ?? [],

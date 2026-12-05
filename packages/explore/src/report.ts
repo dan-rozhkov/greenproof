@@ -38,7 +38,16 @@ export const ExploreReportSchema = z.object({
   startedAt: z.string(),
   finishedAt: z.string(),
   durationMs: z.number(),
-  model: z.object({ id: z.string(), spentUsd: z.number(), budgetUsd: z.number(), called: z.boolean() }),
+  model: z.object({
+    id: z.string(),
+    spentUsd: z.number(),
+    budgetUsd: z.number(),
+    called: z.boolean(),
+    costKnown: z.boolean().default(false),
+    spentTokens: z.number().default(0),
+    budgetTokens: z.number().default(0),
+    warnings: z.array(z.string()).default([]),
+  }),
   partial: z.boolean(),
   degraded: z.array(z.enum(['model-budget', 'no-accepted-laws', 'context-truncated'])),
   laws: z.array(law),
@@ -168,14 +177,18 @@ export function renderExploreHtml(r: ExploreReport): string {
   const trunc = r.context.truncated.length
     ? `<details><summary>Урезанный контекст: ${r.context.truncated.length}</summary><ul>${r.context.truncated.map((t) => `<li>${esc(t)}</li>`).join('')}</ul></details>`
     : '<p class="mut">Контекст не урезался.</p>';
-  const modelLine = r.model.called
-    ? `модель ${esc(r.model.id)}: ${esc(usd(r.model.spentUsd))} из ${esc(usd(r.model.budgetUsd))}`
+  const m = r.model;
+  const modelLine = m.called
+    ? `модель ${esc(m.id)}: ${m.costKnown ? `${esc(usd(m.spentUsd))} из ${esc(usd(m.budgetUsd))}` : 'стоимость неизвестна'}; ${esc(m.spentTokens ?? 0)} токенов из ${esc(m.budgetTokens ?? 0)}`
     : 'модель не вызывалась';
+  const warnings = (m.warnings ?? []).length
+    ? `<details open><summary>Предупреждения модели: ${m.warnings!.length}</summary><ul>${m.warnings!.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></details>`
+    : '';
   return `<!DOCTYPE html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>greenproof: законы области ${esc(r.area)}</title><style>${REPORT_CSS}${EXTRA_CSS}</style></head><body>
 <header><h1>Законы области ${esc(r.area)}</h1>
-<div class="mut">${modelLine}</div></header>
+<div class="mut">${modelLine}</div>${warnings}</header>
 <main>
 ${banners.join('\n')}
 <section aria-labelledby="h-sum"><h2 id="h-sum">Сводка</h2>${summary(r)}</section>
