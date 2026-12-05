@@ -25,6 +25,18 @@ const LOG_LIMIT = 4 * 1024 * 1024;
 const VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RESERVED = /^(GREENPROOF_|(http|https|no|all)_proxy$)/i;
 
+/** Код выхода 2 раннера со стендовой ошибкой → код прогона; иначе null. */
+export function mapStandFailure(code: number | null, stderr: string): { code: 'stand_unavailable' | 'stand_mismatch'; message: string } | null {
+  if (code !== 2) return null;
+  const lines = (re: RegExp) => stderr.split('\n').filter((l) => re.test(l)).join('\n');
+  const mismatch = lines(/отвечает не то приложение/);
+  if (mismatch) return { code: 'stand_mismatch', message: `Прогон не начат. ${tail(mismatch)}` };
+  if (/Стенд недоступен|Сертификат стенда/.test(stderr)) {
+    return { code: 'stand_unavailable', message: tail(lines(/Стенд недоступен|Сертификат стенда/)) + ' Или запустите агента в CI (модель B).' };
+  }
+  return null;
+}
+
 function maskAll(text: string, secrets: string[]): string {
   let out = text;
   for (const s of secrets.filter((x) => x.length >= 4).sort((a, b) => b.length - a.length)) out = out.split(s).join('***');
@@ -179,9 +191,8 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
         }
         return { report: parsed.data };
       }
-      if (res.code === 2 && /Стенд недоступен|Сертификат стенда/.test(res.stderr)) {
-        return new Fail('stand_unavailable', tail(res.stderr.split('\n').filter((l) => /Стенд недоступен|Сертификат стенда/.test(l)).join('\n')) + ' Или запустите агента в CI (модель B).');
-      }
+      const standFail = mapStandFailure(res.code, res.stderr);
+      if (standFail) return new Fail(standFail.code, standFail.message);
       if (res.code === 2) return new Fail('config_error', `Ошибка конфигурации greenproof: ${tail(res.stderr)}`);
       return new Fail('runner_failed', `Раннер завершился с кодом ${res.code}: ${tail(res.stderr)}`);
     })().catch((e: unknown): Fail | 'lost' => {

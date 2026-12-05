@@ -4,7 +4,7 @@ import type { FinishInput } from '@greenproof/api';
 import { WorkerApiError, type ClaimResponse, type WorkerApi } from '../src/api-client.js';
 import { loadWorkerConfig } from '../src/config.js';
 import { writeEnvFile } from '../src/docker.js';
-import { createLogBuffer, executeRun } from '../src/execute.js';
+import { createLogBuffer, executeRun, mapStandFailure } from '../src/execute.js';
 
 const RUN = '11111111-1111-4111-8111-111111111111';
 const cfg = loadWorkerConfig({ GREENPROOF_API_URL: 'http://127.0.0.1:1', GREENPROOF_WORKER_TOKEN: 'worker-token-0123456789' });
@@ -99,5 +99,19 @@ describe('createLogBuffer', () => {
       const out = b.get();
       for (let i = 0; i + 8 <= secret.length; i++) expect(out).not.toContain(secret.slice(i, i + 8));
     }
+  });
+});
+
+describe('mapStandFailure', () => {
+  it('stand_mismatch из stderr раннера', () => {
+    const r = mapStandFailure(2, 'шум\nНа https://stand.test отвечает не то приложение: /api/health вернул статус 404, ожидался 200\n');
+    expect(r).toMatchObject({ code: 'stand_mismatch', message: expect.stringContaining('отвечает не то приложение') });
+  });
+  it('stand_unavailable как раньше', () => {
+    expect(mapStandFailure(2, 'Стенд недоступен: https://x')).toMatchObject({ code: 'stand_unavailable', message: expect.stringContaining('модель B') });
+  });
+  it('другая ошибка — null', () => {
+    expect(mapStandFailure(2, 'Ошибка конфигурации')).toBeNull();
+    expect(mapStandFailure(1, 'отвечает не то приложение')).toBeNull();
   });
 });

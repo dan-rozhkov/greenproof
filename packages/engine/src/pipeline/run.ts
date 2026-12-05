@@ -128,6 +128,10 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     const base = await runBaseline(ctx, proxy);
     budget.add(base.outcome.durationMs); // baseline — браузерное время; install в минуты не входит
     if (base.degraded) degraded.add(base.degraded);
+    if (cfg.app.expect === undefined) {
+      const reached = base.outcome.log.some((e) => !e.thirdParty);
+      if (!reached || base.tests.every((t) => t.status === 'failed')) degraded.add('stand-suspect');
+    }
     baseTests = base.tests
       .map((t): BaseTest => {
         const rt: BaseTest = { id: t.id, file: t.file, name: t.name, baseline: t.status, visited: [] };

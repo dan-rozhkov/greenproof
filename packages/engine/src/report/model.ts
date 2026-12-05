@@ -68,7 +68,7 @@ export const ReportSchema = z.object({
   finishedAt: z.string(),
   durationMs: z.number(),
   config: z.object({ command: z.string(), mode: z.enum(['base_url', 'system', 'both']), base_url: z.string() }),
-  degraded: z.array(z.enum(['no-junit', 'no-single', 'workers-clamped'])),
+  degraded: z.array(z.enum(['no-junit', 'no-single', 'workers-clamped', 'stand-suspect'])),
   partial: z.boolean(),
   sensitivity: z.object({ status: z.enum(['available', 'unavailable']), reason: z.string().optional() }),
   budget: z.object({ limitMinutes: z.number(), usedMinutes: z.number() }),

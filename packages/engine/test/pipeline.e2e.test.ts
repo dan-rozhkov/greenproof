@@ -78,3 +78,32 @@ describe('pipeline e2e', () => {
     expect(stripVolatile(r2)).toEqual(stripVolatile(r));
   });
 });
+
+describe('stand identity', () => {
+  it('чужой сервер на порту без app.expect: отчёт degraded stand-suspect', { timeout: 300_000 }, async () => {
+    const { createServer } = await import('node:http');
+    const foreign = createServer((_q, s) => { s.writeHead(404); s.end('Not Found'); });
+    await new Promise<void>((r) => foreign.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(foreign.address() as { port: number }).port}`;
+    try {
+      vi.stubEnv('APP_ORIGIN', url);
+      const cfg = await loadConfig(fixtureDir('suite-node'));
+      cfg.corruptions = rules;
+      const r = await runSensitivity({ dir: fixtureDir('suite-node'), config: cfg, workDir: join(work, 'foreign') });
+      expect(r.degraded).toContain('stand-suspect');
+      expect(ReportSchema.safeParse(r).success).toBe(true);
+      const { renderHtml } = await import('../src/report/html.js');
+      expect(renderHtml(r)).toContain(`Похоже, на ${url} отвечает не то приложение`);
+    } finally {
+      await new Promise<void>((r) => foreign.close(() => r()));
+    }
+  });
+
+  it('демо-приложение: без stand-suspect', { timeout: 300_000 }, async () => {
+    vi.stubEnv('APP_ORIGIN', app.url);
+    const cfg = await loadConfig(fixtureDir('suite-node'));
+    cfg.corruptions = rules;
+    const r = await runSensitivity({ dir: fixtureDir('suite-node'), config: cfg, workDir: join(work, 'real') });
+    expect(r.degraded).not.toContain('stand-suspect');
+  });
+});

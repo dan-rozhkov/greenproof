@@ -1,5 +1,6 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
 import { createServer as createHttps } from 'node:https';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { connect as netConnect, createServer, type AddressInfo, type Server } from 'node:net';
@@ -73,6 +74,28 @@ describe('greenproof CLI', () => {
     const r = await run(['report', input, '--out', out2]);
     expect(r.code, r.stderr).toBe(0);
     expect(await readFile(join(out2, 'index.html'), 'utf8')).toContain('<html');
+  });
+
+  it('app.expect не совпал: exit 2, stand_mismatch, прогон не начат', async () => {
+    const dir = join(tmp, 'suite-expect');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'greenproof.yml'),
+      'app:\n  base_url: http://127.0.0.1:1\n  expect: { path: /api/health, contains: needle-not-there }\nrun:\n  command: node -e "require(\'fs\').writeFileSync(\'ran\',\'1\')"\n');
+    const r = await run(['run', dir, '--base-url', app.url, '--out', join(tmp, 'out-mismatch')]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('отвечает не то приложение');
+    expect(r.stderr).toContain('needle-not-there');
+    expect(existsSync(join(dir, 'ran'))).toBe(false);
+    expect(existsSync(join(tmp, 'out-mismatch', 'report.json'))).toBe(false);
+  });
+
+  it('app.expect: неверный статус — то же', async () => {
+    const dir = join(tmp, 'suite-expect2');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'greenproof.yml'), 'app:\n  base_url: http://127.0.0.1:1\n  expect: { path: /nope, status: 200 }\nrun:\n  command: "true"\n');
+    const r = await run(['run', dir, '--base-url', app.url, '--out', join(tmp, 'out-mismatch2')]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/статус 404, ожидался 200/);
   });
 
   it('unreachable stand: exit 2, mentions model B, no run starts', async () => {

@@ -1,0 +1,52 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { checkStand } from '../src/stand.js';
+import type { GreenproofConfig } from '../src/config.js';
+
+let srv: Server;
+let url: string;
+beforeAll(async () => {
+  srv = createServer((req, res) => {
+    if (req.url === '/api/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"status":"ok"}'); return; }
+    if (req.url === '/big') { res.writeHead(200); res.end('x'.repeat(5000)); return; }
+    if (req.url === '/down') { res.writeHead(503); res.end('nope'); return; }
+    res.writeHead(404); res.end('Not Found');
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+});
+afterAll(() => new Promise<void>((r) => srv.close(() => r())));
+
+const cfg = (expect_?: GreenproofConfig['app']['expect']): GreenproofConfig =>
+  ({ app: { base_url: url, base_url_env: 'BASE_URL', insecure_tls: false, ...(expect_ ? { expect: expect_ } : {}) } }) as GreenproofConfig;
+
+describe('checkStand', () => {
+  it('без expect: любой ответ — ок', async () => {
+    expect(await checkStand(cfg(), { baseUrl: url })).toEqual({ ok: true });
+  });
+  it('expect совпал', async () => {
+    expect(await checkStand(cfg({ path: '/api/health', status: 200, contains: 'ok' }), { baseUrl: url })).toEqual({ ok: true });
+  });
+  it('expect без status: любой 2xx', async () => {
+    expect(await checkStand(cfg({ path: '/api/health' }), { baseUrl: url })).toEqual({ ok: true });
+  });
+  it('не тот статус → stand_mismatch', async () => {
+    const r = await checkStand(cfg({ path: '/nothing', status: 200 }), { baseUrl: url });
+    expect(r).toMatchObject({ ok: false, code: 'stand_mismatch' });
+    expect(!r.ok && r.message).toContain('404');
+    expect(!r.ok && r.message).toContain('200');
+  });
+  it('нет подстроки → stand_mismatch, тело не дампится целиком', async () => {
+    const r = await checkStand(cfg({ path: '/big', contains: 'needle' }), { baseUrl: url });
+    expect(r).toMatchObject({ ok: false, code: 'stand_mismatch' });
+    expect(!r.ok && r.message).toContain('needle');
+    expect(!r.ok && r.message.length).toBeLessThan(600);
+  });
+  it('2xx по умолчанию: 503 → mismatch', async () => {
+    expect(await checkStand(cfg({ path: '/down' }), { baseUrl: url })).toMatchObject({ ok: false, code: 'stand_mismatch' });
+  });
+  it('недоступный стенд → stand_unavailable', async () => {
+    expect(await checkStand(cfg(), { baseUrl: 'http://127.0.0.1:1' })).toMatchObject({ ok: false, code: 'stand_unavailable' });
+  });
+});

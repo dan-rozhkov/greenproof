@@ -1,25 +1,26 @@
 #!/usr/bin/env node
-import http from 'node:http';
-import https from 'node:https';
 import { rmSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Command } from 'commander';
 import pc from 'picocolors';
-import { ProxyAgent, fetch as undiciFetch, request as undiciRequest } from 'undici';
+import { ProxyAgent, fetch as undiciFetch } from 'undici';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import {
   ReportSchema,
   corruptionRuleSchema,
+  checkStand,
   loadConfig,
+  parseStandTarget,
   uniqueCorruptionIds,
   killAllActive,
   runSensitivity,
   safeBaseUrl,
   writeReport,
   type Report,
+  type StandCheck,
 } from '@greenproof/engine';
 
 /** Ошибка конфигурации или стенда: код выхода 2. */
@@ -100,76 +101,14 @@ async function uploadReport(env: UploadEnv, report: Report, signal: AbortSignal,
 
 const MODES = ['base_url', 'system', 'both'] as const;
 
-type Probe = { ok: true } | { ok: false; tls?: string };
-
-/** Разбирает base_url для зондирования; битое percent-кодирование в userinfo — ошибка конфигурации. */
-function probeTarget(raw: string): { url: URL; authorization?: string } {
-  let u: URL;
+/** Достижимость и (если задан app.expect) подлинность стенда; egress-прокси подставляется диспетчером. */
+async function probeStand(config: Awaited<ReturnType<typeof loadConfig>>, proxy?: string): Promise<StandCheck> {
+  const agent = proxy ? new ProxyAgent({ uri: proxy, requestTls: { rejectUnauthorized: !config.app.insecure_tls }, proxyTls: {} }) : undefined;
   try {
-    u = new URL(raw);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('protocol');
-    if (u.username || u.password) {
-      const authorization = `Basic ${Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString('base64')}`;
-      u.username = '';
-      u.password = '';
-      return { url: u, authorization };
-    }
-  } catch {
-    throw new UserError('Некорректный base_url');
-  }
-  return { url: u };
-}
-
-const TLS_ERROR = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|ERR_TLS|ERR_SSL|HOSTNAME_MISMATCH/;
-
-async function standAvailableViaProxy(target: { url: URL; authorization?: string }, insecureTls: boolean, proxy: string): Promise<Probe> {
-  const agent = new ProxyAgent({ uri: proxy, requestTls: { rejectUnauthorized: !insecureTls }, proxyTls: {} });
-  try {
-    const res = await undiciRequest(target.url, {
-      method: 'GET',
-      dispatcher: agent,
-      headers: target.authorization ? { authorization: target.authorization } : {},
-      signal: AbortSignal.timeout(10_000),
-    });
-    res.body.destroy();
-    // ответ самого egress-прокси (запрет/недоступность), а не стенда
-    if (res.headers['x-greenproof-egress']) return { ok: false };
-    return { ok: true };
-  } catch (e) {
-    const err = e as { code?: string; cause?: { code?: string } };
-    const code = err.code ?? err.cause?.code ?? '';
-    return TLS_ERROR.test(code) ? { ok: false, tls: code } : { ok: false };
+    return await checkStand(config, agent ? { dispatcher: agent } : {});
   } finally {
-    void agent.close();
+    void agent?.close();
   }
-}
-
-function standAvailable(target: { url: URL; authorization?: string }, insecureTls: boolean, proxy?: string): Promise<Probe> {
-  if (proxy) return standAvailableViaProxy(target, insecureTls, proxy);
-  return new Promise((resolve) => {
-    const { url, authorization } = target;
-    const lib = url.protocol === 'https:' ? https : http;
-    const req = lib.request(
-      url,
-      {
-        method: 'GET',
-        headers: authorization ? { authorization } : {},
-        timeout: 10_000,
-        ...(url.protocol === 'https:' ? { rejectUnauthorized: !insecureTls } : {}),
-      },
-      (res) => {
-        res.resume();
-        res.destroy();
-        resolve({ ok: true });
-      },
-    );
-    req.on('timeout', () => req.destroy(new Error('timeout')));
-    req.on('error', (e: NodeJS.ErrnoException) => {
-      const code = e.code ?? '';
-      resolve(TLS_ERROR.test(code) ? { ok: false, tls: code } : { ok: false });
-    });
-    req.end();
-  });
 }
 
 async function readCatalog(file: string) {
@@ -247,8 +186,14 @@ program
     if (o.mode !== undefined) config.proxy.mode = o.mode as (typeof MODES)[number];
     if (o.catalog !== undefined) config.corruptions = await readCatalog(o.catalog);
     const url = config.app.base_url;
-    const probe = await standAvailable(probeTarget(url), config.app.insecure_tls, egressProxy);
+    try {
+      parseStandTarget(url);
+    } catch {
+      throw new UserError('Некорректный base_url');
+    }
+    const probe = await probeStand(config, egressProxy);
     if (!probe.ok) {
+      if (probe.code === 'stand_mismatch') throw new UserError(probe.message);
       if (probe.tls !== undefined) {
         throw new UserError(`Сертификат стенда не принят: ${probe.tls}. Если это тестовый стенд, добавьте --insecure-tls`);
       }

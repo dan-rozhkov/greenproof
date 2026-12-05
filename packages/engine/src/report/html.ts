@@ -58,6 +58,7 @@ const DEGRADED_RU: Record<Report['degraded'][number], string> = {
   'no-junit': 'нет junit: весь набор считается одним тестом',
   'no-single': 'нет команды одиночного запуска',
   'workers-clamped': 'параллельность снижена до 1',
+  'stand-suspect': 'нет подтверждения, что на стенде нужное приложение',
 };
 
 const CSS = `
@@ -172,7 +173,10 @@ export function renderHtml(r: Report): string {
   const banners: string[] = [];
   if (unavailable) banners.push(`<div class="banner" role="status"><strong>чувствительность недоступна:</strong> ${esc(reasonRu(r.sensitivity.reason ?? 'причина не указана'))}</div>`);
   if (r.partial) banners.push('<div class="banner" role="status"><strong>проверено частично:</strong> бюджет закончился раньше, чем проверены все пары.</div>');
-  for (const d of r.degraded) banners.push(`<div class="banner" role="status">Ограничение: ${esc(DEGRADED_RU[d])}</div>`);
+  if (r.degraded.includes('stand-suspect')) {
+    banners.push(`<div class="banner" role="alert"><strong>Похоже, на ${esc(r.config.base_url)} отвечает не то приложение.</strong> Базовый прогон не дошёл до стенда или упал целиком; результаты ниже ненадёжны. Проверьте base_url или задайте <code>app.expect</code> в greenproof.yml.</div>`);
+  }
+  for (const d of r.degraded.filter((x) => x !== 'stand-suspect')) banners.push(`<div class="banner" role="status">Ограничение: ${esc(DEGRADED_RU[d])}</div>`);
 
   const nothingScored = !r.tests.some((t) => t.score.applicable > 0);
   const whyNothing = [...new Set(r.tests.filter((t) => t.reason).map((t) => reasonRu(t.reason!)))].join('; ') || 'нет применимых проверок';
