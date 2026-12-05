@@ -10,3 +10,4 @@ export * from './walk.js';
 export * from './observe.js';
 export * from './player.js';
 export * from './oracle.js';
+export * from './selfcheck.js';
