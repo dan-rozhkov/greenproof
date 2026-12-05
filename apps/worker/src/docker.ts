@@ -180,12 +180,14 @@ export async function cleanupRun(cfg: Pick<WorkerConfig, 'dockerBin'>, runId: st
  * прогона (runTimeoutSec + 10 минут, по времени создания контейнера/сети). Моложе — не трогаем никогда: это может
  * быть живой прогон соседней реплики (pid и workerId в контейнерах совпадают, по ним судить нельзя).
  */
-export async function cleanupOrphans(cfg: WorkerConfig, now: number = Date.now()): Promise<void> {
-  const maxAgeMs = (cfg.runTimeoutSec + 600) * 1000;
+export async function cleanupOrphans(cfg: WorkerConfig, now: number = Date.now(), maxAgeOverrideMs?: number): Promise<void> {
+  const maxAgeMs = maxAgeOverrideMs ?? (cfg.runTimeoutSec + 600) * 1000;
   const filter = `label=greenproof.host=${hostname()}`;
   const stale = (out: string): string[] => out.split('\n').flatMap((line) => {
-    const [id, instance, created] = line.trim().split(/\s+/);
-    const t = Date.parse(created ?? '');
+    const parts = line.trim().split(/\s+/);
+    // время создания всегда последним токеном и в RFC3339 (у сети Go-шаблон сам печатает пробелы, поэтому форматируем явно)
+    const [id, instance] = parts;
+    const t = Date.parse(parts.length >= 3 ? parts[parts.length - 1]! : '');
     if (!id || !instance || instance === INSTANCE_ID || instance === '<no') return [];
     return Number.isNaN(t) || now - t <= maxAgeMs ? [] : [id];
   });
@@ -197,7 +199,7 @@ export async function cleanupOrphans(cfg: WorkerConfig, now: number = Date.now()
   }
   const nets = (await docker(cfg, ['network', 'ls', '-q', '--filter', filter])).stdout.split('\n').filter(Boolean);
   if (nets.length) {
-    const r = await docker(cfg, ['network', 'inspect', '--format', '{{.ID}} {{index .Labels "greenproof.instance"}} {{.Created}}', ...nets]);
+    const r = await docker(cfg, ['network', 'inspect', '--format', '{{.ID}} {{index .Labels "greenproof.instance"}} {{.Created.Format "2006-01-02T15:04:05Z07:00"}}', ...nets]);
     for (const id of stale(r.stdout)) await docker(cfg, ['network', 'rm', id]);
   }
 }
