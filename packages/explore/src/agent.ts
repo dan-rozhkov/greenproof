@@ -1,0 +1,148 @@
+import { z } from 'zod';
+import type { AreaContext } from './context.js';
+import type { Law } from './laws.js';
+import type { ModelClient } from './model.js';
+import type { Observation, Step } from './observe.js';
+import { checkStory, compileOracle } from './oracle.js';
+import type { Story } from './player.js';
+import type { WalkResult } from './walk.js';
+
+export const MAX_ORACLE_ATTEMPTS = 3;
+
+export const ORACLE_SYSTEM_PROMPT = `Ты пишешь оракул области веб-приложения: программу-модель на TypeScript, которая из действий пользователя и прошлого состояния вычисляет, что должно быть на экране и в ответах сервера, и сверяет это с наблюдением.
+Формат файла (один модуль, без import значений, без require, без fetch, без async, без eval и new Function):
+  export default {
+    initial(obs) { return <состояние> },            // модель из первого наблюдения
+    apply(state, step, obs) { return <состояние> }, // как действие step меняет модель
+    check(state, obs) { return <нарушения> },       // где реальность расходится с моделью
+  };
+Состояние, аргументы и результаты должны быть JSON-совместимыми (без Map, Set, классов, функций). Типы можно писать, но импортировать нечего: опиши их прямо в файле или используй any.
+Наблюдение obs: { path, aria, net }. aria — снимок экрана Playwright ariaSnapshot (строки вида \`- status "Итог": "90"\`, вложенные элементы с отступом); net — ответы стенда за шаг: [{ method, path, status, json? }].
+Шаг step: { kind: 'goto', path } | { kind: 'click', role, name } | { kind: 'fill', role, name, value } | { kind: 'back' } | { kind: 'reload' } | { kind: 'wait', ms }.
+Нарушение: { law, expected, actual, facts, evidence } — law это id закона (L1), expected и actual — короткие строки по-русски для человека, evidence — строки вроде "GET /api/cart".
+facts — где именно расхождение: { kind: 'net', method, path, json, expected, actual } (json — путь вида $.total в теле ответа, expected и actual — значения) или { kind: 'screen', role, name, expected, actual } (роль и имя элемента из aria, строки).
+Правила:
+- Правило независимости: ожидание вычисляется из действий и прошлого состояния модели, а не копируется из ответа, который проверяется. Оракул, берущий «ожидаемое» из того же ответа сервера, всегда согласен с приложением и бесполезен. Если закон связывает два источника (например, итог и сумму позиций в одном ответе), сверяй именно их, а не значение с самим собой.
+- Проверяй только то, что подтверждено наблюдением: если в obs нет нужного ответа или элемента, нарушения нет.
+- Расхождение между моделью и записанным обходом не причина править модель: оно может быть настоящим багом. Правь код только при ошибке компиляции или исключении.
+- Для каждого принятого закона опиши проверку; id закона в нарушении должен совпадать с id закона.
+Ответ — JSON по схеме: { source } с полным текстом файла.`;
+
+export const STORIES_SYSTEM_PROMPT = `Ты предлагаешь истории — последовательности шагов пользователя, которыми проверяются законы области веб-приложения по оракулу.
+Шаг: { kind: 'goto', path } | { kind: 'click', role, name } | { kind: 'fill', role, name, value } | { kind: 'back' } | { kind: 'reload' } | { kind: 'wait', ms }.
+Правила:
+- role и name бери только из снимков walk.pages[].aria (например, button "Добавить яблоко"); path начинается с /.
+- wait.ms не больше 1000. «Дважды подряд» — два click подряд без wait или с wait 0..300.
+- Придумывай не только «счастливый путь»: пустые и предельные значения, «отмени и повтори», «дважды подряд», «вернись назад (back) и проверь», «перезагрузи (reload) посреди».
+- Не нажимай «удалить аккаунт», оплату, выход из системы.
+- Каждая история ссылается на законы (laws) из списка, которые она проверяет. Начинай историю с goto на страницу области.
+- Если у стенда нет сброса состояния, создавай свои данные с уникальными метками.
+Ответ — JSON по схеме.`;
+
+const oracleSchema = z.object({ source: z.string().min(1) });
+
+const stepSchema = z.object({
+  kind: z.enum(['goto', 'click', 'fill', 'back', 'reload', 'wait']),
+  path: z.string().optional(),
+  role: z.string().optional(),
+  name: z.string().optional(),
+  value: z.string().optional(),
+  ms: z.number().optional(),
+});
+const storiesSchema = z.object({
+  stories: z.array(z.object({ laws: z.array(z.string()), steps: z.array(stepSchema) })),
+});
+
+const oneLine = (e: unknown): string => String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 400);
+
+const lawView = (l: Law) => ({ id: l.id, text: l.text, endpoints: l.endpoints, observes: l.observes });
+
+/** Пишет оракул (шаг 3): до трёх попыток, только при ошибке компиляции или исключении на записанном обходе. */
+export async function writeOracle(
+  ctx: AreaContext,
+  laws: Law[],
+  recorded: Observation[],
+  model: ModelClient,
+  area: string,
+): Promise<{ source: string; attempts: number; built: boolean }> {
+  const accepted = laws.filter((l) => l.status === 'accepted');
+  const steps: Step[] = recorded.map((o) => ({ kind: 'goto', path: o.path }));
+  let previous: { source: string; error: string } | undefined;
+  let source = '';
+  for (let n = 1; n <= MAX_ORACLE_ATTEMPTS; n++) {
+    const res = await model.generate({
+      purpose: `oracle-${area}-${n}`,
+      system: ORACLE_SYSTEM_PROMPT,
+      payload: {
+        area,
+        laws: accepted.map(lawView),
+        tests: ctx.tests,
+        hints: ctx.hints,
+        openapi: ctx.openapi,
+        walk: ctx.walk,
+        recorded,
+        ...(previous ? { previous } : {}),
+      },
+      schema: oracleSchema,
+    });
+    source = res.source;
+    let error: string | undefined;
+    try {
+      const oracle = await compileOracle(source);
+      // расхождение на обходе (violations) причиной правки не служит: важен только сбой самого оракула
+      error = checkStory(oracle, steps, recorded).error;
+    } catch (e) {
+      error = oneLine(e);
+    }
+    if (error === undefined) return { source, attempts: n, built: true };
+    previous = { source, error };
+  }
+  return { source, attempts: MAX_ORACLE_ATTEMPTS, built: false };
+}
+
+type RawStep = z.infer<typeof stepSchema>;
+
+function toStep(s: RawStep): Step | null {
+  switch (s.kind) {
+    case 'goto':
+      return typeof s.path === 'string' && /^\/(?!\/)/.test(s.path) ? { kind: 'goto', path: s.path } : null;
+    case 'click':
+      return s.role && s.name ? { kind: 'click', role: s.role, name: s.name } : null;
+    case 'fill':
+      return s.role && s.name && typeof s.value === 'string' ? { kind: 'fill', role: s.role, name: s.name, value: s.value } : null;
+    case 'back':
+      return { kind: 'back' };
+    case 'reload':
+      return { kind: 'reload' };
+    case 'wait':
+      return typeof s.ms === 'number' && Number.isFinite(s.ms) && s.ms >= 0 && s.ms <= 1000 ? { kind: 'wait', ms: s.ms } : null;
+  }
+}
+
+/** Просит у модели истории (шаг 5); невалидные и пустые отбрасываются, id `S1…` по порядку. */
+export async function proposeStories(
+  laws: Law[],
+  oracleSource: string,
+  walk: WalkResult,
+  model: ModelClient,
+  area: string,
+  limit: number,
+): Promise<Story[]> {
+  const accepted = laws.filter((l) => l.status === 'accepted');
+  const known = new Set(accepted.map((l) => l.id));
+  const res = await model.generate({
+    purpose: `stories-${area}-1`,
+    system: STORIES_SYSTEM_PROMPT,
+    payload: { area, laws: accepted.map(lawView), oracle: oracleSource, walk, limit },
+    schema: storiesSchema,
+  });
+  const out: Story[] = [];
+  for (const raw of res.stories) {
+    if (out.length >= limit) break;
+    if (raw.steps.length === 0 || raw.laws.length === 0 || !raw.laws.every((l) => known.has(l))) continue;
+    const steps = raw.steps.map(toStep);
+    if (steps.some((s) => s === null)) continue;
+    out.push({ id: `S${out.length + 1}`, laws: [...new Set(raw.laws)], steps: steps as Step[] });
+  }
+  return out;
+}

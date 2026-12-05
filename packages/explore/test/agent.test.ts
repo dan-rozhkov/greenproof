@@ -1,0 +1,100 @@
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it, vi } from 'vitest';
+import { proposeStories, writeOracle } from '../src/agent.js';
+import type { AreaContext } from '../src/context.js';
+import type { ExploreConfig } from '../src/config.js';
+import type { Law } from '../src/laws.js';
+import { createModelClient, type Transport } from '../src/model.js';
+import type { Observation } from '../src/observe.js';
+
+const honest = await readFile(fileURLToPath(new URL('./fixtures/oracles/cart-honest.ts', import.meta.url)), 'utf8');
+const model: ExploreConfig['model'] = { base_url: 'http://llm.test/v1', id: 'm', api_key_env: 'K', structured: 'json_schema' };
+
+const ok = (value: unknown): ReturnType<Transport> => Promise.resolve({ value, inputTokens: 10, outputTokens: 10, stop: 'end_turn' });
+const client = (values: unknown[], secrets: string[] = []) => {
+  let i = 0;
+  const spy = vi.fn<Transport>(() => ok(values[Math.min(i++, values.length - 1)]));
+  return { spy, model: createModelClient({ model, budgetUsd: 5, secrets, transport: spy }) };
+};
+
+const laws: Law[] = [
+  { id: 'L1', text: 'Итог корзины равен сумме позиций минус скидка', status: 'accepted', endpoints: ['GET /api/cart'], observes: [{ net: 'GET /api/cart', json: '$.total' }], source: 'walk:/cart' },
+  { id: 'L2', text: 'Дублей позиций нет', status: 'draft', endpoints: [], observes: [], source: 'walk:/cart' },
+];
+const walk = { pages: [{ path: '/cart', aria: '- heading "Корзина"' }], responses: [] };
+const ctx: AreaContext = { tests: [], source: [], walk, truncated: [], sources: ['walk:/cart'] };
+const obs = (total: number, extra: Record<string, unknown> = {}): Observation => ({
+  path: '/cart',
+  aria: `- status "Итог": "${total}"`,
+  net: [{ method: 'GET', path: '/api/cart', status: 200, json: { items: [], discount: 0, total, count: 0, ...extra } }],
+});
+const throwing = "export default { initial() { return {}; }, apply(s) { return s; }, check() { throw new Error('boom'); } };";
+
+describe('writeOracle', () => {
+  it('оракул с исключением переписывается: 2 вызова, attempts 2, ошибка идёт в следующий запрос', async () => {
+    const { spy, model: m } = client([{ source: throwing }, { source: honest }]);
+    const r = await writeOracle(ctx, laws, [obs(0)], m, 'cart');
+    expect(r).toMatchObject({ attempts: 2, built: true, source: honest });
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy.mock.calls[0]![0].purpose).toBe('oracle-cart-1');
+    expect(spy.mock.calls[1]![0].purpose).toBe('oracle-cart-2');
+    expect(spy.mock.calls[1]![0].user).toContain('boom');
+  });
+
+  it('расхождение на обходе не причина править: 1 вызов', async () => {
+    const { spy, model: m } = client([{ source: honest }]);
+    // total 5 при пустой корзине: оракул видит нарушение, но не падает
+    const r = await writeOracle(ctx, laws, [obs(5)], m, 'cart');
+    expect(r).toMatchObject({ attempts: 1, built: true });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('три неудачи подряд: built false', async () => {
+    const { spy, model: m } = client([{ source: 'export default {' }, { source: throwing }, { source: 'const x = ;' }]);
+    const r = await writeOracle(ctx, laws, [obs(0)], m, 'cart');
+    expect(r).toMatchObject({ attempts: 3, built: false });
+    expect(spy).toHaveBeenCalledTimes(3);
+  });
+
+  it('в запрос не попадают секреты и поля session', async () => {
+    const { spy, model: m } = client([{ source: honest }], ['s3cr3t-val-42']);
+    await writeOracle(ctx, laws, [obs(0, { session: 'abc-session', note: 'x s3cr3t-val-42 y' })], m, 'cart');
+    const user = spy.mock.calls[0]![0].user;
+    expect(user).not.toContain('s3cr3t-val-42');
+    expect(user).not.toContain('abc-session');
+    expect(user).toContain('"total": 0');
+  });
+});
+
+describe('proposeStories', () => {
+  it('отбрасывает wait.ms 5000, неизвестный закон и пустые истории; id идут S1, S2', async () => {
+    const goto = { kind: 'goto', path: '/cart' };
+    const { spy, model: m } = client([
+      {
+        stories: [
+          { laws: ['L1'], steps: [goto, { kind: 'wait', ms: 5000 }] },
+          { laws: ['L9'], steps: [goto] },
+          { laws: ['L2'], steps: [goto] },
+          { laws: ['L1'], steps: [] },
+          { laws: ['L1'], steps: [goto, { kind: 'click', role: 'button', name: 'Добавить яблоко' }, { kind: 'wait', ms: 300 }] },
+          { laws: ['L1'], steps: [{ kind: 'click', role: 'button' }] },
+          { laws: ['L1'], steps: [goto, { kind: 'back' }] },
+        ],
+      },
+    ]);
+    const s = await proposeStories(laws, honest, walk, m, 'cart', 10);
+    expect(s.map((x) => x.id)).toEqual(['S1', 'S2']);
+    expect(s[0]!.steps).toEqual([goto, { kind: 'click', role: 'button', name: 'Добавить яблоко' }, { kind: 'wait', ms: 300 }]);
+    expect(s[1]!.steps).toEqual([goto, { kind: 'back' }]);
+    expect(spy.mock.calls[0]![0].purpose).toBe('stories-cart-1');
+  });
+
+  it('limit обрезает список; секреты не попадают в запрос', async () => {
+    const st = { laws: ['L1'], steps: [{ kind: 'goto', path: '/cart' }] };
+    const { spy, model: m } = client([{ stories: [st, st, st] }], ['s3cr3t-val-42']);
+    const s = await proposeStories(laws, 'const k = "s3cr3t-val-42";', walk, m, 'cart', 2);
+    expect(s).toHaveLength(2);
+    expect(spy.mock.calls[0]![0].user).not.toContain('s3cr3t-val-42');
+  });
+});
