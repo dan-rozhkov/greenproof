@@ -635,7 +635,9 @@ export async function runReplay(opts: ExploreRunOptions): Promise<OracleReport> 
     // починены: были new/confirmed, расхождения нет; проверяем только то, что история этого закона реально проигрывалась без сбоев
     const fixedFindings: OracleReport['fixedFindings'] = [];
     const next: FindingsFile | null = existing ? { area: existing.area, findings: existing.findings.map((f) => ({ ...f })) } : null;
-    const played = new Set(stories.slice(0, playedCount).map((s) => s.id));
+    // история с неисполненными шагами «починку» не доказывает
+    const skippedIds = new Set(notExecuted.map((n) => n.id));
+    const played = new Set(stories.slice(0, playedCount).map((s) => s.id).filter((id) => !skippedIds.has(id)));
     for (const f of next?.findings ?? []) {
       if ((f.status === 'new' || f.status === 'confirmed') && !nowKeys.has(findingKey(f)) && finalSighted.has(f.law) && (f.story === 'walk' || played.has(f.story))) {
         f.status = 'fixed';

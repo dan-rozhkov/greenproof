@@ -36,14 +36,21 @@ import {
   loadLaws,
   lawsPath,
   mergeDraft,
+  ReplayError,
+  runExplore,
   runLawMap,
+  runReplay,
   saveLaws,
   walkArea,
   writeExploreReport,
+  writeOracleReport,
+  suiteText,
   type DroppedObserve,
   type ExploreReport,
   type LawMapRow,
   type LawsFile,
+  type OracleReport,
+  type WalkResult,
 } from '@greenproof/explore';
 
 /** Ошибка конфигурации или стенда: код выхода 2. */
@@ -287,9 +294,38 @@ function exploreSummary(r: ExploreReport, htmlPath: string, laws: boolean): stri
   }
   if (r.degraded.includes('model-budget')) lines.push(pc.yellow('Бюджет модели исчерпан: отчёт частичный.'));
   if (r.partial && !r.degraded.includes('model-budget')) lines.push(pc.yellow('Проверено частично: бюджет закончился раньше, чем проверены все пары.'));
-  if (laws) lines.push('Оракул и истории появятся в следующей версии — построена карта законов.');
   lines.push(`Отчёт: ${htmlPath}`);
   return lines.join('\n');
+}
+
+function oracleSummary(r: OracleReport, htmlPath: string): string {
+  const main = r.findings.filter((f) => f.repeat === 'confirmed');
+  const doubtful = r.findings.length - main.length;
+  const lines = [pc.bold(`Оракул области ${r.area}${r.replay ? ' (повтор без модели)' : ''}: историй ${r.stories.played} из ${r.stories.total}, багов ${main.length}`)];
+  if (!r.oracle.built) lines.push(pc.yellow('Оракул не построен: законы проверить не удалось.'));
+  for (const f of main) {
+    lines.push(`${f.id} (закон ${f.law}, история ${f.story}): ${f.expected} -> ${f.actual}; ${suiteText(f.suite)}${f.replay === 'regressed' ? ' [регрессия]' : ''}`);
+  }
+  if (r.replay) lines.push(`Известных ${r.counts.known}, починено ${r.counts.fixed}, регрессий ${r.counts.regressed}`);
+  if (doubtful > 0) lines.push(`Сомнительных (не повторились): ${doubtful}`);
+  if (r.blindLaws.length > 0) lines.push(pc.yellow(`Слепых законов: ${r.blindLaws.map((b) => b.lawId).join(', ')} (находки по ним не показываются)`));
+  if (r.model.called) {
+    const m = r.model;
+    lines.push(`Модель ${m.id}: ${m.costKnown ? `$${m.spentUsd.toFixed(4)} из $${m.budgetUsd}` : 'стоимость неизвестна'}; ${m.spentTokens} токенов из ${m.budgetTokens}`);
+    for (const w of m.warnings) lines.push(pc.yellow(`Предупреждение модели: ${w}`));
+  }
+  if (r.degraded.includes('model-budget')) lines.push(pc.yellow('Бюджет модели исчерпан: отчёт частичный.'));
+  if (r.degraded.includes('no-reset')) lines.push(pc.yellow('Нет explore.reset: истории могли влиять друг на друга.'));
+  if (r.partial && !r.degraded.includes('model-budget')) lines.push(pc.yellow('Проверено частично: сработал один из бюджетов.'));
+  lines.push(`Отчёт: ${htmlPath}`);
+  return lines.join('\n');
+}
+
+/** `--fail-on new`: находки new и confirmed в основном списке; `any`: все, кроме false_alarm и fixed. */
+function failOnHit(r: OracleReport, mode: 'new' | 'any'): boolean {
+  return r.findings
+    .filter((f) => f.repeat === 'confirmed')
+    .some((f) => (mode === 'new' ? f.status === 'new' || f.status === 'confirmed' : f.status !== 'false_alarm' && f.status !== 'fixed'));
 }
 
 /** Ждёт Enter на TTY; Ctrl-C на паузе — как сигнал (код 130). */
@@ -329,9 +365,14 @@ program
   .option('--out <dir>', 'куда писать отчёт', 'greenproof-report')
   .option('--base-url <url>', 'перекрывает app.base_url')
   .option('--laws-only', 'остановиться после законов и построить карту законов')
+  .option('--replay', 'повторить сохранённые истории через сохранённый оракул без модели (для CI)')
+  .option('--fail-on <mode>', 'код выхода 5, если есть баги: new (новые и подтверждённые) или any (все, кроме false_alarm и fixed)')
   .option('--insecure-tls', 'не проверять TLS-сертификат стенда (самоподписанный или внутренний CA)')
   .option('--json', 'печатать JSON отчёта вместо сводки')
-  .action(async (area: string, dirArg: string, o: { out: string; baseUrl?: string; lawsOnly?: boolean; insecureTls?: boolean; json?: boolean }) => {
+  .action(async (area: string, dirArg: string, o: { out: string; baseUrl?: string; lawsOnly?: boolean; replay?: boolean; failOn?: string; insecureTls?: boolean; json?: boolean }) => {
+    if (o.failOn !== undefined && o.failOn !== 'new' && o.failOn !== 'any') throw new UserError(`Неверное значение --fail-on "${o.failOn}": допустимо new или any`);
+    if (o.replay && o.lawsOnly) throw new UserError('--replay и --laws-only несовместимы');
+    const failOn = o.failOn as 'new' | 'any' | undefined;
     const egressProxy = egressProxyEnv();
     const dir = resolve(dirArg);
     let config;
@@ -409,7 +450,7 @@ program
     let partialModel = false;
     let generated = false;
     try {
-      const walk = await walkArea({
+      const walk: WalkResult | undefined = o.replay ? undefined : await walkArea({
         dir,
         baseUrl: url,
         entry: areaCfg.entry,
@@ -426,7 +467,7 @@ program
       });
 
       const hasLaws = (f: LawsFile | null) => !!f && f.laws.some((l) => l.status === 'accepted' || l.status === 'draft');
-      if (!hasLaws(laws)) {
+      if (!o.replay && !hasLaws(laws)) {
         const known = {
           accepted: (laws?.laws ?? []).filter((l) => l.status === 'accepted').map((l) => l.text),
           rejected: (laws?.laws ?? []).filter((l) => l.status === 'rejected').map((l) => l.text),
@@ -437,7 +478,7 @@ program
           if (mode !== undefined && mode !== 'replay' && mode !== 'record') throw new UserError(`Неизвестный GREENPROOF_MODEL_MODE "${mode}": допустимо replay или record`);
           if (mode && !process.env.GREENPROOF_MODEL_CASSETTE) throw new UserError('GREENPROOF_MODEL_CASSETTE не задан для режима кассеты');
           model = createModelClient({ model: cfg.model, budgetUsd: cfg.budget.model_usd, budgetTokens: cfg.budget.model_tokens, budgetUsdExplicit: cfg.model_usd_explicit, secrets });
-          const ctx = await collectContext({ dir, area, areaCfg, walk, ...(cfg.login ? { login: cfg.login } : {}) });
+          const ctx = await collectContext({ dir, area, areaCfg, walk: walk!, ...(cfg.login ? { login: cfg.login } : {}) });
           truncated = ctx.truncated;
           modelCalled = true;
           const res = await draftLaws(ctx, model, area, known);
@@ -469,7 +510,7 @@ program
       const accepted = () => (laws?.laws ?? []).filter((l) => l.status === 'accepted').length;
       const drafts = () => (laws?.laws ?? []).filter((l) => l.status === 'draft').length;
       if (!partialModel) {
-        if ((generated || accepted() === 0) && drafts() > 0 && process.stdin.isTTY && process.stderr.isTTY) {
+        if (!o.replay && (generated || accepted() === 0) && drafts() > 0 && process.stdin.isTTY && process.stderr.isTTY) {
           await waitEnter(file);
           laws = await readLaws(file, area);
         }
@@ -478,7 +519,62 @@ program
           process.exitCode = 4;
           return;
         }
-        if (drafts() > 0) console.error(`Черновиков в файле: ${drafts()}; в карту идут только принятые законы.`);
+        if (drafts() > 0) console.error(`Черновиков в файле: ${drafts()}; в работу идут только принятые законы.`);
+      }
+
+      if (!o.lawsOnly && !partialModel && accepted() > 0) {
+        console.error(pc.yellow('Только тестовый стенд: проигрыватель нажимает кнопки и меняет данные. Не запускайте на проде.'));
+        workDir = await mkdtemp(join(tmpdir(), 'greenproof-explore-'));
+        mapping = true;
+        const common = {
+          dir,
+          area,
+          areaCfg,
+          cfg,
+          config,
+          baseUrl: url,
+          laws: laws!.laws,
+          secrets,
+          signal: ac.signal,
+          workDir,
+          ...(proxyPort !== undefined ? { proxyPort } : {}),
+          ...(egressProxy ? { egressProxy } : {}),
+          onProgress: (line: string) => console.error(line),
+        };
+        let oracleReport: OracleReport | undefined;
+        try {
+          if (o.replay) {
+            oracleReport = await runReplay(common);
+          } else {
+            const mode = process.env.GREENPROOF_MODEL_MODE || undefined;
+            if (mode !== undefined && mode !== 'replay' && mode !== 'record') throw new UserError(`Неизвестный GREENPROOF_MODEL_MODE "${mode}": допустимо replay или record`);
+            if (mode && !process.env.GREENPROOF_MODEL_CASSETTE) throw new UserError('GREENPROOF_MODEL_CASSETTE не задан для режима кассеты');
+            const model = createModelClient({ model: cfg.model, budgetUsd: cfg.budget.model_usd, budgetTokens: cfg.budget.model_tokens, budgetUsdExplicit: cfg.model_usd_explicit, secrets });
+            const ctx = await collectContext({ dir, area, areaCfg, walk: walk!, ...(cfg.login ? { login: cfg.login } : {}) });
+            oracleReport = await runExplore({ ...common, model, walk: walk!, context: ctx });
+          }
+        } catch (e) {
+          if (killedBy) {
+            console.error('Прервано');
+            process.exitCode = killedBy === 'SIGINT' ? 130 : 143;
+            return;
+          }
+          if (e instanceof ModelAuthError) throw new UserError(e.message);
+          if (e instanceof ReplayError) throw new UserError(e.message);
+          if (e instanceof ModelRefusalError || e instanceof ModelOutputError) throw new Error(`Модель: ${e.message}`);
+          throw e;
+        } finally {
+          mapping = false;
+        }
+        if (killedBy) {
+          console.error('Прервано');
+          process.exitCode = killedBy === 'SIGINT' ? 130 : 143;
+          return;
+        }
+        const out = await writeOracleReport(resolve(o.out), oracleReport);
+        console.log(o.json ? JSON.stringify(oracleReport, null, 2) : oracleSummary(oracleReport, out.html));
+        if (failOn && failOnHit(oracleReport, failOn)) process.exitCode = 5;
+        return;
       }
 
       let map: { report: Awaited<ReturnType<typeof runLawMap>>['report']; rows: LawMapRow[] } | null = null;
@@ -491,7 +587,7 @@ program
             config,
             laws: laws!.laws,
             area,
-            walk,
+            walk: walk!,
             workDir,
             signal: ac.signal,
             ...(proxyPort !== undefined ? { proxyPort } : {}),
@@ -531,7 +627,7 @@ program
         context: { truncated },
       };
       const out = await writeExploreReport(resolve(o.out), report);
-      console.log(o.json ? JSON.stringify(report, null, 2) : exploreSummary(report, out.html, !o.lawsOnly));
+      console.log(o.json ? JSON.stringify(report, null, 2) : exploreSummary(report, out.html, false));
     } catch (e) {
       if (e instanceof LoginError) throw new UserError(e.message);
       if (e instanceof ExploreInterrupted) {
