@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import http from 'node:http';
 import https from 'node:https';
+import { rmSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -160,6 +161,7 @@ program
     const onSignal = (sig: NodeJS.Signals) => {
       if (killedBy) {
         killAllActive();
+        if (!o.keepWork) rmSync(workDir, { recursive: true, force: true });
         process.exit(sig === 'SIGINT' ? 130 : 143);
       }
       killedBy = sig;

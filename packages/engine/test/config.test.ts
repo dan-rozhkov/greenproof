@@ -35,6 +35,13 @@ describe('loadConfig', () => {
     await expect(loadConfig(dir)).rejects.toThrow(/dup-id/);
   });
 
+  it('run.junit вне каталога набора — ошибка', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), `${MIN}  junit: ../out.xml\n`);
+    await expect(loadConfig(dir)).rejects.toThrow('run.junit должен лежать внутри набора');
+    await writeFile(join(dir, 'greenproof.yml'), `${MIN}  junit: ${join(dir, 'in', 'r.xml')}\n`);
+    await expect(loadConfig(dir)).resolves.toBeDefined();
+  });
+
   it('accepts legacy vgate.yml', async () => {
     await writeFile(join(dir, 'vgate.yml'), MIN);
     expect((await loadConfig(dir)).run.command).toBe('npx playwright test');

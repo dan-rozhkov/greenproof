@@ -39,6 +39,16 @@ describe('runCommand', () => {
   });
 });
 
+describe('runCommand abort', () => {
+  it('прерывание до spawn: команда не запускается', async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const proxy = { port: 1, caCertPath: '/x', setActive() {}, takeLog: () => [], idle: async () => {}, stop: async () => {} };
+    await expect(runCommand({ dir, cfg: cfg({ command: 'sleep 7319' }), secretValues: [], signal: ac.signal }, proxy, 'sleep 7319', null)).rejects.toThrow('aborted');
+    expect(alive('sleep 7319')).toBe(false);
+  });
+});
+
 describe('runSensitivity', () => {
   it('unavailable не переименовывает baseline-skipped тесты', async () => {
     await writeFile(join(dir, 'gen.sh'), `cat > r.xml <<'X'\n${JUNIT}\nX\n`);

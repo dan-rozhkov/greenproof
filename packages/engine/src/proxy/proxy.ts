@@ -108,6 +108,10 @@ export async function startProxy(opts: {
         if (direct) {
           for (const k of Object.keys(headers)) if (k.toLowerCase() === 'host') delete headers[k];
           headers.host = upstream.host;
+          // userinfo из base_url не попадает в URL, передаём его как Basic; поломка strip authorization должна его снимать
+          if ((upstream.username || upstream.password) && stripName !== 'authorization' && !Object.keys(headers).some((k) => k.toLowerCase() === 'authorization')) {
+            headers.authorization = `Basic ${Buffer.from(`${decodeURIComponent(upstream.username)}:${decodeURIComponent(upstream.password)}`).toString('base64')}`;
+          }
         }
         result.headers = headers;
       }

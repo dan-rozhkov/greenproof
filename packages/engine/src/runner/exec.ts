@@ -36,7 +36,7 @@ function killGroup(pid: number, signal: NodeJS.Signals): void {
 /** Запускает команду в shell в отдельной группе процессов; по таймауту убивает всё дерево. */
 export function execCommand(
   cmd: string,
-  opts: { cwd: string; env: Record<string, string>; timeoutMs: number; secrets: string[] },
+  opts: { cwd: string; env: Record<string, string>; timeoutMs: number; secrets: string[]; signal?: AbortSignal },
 ): Promise<ExecResult> {
   return new Promise((resolve) => {
     const started = Date.now();
@@ -58,12 +58,18 @@ export function execCommand(
       raw += d.write(b);
       if (raw.length > RAW_LIMIT) raw = raw.slice(-RAW_LIMIT);
     };
+    const onAbort = () => {
+      if (child.pid !== undefined) killGroup(child.pid, 'SIGKILL');
+    };
+    if (opts.signal?.aborted) onAbort();
+    else opts.signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.on('data', push(new StringDecoder('utf8')));
     child.stderr.on('data', push(new StringDecoder('utf8')));
 
     const finish = (code: number | null, extra = '') => {
       if (done) return;
       done = true;
+      opts.signal?.removeEventListener('abort', onAbort);
       if (child.pid !== undefined) active.delete(child.pid);
       timers.forEach(clearTimeout);
       if (child.pid !== undefined) killGroup(child.pid, 'SIGKILL'); // добить потомков, оставшихся после выхода

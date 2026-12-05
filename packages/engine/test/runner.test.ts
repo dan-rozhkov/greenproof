@@ -41,6 +41,15 @@ describe('execCommand', () => {
     expect(alive('sleep 7314')).toBe(false);
   });
 
+  it('уже прерванный signal: команда не остаётся запущенной', async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const r = await execCommand('sleep 7318', { cwd: process.cwd(), env: {}, timeoutMs: 60_000, secrets: [], signal: ac.signal });
+    expect(r.timedOut).toBe(false);
+    await new Promise((res) => setTimeout(res, 200));
+    expect(alive('sleep 7318')).toBe(false);
+  });
+
   it('маскирует секреты и обрезает вывод', async () => {
     const r = await execCommand('echo token=s3cr3t-value; echo "$X"', { cwd: process.cwd(), env: { X: 's3cr3t-value' }, timeoutMs: 10000, secrets: ['s3cr3t-value'] });
     expect(r.exitCode).toBe(0);

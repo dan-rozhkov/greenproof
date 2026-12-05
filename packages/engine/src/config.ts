@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { corruptionRuleSchema, uniqueCorruptionIds, type CorruptionRule } from './corruptions/schema.js';
@@ -93,6 +93,11 @@ export async function loadConfig(dir: string, overrides: { base_url?: string } =
     const val = process.env[secretEnvName(ref)];
     if (val === undefined) throw new Error(`Не задан секрет "${ref}" (переменная ${secretEnvName(ref)}) для env.${k}`);
     env[k] = val;
+  }
+  if (c.run.junit !== undefined) {
+    const root = resolve(dir);
+    const p = resolve(root, c.run.junit);
+    if (p !== root && !p.startsWith(root + sep)) throw new Error('run.junit должен лежать внутри набора');
   }
   const base_url = substituteUrl('app.base_url', overrides.base_url ?? c.app.base_url);
   const webhook = c.webhook === undefined ? undefined : substituteUrl('webhook', c.webhook);

@@ -40,11 +40,13 @@ export async function runCommand(
   proxy.setActive(rule);
   let res;
   try {
+    if (ctx.signal?.aborted) throw new Error('aborted');
     res = await execCommand(command, {
       cwd: ctx.dir,
       env: buildEnv(ctx.cfg, proxy, {}),
       timeoutMs: ctx.cfg.run.timeout_minutes * 60_000,
       secrets: ctx.secretValues,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
     });
   } finally {
     // дожидаемся запросов, ещё идущих после завершения процесса, чтобы они не попали в следующий прогон

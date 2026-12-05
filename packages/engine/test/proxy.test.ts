@@ -57,6 +57,27 @@ describe('proxy reverse mode', () => {
     expect(log[0]!.status).toBe(r.status);
   });
 
+  it('base_url с userinfo: прокси передаёт Basic, strip authorization его снимает', async () => {
+    const want = `Basic ${Buffer.from('us er:p@ss').toString('base64')}`;
+    const srv = createHttp((q, s) => {
+      s.writeHead(q.headers.authorization === want ? 200 : 401);
+      s.end('x');
+    });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    extra.push(srv);
+    const up = new URL(`http://127.0.0.1:${(srv.address() as any).port}`);
+    up.username = 'us er';
+    up.password = 'p@ss';
+    const p2 = await startProxy({ upstream: up.href, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
+    try {
+      expect((await fetch(`http://127.0.0.1:${p2.port}/x`)).status).toBe(200);
+      p2.setActive(rule('drop', { strip_header: 'authorization' }, '/x', '*'));
+      expect((await fetch(`http://127.0.0.1:${p2.port}/x`, { headers: { authorization: 'Basic eDp5' } })).status).toBe(401);
+    } finally {
+      await p2.stop();
+    }
+  });
+
   it('fail rule gives 500 and corruptedBy', async () => {
     proxy!.setActive(rule('api-500', { fail: 500 }));
     const r = await fetch(`${base()}/api/plan`, { headers: auth });
