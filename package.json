@@ -1,0 +1,21 @@
+{
+  "name": "greenproof",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*",
+    "fixtures/*"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -b && tsc -p packages/engine/tsconfig.test.json && tsc -p apps/cli/tsconfig.test.json",
+    "build": "tsc -b",
+    "greenproof": "node apps/cli/bin/greenproof.js"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

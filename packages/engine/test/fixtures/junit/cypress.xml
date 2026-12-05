@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="Mocha Tests" time="4.321" tests="3" failures="1">
+  <testsuite name="Root Suite" timestamp="2026-12-05T10:00:00" tests="0" file="cypress/e2e/checkout.cy.ts" time="0.000" failures="0">
+  </testsuite>
+  <testsuite name="Checkout" timestamp="2026-12-05T10:00:00" tests="3" file="cypress/e2e/checkout.cy.ts" time="4.300" failures="1">
+    <testcase name="Checkout pays with card" time="2.100" classname="pays with card">
+    </testcase>
+    <testcase name="Checkout shows error on declined card" time="2.200" classname="shows error on declined card">
+      <failure message="Timed out retrying after 4000ms: Expected to find content: 'Declined'" type="AssertionError"><![CDATA[AssertionError: Timed out retrying after 4000ms
+    at Context.eval (cypress/e2e/checkout.cy.ts:20:5)]]></failure>
+    </testcase>
+    <testcase name="Checkout skipped pending" time="0.000" classname="skipped pending">
+      <skipped/>
+    </testcase>
+  </testsuite>
+</testsuites>

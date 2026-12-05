@@ -72,3 +72,29 @@ WebdriverIO — включая наборы, написанные руками �
 
 > Зелёный тест — это утверждение, а не доказательство. Мы продаём разницу
 > между ними: профиль доверия к набору из шести независимых сигналов.
+
+## Запуск локально
+
+```bash
+npm install
+npm run build
+npm run greenproof -- run fixtures/suite-playwright --base-url http://127.0.0.1:3000
+```
+
+Стенд должен быть уже запущен: перед стартом CLI делает `GET` на `base_url`
+и при отсутствии ответа завершается с кодом 2. Полезные флаги: `--out <dir>`
+(по умолчанию `greenproof-report`), `--mode base_url|system|both`,
+`--catalog <file.yml>` (свой список поломок вместо `corruptions` из конфига),
+`--json` (JSON в stdout), `--keep-work`. Порт прокси можно задать через
+`GREENPROOF_PROXY_PORT`.
+
+Стенд по HTTPS с самоподписанным или внутренним сертификатом: `--insecure-tls`
+(или `app.insecure_tls: true` в `greenproof.yml`) отключает проверку сертификата
+стенда и в зондировании, и в прокси. По Ctrl-C (SIGINT) и SIGTERM greenproof
+убивает запущенные команды набора, удаляет рабочий каталог и выходит с кодом 130 и 143.
+
+Отчёт: `greenproof-report/index.html` и `greenproof-report/report.json`.
+Перерисовать HTML из JSON: `npm run greenproof -- report greenproof-report/report.json --out <dir>`.
+
+Коды выхода: `0` — отчёт создан (в том числе с «чувствительность недоступна»);
+`2` — ошибка конфигурации или стенд недоступен; `1` — внутренняя ошибка.

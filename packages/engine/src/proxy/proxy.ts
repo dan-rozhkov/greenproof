@@ -1,0 +1,236 @@
+import { getLocal, type CompletedRequest } from 'mockttp';
+import { applyAction, type HeaderValue } from '../corruptions/apply.js';
+import { matchRule } from '../corruptions/match.js';
+import type { CorruptionRule } from '../corruptions/schema.js';
+import { ensureCa } from './ca.js';
+
+export interface RequestLogEntry {
+  method: string;
+  host: string;
+  path: string;
+  status: number;
+  corruptedBy?: string;
+  contentType?: string;
+  /** Хост не совпадает с upstream: поломки не применяются, derive пропускает. */
+  thirdParty?: boolean;
+}
+
+export interface GreenproofProxy {
+  port: number;
+  caCertPath: string;
+  setActive(rule: CorruptionRule | null): void;
+  takeLog(): RequestLogEntry[];
+  /** Резолвится, когда нет запросов в полёте, или по истечении timeoutMs. */
+  idle(timeoutMs?: number): Promise<void>;
+  stop(): Promise<void>;
+}
+
+const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1', '0.0.0.0']);
+
+function headerString(v: HeaderValue | undefined): string | undefined {
+  return Array.isArray(v) ? v[0] : v;
+}
+
+export async function startProxy(opts: {
+  upstream: string;
+  port?: number;
+  caDir: string;
+  /** Не проверять TLS-сертификаты upstream (по умолчанию false). */
+  insecureUpstream?: boolean;
+}): Promise<GreenproofProxy> {
+  const ca = await ensureCa(opts.caDir);
+  const server = getLocal({ https: { certPath: ca.certPath, keyPath: ca.keyPath } });
+  const upstream = new URL(opts.upstream);
+
+  let active: CorruptionRule | null = null;
+  let log: RequestLogEntry[] = [];
+  const pendingDelays = new Set<() => void>();
+  let stopped = false;
+
+  /** true, если задержка отработала полностью; false, если прервана stop(). */
+  const delay = (ms: number) =>
+    new Promise<boolean>((resolve) => {
+      if (stopped) return resolve(false);
+      const done = () => {
+        clearTimeout(t);
+        pendingDelays.delete(done);
+        resolve(!stopped);
+      };
+      const t = setTimeout(done, ms);
+      pendingDelays.add(done);
+    });
+
+  // Состояние запроса между beforeRequest и beforeResponse.
+  const inflight = new Map<
+    string,
+    { method: string; entryHost: string; path: string; rule: CorruptionRule | null; thirdParty: boolean }
+  >();
+
+  const norm = (u: URL) => `${u.hostname.toLowerCase()}:${u.port || (u.protocol === 'https:' ? '443' : '80')}`;
+  const upstreamKey = norm(upstream);
+  const upstreamPrefix = upstream.pathname.replace(/\/+$/, '');
+
+  function classify(req: CompletedRequest, proxyPort: number) {
+    const absolute = /^https?:/i.test(req.url);
+    const u = new URL(req.url, `http://127.0.0.1:${proxyPort}`);
+    const key = norm(u);
+    // origin-form запрос или цель — сам прокси (никогда не пропускаем на себя)
+    const self = !absolute || (LOCAL_HOSTS.has(u.hostname.toLowerCase()) && key.endsWith(`:${proxyPort}`) && u.protocol === 'http:');
+    const direct = self;
+    const thirdParty = !direct && key !== upstreamKey;
+    return { u, direct, thirdParty };
+  }
+
+  await server.forAnyRequest().thenPassThrough({
+    ...(opts.insecureUpstream ? { ignoreHostHttpsErrors: true } : {}),
+    beforeRequest: async (req) => {
+      const { u, direct, thirdParty } = classify(req, server.port);
+      const path = u.pathname;
+      const entryHost = direct ? upstream.host : u.host;
+      const rule = !thirdParty && active && matchRule(active, { method: req.method, path }) ? active : null;
+      const result: { url?: string; headers?: Record<string, HeaderValue>; response?: any } = {};
+      const stripName = rule && 'strip_header' in rule.action ? rule.action.strip_header.toLowerCase() : undefined;
+      let stripped = false;
+      if (direct) {
+        // строкой: `//host/x` не должен разрешаться как protocol-relative URL
+        result.url = upstream.origin + upstreamPrefix + u.pathname + u.search;
+      }
+      if (direct || stripName) {
+        const headers: Record<string, HeaderValue> = {};
+        for (const [k, v] of Object.entries(req.headers)) {
+          if (v === undefined || k.startsWith(':')) continue;
+          if (stripName && k.toLowerCase() === stripName) {
+            stripped = true;
+            continue;
+          }
+          headers[k] = v as HeaderValue;
+        }
+        if (direct) {
+          for (const k of Object.keys(headers)) if (k.toLowerCase() === 'host') delete headers[k];
+          headers.host = upstream.host;
+          // userinfo из base_url не попадает в URL, передаём его как Basic; поломка strip authorization должна его снимать
+          if ((upstream.username || upstream.password) && stripName !== 'authorization' && !Object.keys(headers).some((k) => k.toLowerCase() === 'authorization')) {
+            headers.authorization = `Basic ${Buffer.from(`${decodeURIComponent(upstream.username)}:${decodeURIComponent(upstream.password)}`).toString('base64')}`;
+          }
+        }
+        result.headers = headers;
+      }
+
+      const effective = rule && stripName && !stripped ? null : rule; // ничего не удалили: поломка не сработала
+      inflight.set(req.id, { method: req.method, entryHost, path, rule: effective, thirdParty });
+
+      if (rule) {
+        const a = rule.action;
+        if ('fail' in a || 'body' in a || 'redirect' in a) {
+          const out = applyAction(a, { status: 0, headers: {}, body: Buffer.alloc(0) });
+          if (out !== 'not_applicable') {
+            const ct = headerString(out.headers['content-type']);
+            inflight.delete(req.id);
+            log.push({
+              method: req.method,
+              host: entryHost,
+              path,
+              status: out.status,
+              corruptedBy: rule.id,
+              ...(ct ? { contentType: ct } : {}),
+            });
+            return { response: { statusCode: out.status, headers: out.headers, body: out.body } };
+          }
+        } else if ('delay_ms' in a) {
+          if (!(await delay(a.delay_ms))) {
+            inflight.delete(req.id);
+            return { response: 'close' as const };
+          }
+        }
+      }
+      return result;
+    },
+    beforeResponse: async (res, req) => {
+      const st = inflight.get(req.id);
+      inflight.delete(req.id);
+      const { u, direct, thirdParty } = classify(req, server.port);
+      const entryHost = st?.entryHost ?? (direct ? upstream.host : u.host);
+      const path = st?.path ?? u.pathname;
+      const rule = st?.rule ?? null;
+      let status = res.statusCode;
+      let contentType = headerString(res.headers['content-type'] as HeaderValue | undefined);
+      let corrupted = false;
+      let override: { statusCode: number; headers: Record<string, HeaderValue>; body: Buffer } | undefined;
+
+      if (rule) {
+        const a = rule.action;
+        if ('delay_ms' in a || 'strip_header' in a) {
+          corrupted = true;
+        } else if ('json_path' in a) {
+          try {
+            const decoded = await res.body.getDecodedBuffer();
+            if (decoded) {
+              const headers: Record<string, HeaderValue> = {};
+              for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) headers[k] = v as HeaderValue;
+              const out = applyAction(a, { status: res.statusCode, headers, body: decoded });
+              if (out !== 'not_applicable') {
+                corrupted = true;
+                override = { statusCode: out.status, headers: out.headers, body: out.body };
+                status = out.status;
+                contentType = headerString(out.headers['content-type']);
+              }
+            }
+          } catch {
+            /* не декодируется: ответ без изменений */
+          }
+        }
+      }
+      log.push({
+        method: req.method,
+        host: entryHost,
+        path,
+        status,
+        ...(corrupted && rule ? { corruptedBy: rule.id } : {}),
+        ...(contentType ? { contentType } : {}),
+        ...((st?.thirdParty ?? thirdParty) ? { thirdParty: true } : {}),
+      });
+      return override;
+    },
+  });
+
+  // Запросы без ответа от beforeResponse: ошибка upstream (mockttp сам отдаёт 502) или обрыв клиента.
+  const flushLeft = (id: string, status: number) => {
+    const st = inflight.get(id);
+    if (!st) return;
+    inflight.delete(id);
+    log.push({
+      method: st.method,
+      host: st.entryHost,
+      path: st.path,
+      status,
+      ...(st.thirdParty ? { thirdParty: true } : {}),
+    });
+  };
+  await server.on('response', (res) => flushLeft(res.id, res.statusCode));
+  await server.on('abort', (req) => flushLeft(req.id, 0));
+
+  await server.start(opts.port);
+
+  return {
+    port: server.port,
+    caCertPath: ca.certPath,
+    setActive(rule) {
+      active = rule;
+    },
+    async idle(timeoutMs = 2000) {
+      const end = Date.now() + timeoutMs;
+      while (inflight.size > 0 && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    },
+    takeLog() {
+      const out = log;
+      log = [];
+      return out;
+    },
+    async stop() {
+      if (stopped) return;
+      stopped = true;
+      for (const done of [...pendingDelays]) done();
+      await server.stop();
+    },
+  };
+}

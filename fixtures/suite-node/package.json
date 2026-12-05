@@ -1,0 +1,5 @@
+{
+  "name": "@greenproof/fixture-suite-node",
+  "private": true,
+  "type": "module"
+}

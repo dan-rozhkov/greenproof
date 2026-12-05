@@ -1,0 +1,6 @@
+.superpowers/
+node_modules/
+dist/
+*.tsbuildinfo
+reports/
+test-results/

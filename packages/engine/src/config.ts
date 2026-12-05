@@ -1,0 +1,107 @@
+import { readFile } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
+import { parse as parseYaml } from 'yaml';
+import { z } from 'zod';
+import { corruptionRuleSchema, uniqueCorruptionIds, type CorruptionRule } from './corruptions/schema.js';
+
+export interface GreenproofConfig {
+  app: { base_url: string; base_url_env: string; insecure_tls: boolean };
+  run: { install?: string; command: string; single?: string; junit?: string; timeout_minutes: number; args?: Record<string, string> };
+  env: Record<string, string>;
+  corruptions?: CorruptionRule[];
+  budget: { max_corruptions_per_area: number; max_tests_per_corruption: number; browser_minutes: number; workers: number };
+  proxy: { mode: 'base_url' | 'system' | 'both' };
+  webhook?: string;
+}
+
+const scalar = z.union([z.string(), z.number(), z.boolean()]).transform(String);
+const secretRef = z.object({ secret: z.string().min(1) }).strict();
+
+const schema = z.object({
+  app: z.object({ base_url: z.string().min(1), base_url_env: z.string().default('BASE_URL'), insecure_tls: z.boolean().default(false) }).strict(),
+  run: z.object({
+    install: z.string().optional(),
+    command: z.string().min(1),
+    single: z.string().optional(),
+    junit: z.string().optional(),
+    timeout_minutes: z.number().positive().default(20),
+    args: z.record(z.string(), scalar).optional(),
+  }).strict(),
+  env: z.record(z.string(), z.union([scalar, secretRef])).default({}),
+  corruptions: z.array(corruptionRuleSchema).superRefine(uniqueCorruptionIds).optional(),
+  budget: z
+    .object({
+      max_corruptions_per_area: z.number().int().positive().default(8),
+      max_tests_per_corruption: z.number().int().positive().default(10),
+      browser_minutes: z.number().positive().default(60),
+      workers: z.number().int().positive().default(1),
+    })
+    .strict()
+    .default({ max_corruptions_per_area: 8, max_tests_per_corruption: 10, browser_minutes: 60, workers: 1 }),
+  proxy: z.object({ mode: z.enum(['base_url', 'system', 'both']).default('both') }).strict().default({ mode: 'both' }),
+  webhook: z.string().optional(),
+}).strict();
+
+function substituteUrl(field: string, template: string): string {
+  const vars: string[] = [];
+  const value = template.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, name: string) => {
+    const v = process.env[name];
+    if (v === undefined) throw new Error(`${field}: не задана переменная окружения ${name}`);
+    vars.push(name);
+    return v;
+  });
+  const via = vars.length ? ` (после подстановки ${vars.join(', ')})` : '';
+  if (value.trim() === '') throw new Error(`${field}: пустое значение${via}`);
+  try {
+    new URL(value);
+  } catch {
+    throw new Error(`${field}: не похоже на URL${via}`);
+  }
+  return value;
+}
+
+export function secretEnvName(name: string): string {
+  return `GREENPROOF_SECRET_${name.toUpperCase().replace(/[^A-Za-z0-9_]/g, '_')}`;
+}
+
+async function readFirst(dir: string): Promise<string> {
+  for (const f of ['greenproof.yml', 'vgate.yml']) {
+    try {
+      return await readFile(join(dir, f), 'utf8');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    }
+  }
+  throw new Error(`Не найден greenproof.yml (или устаревший vgate.yml) в ${dir}`);
+}
+
+export async function loadConfig(dir: string, overrides: { base_url?: string } = {}): Promise<GreenproofConfig> {
+  const raw: unknown = parseYaml(await readFirst(dir));
+  const res = schema.safeParse(raw);
+  if (!res.success) {
+    const msg = res.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ');
+    throw new Error(`Некорректный greenproof.yml: ${msg}`);
+  }
+  const c = res.data;
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(c.env)) {
+    const ref = typeof v === 'string' ? /^secret:(.+)$/.exec(v)?.[1]?.trim() : v.secret;
+    if (ref === undefined) {
+      env[k] = v as string;
+      continue;
+    }
+    const val = process.env[secretEnvName(ref)];
+    if (val === undefined) throw new Error(`Не задан секрет "${ref}" (переменная ${secretEnvName(ref)}) для env.${k}`);
+    env[k] = val;
+  }
+  if (c.run.junit !== undefined) {
+    const root = resolve(dir);
+    const p = resolve(root, c.run.junit);
+    if (p !== root && !p.startsWith(root + sep)) throw new Error('run.junit должен лежать внутри набора');
+  }
+  const base_url = substituteUrl('app.base_url', overrides.base_url ?? c.app.base_url);
+  const webhook = c.webhook === undefined ? undefined : substituteUrl('webhook', c.webhook);
+  const out: GreenproofConfig = { ...c, app: { ...c.app, base_url }, env };
+  if (webhook !== undefined) out.webhook = webhook;
+  return out;
+}
