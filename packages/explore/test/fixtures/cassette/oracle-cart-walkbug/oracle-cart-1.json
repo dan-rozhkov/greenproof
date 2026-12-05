@@ -1,0 +1,8 @@
+{
+  "promptHash": "handwritten",
+  "value": {
+    "source": "// Оракул с моделью «корзина пуста в начале»: на обходе стенда, где уже лежит позиция, видит расхождение L3.\nexport default {\n  initial(_obs: any) {\n    return { count: 0 };\n  },\n  apply(state: any, _step: any, _obs: any) {\n    return state;\n  },\n  check(state: any, obs: any): any[] {\n    const hit = [...obs.net].reverse().find((n: any) => n.method === 'GET' && n.path === '/api/cart' && n.json);\n    if (!hit || hit.json.count === state.count) return [];\n    return [{ law: 'L3', expected: 'count ' + state.count, actual: 'count ' + hit.json.count, facts: [{ kind: 'net', method: 'GET', path: '/api/cart', json: '$.count', expected: state.count, actual: hit.json.count }], evidence: ['GET /api/cart'] }];\n  },\n};\n"
+  },
+  "inputTokens": 1000,
+  "outputTokens": 500
+}

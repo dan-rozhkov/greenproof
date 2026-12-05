@@ -150,7 +150,19 @@ export function corruptions(law: Law, recorded: Observation[]): Corruption[] {
   return out;
 }
 
-const key = (v: Violation & { step: number }): string => JSON.stringify([v.step, v.law, v.expected, v.actual]);
+type Vio = Violation & { step: number };
+const slot = (v: Vio): string => `${v.step}|${v.law}`;
+
+/**
+ * Нарушение «новое» относительно записи: на этом шаге по закону раньше нарушений не было, либо ожидание то же,
+ * а факт изменился вслед за порчей (модель не зависит от порченого источника). Если поменялось и ожидание, оракул
+ * лишь пересчитал его из порченых данных, то есть тавтологичен, и зрячим не считается.
+ */
+function isNew(v: Vio, baseline: Map<string, Vio[]>): boolean {
+  const old = baseline.get(slot(v));
+  if (!old) return true;
+  return old.some((b) => b.expected === v.expected) && !old.some((b) => b.actual === v.actual);
+}
 
 /**
  * Закон зрячий, если оракул заметил хотя бы одну согласованную порчу (новое нарушение этого закона по сравнению с записью).
@@ -165,11 +177,12 @@ export function selfCheck(
   return laws.map((law): SelfCheckRow => {
     if (law.observes.length === 0) return { lawId: law.id, sighted: false, reason: 'no-observes' };
     if (base.error !== undefined) return { lawId: law.id, sighted: false, reason: 'oracle-error' };
-    const known = new Set(base.violations.filter((v) => v.law === law.id).map(key));
+    const known = new Map<string, Vio[]>();
+    for (const v of base.violations.filter((x) => x.law === law.id)) known.set(slot(v), [...(known.get(slot(v)) ?? []), v]);
     for (const c of corruptions(law, story.observations).filter((x) => x.kind === 'consistent')) {
       const res = checkStory(oracle, story.steps, c.apply(story.observations));
       if (res.error !== undefined) return { lawId: law.id, sighted: false, reason: 'oracle-error' };
-      if (res.violations.some((v) => v.law === law.id && !known.has(key(v)))) return { lawId: law.id, sighted: true };
+      if (res.violations.some((v) => v.law === law.id && isNew(v, known))) return { lawId: law.id, sighted: true };
     }
     return { lawId: law.id, sighted: false, reason: 'no-consistent-detected' };
   });

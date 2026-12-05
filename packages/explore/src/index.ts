@@ -14,3 +14,5 @@ export * from './selfcheck.js';
 export * from './findings.js';
 export * from './suitecheck.js';
 export * from './agent.js';
+export * from './oracle-report.js';
+export * from './explore.js';

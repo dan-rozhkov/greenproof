@@ -35,6 +35,8 @@ fetch('/api/plan', { credentials: 'same-origin' })
 
 const CATALOG = { apple: { name: 'Яблоко', price: 100 }, pear: { name: 'Груша', price: 150 } };
 const DISCOUNT = 10;
+// Окно двойного сабмита: шире 300 мс, потому что проигрыватель между шагами ждёт тишины в сети.
+const RACE_WINDOW_MS = 1000;
 
 const CART_PAGE = html(`<h1>Корзина</h1>
 <p><a href="/dashboard">Дашборд</a></p>
@@ -158,8 +160,8 @@ function createHandler(fixed) {
         if (!product) return json(res, 400, { error: 'unknown_sku' });
         const now = Date.now();
         const exists = cart.items.some((x) => x.sku === sku);
-        // баг 2: повторное «добавить» в течение 300 мс обходит проверку «позиция уже есть»
-        const race = !fixed.includes(2) && now - (cart.lastAdd.get(sku) ?? 0) < 300;
+        // баг 2: повторное «добавить» в течение RACE_WINDOW_MS обходит проверку «позиция уже есть»
+        const race = !fixed.includes(2) && now - (cart.lastAdd.get(sku) ?? 0) < RACE_WINDOW_MS;
         cart.lastAdd.set(sku, now);
         if (exists && !race) return json(res, 200, view());
         cart.items.push({ id: cart.nextId++, sku, name: product.name, price: product.price });

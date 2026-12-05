@@ -25,6 +25,7 @@ facts — где именно расхождение: { kind: 'net', method, pat
 - Правило независимости: ожидание вычисляется из действий и прошлого состояния модели, а не копируется из ответа, который проверяется. Оракул, берущий «ожидаемое» из того же ответа сервера, всегда согласен с приложением и бесполезен. Если закон связывает два источника (например, итог и сумму позиций в одном ответе), сверяй именно их, а не значение с самим собой.
 - Проверяй только то, что подтверждено наблюдением: если в obs нет нужного ответа или элемента, нарушения нет.
 - Расхождение между моделью и записанным обходом не причина править модель: оно может быть настоящим багом. Правь код только при ошибке компиляции или исключении.
+- Если передан current (прежний оракул) и falseAlarms (ложные тревоги с причиной от человека), исправь оракул так, чтобы такие расхождения не возникали, и сохрани остальные проверки.
 - Для каждого принятого закона опиши проверку; id закона в нарушении должен совпадать с id закона.
 Ответ — JSON по схеме: { source } с полным текстом файла.`;
 
@@ -64,6 +65,8 @@ export async function writeOracle(
   recorded: Observation[],
   model: ModelClient,
   area: string,
+  /** Прежний оракул и ложные тревоги, разобранные человеком (`reason`): модель правит оракул, правка видна диффом. */
+  extra?: { current?: string; falseAlarms?: { law: string; expected: string; actual: string; reason?: string }[] },
 ): Promise<{ source: string; attempts: number; built: boolean }> {
   const accepted = laws.filter((l) => l.status === 'accepted');
   const steps: Step[] = recorded.map((o) => ({ kind: 'goto', path: o.path }));
@@ -81,6 +84,8 @@ export async function writeOracle(
         openapi: ctx.openapi,
         walk: ctx.walk,
         recorded,
+        ...(extra?.current ? { current: extra.current } : {}),
+        ...(extra?.falseAlarms?.length ? { falseAlarms: extra.falseAlarms } : {}),
         ...(previous ? { previous } : {}),
       },
       schema: oracleSchema,

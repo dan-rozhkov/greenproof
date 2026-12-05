@@ -22,7 +22,7 @@ export interface Finding {
 }
 export interface FindingsFile { area: string; findings: Finding[] }
 
-const fact = z.union([
+export const factSchema = z.union([
   z.object({ kind: z.literal('net'), method: z.string(), path: z.string(), json: z.string(), expected: z.unknown(), actual: z.unknown() }).strict(),
   z.object({ kind: z.literal('screen'), role: z.string(), name: z.string(), expected: z.string(), actual: z.string() }).strict(),
 ]);
@@ -35,7 +35,7 @@ const finding = z
     step: z.number().int().nonnegative(),
     expected: z.string(),
     actual: z.string(),
-    facts: z.array(fact),
+    facts: z.array(factSchema),
     evidence: z.array(z.string()),
     status: z.enum(['new', 'confirmed', 'false_alarm', 'fixed']),
     reason: z.string().optional(),

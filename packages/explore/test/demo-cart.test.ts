@@ -17,14 +17,14 @@ const cart = async (): Promise<Cart> => (await fetch(`${app!.url}/api/cart`)).js
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe('демо-корзина', () => {
-  it('баг 2: два быстрых POST с одним sku дают две позиции, через 400 мс позиция одна', async () => {
+  it('баг 2: два быстрых POST с одним sku дают две позиции, через 1200 мс позиция одна', async () => {
     app = await startDemoApp(0, { fixed: [] });
     await post('apple');
     await post('apple');
     expect((await cart()).items).toHaveLength(2);
     await fetch(`${app.url}/api/test/reset`, { method: 'POST' });
     await post('apple');
-    await sleep(400);
+    await sleep(1200);
     await post('apple');
     expect((await cart()).items).toHaveLength(1);
   });
