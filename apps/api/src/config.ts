@@ -4,7 +4,10 @@ const Env = z.object({
   DATABASE_URL: z.string().min(1),
   PORT: z.coerce.number().int().min(0).max(65535).default(3001),
   PUBLIC_URL: z.string().url().optional(),
-  GREENPROOF_MASTER_KEY: z.string().optional(),
+  GREENPROOF_MASTER_KEY: z.string().refine(
+    (k) => /^[A-Za-z0-9+/]{43}=$/.test(k) && Buffer.from(k, 'base64').length === 32,
+    'нужны ровно 32 байта в base64 (например, openssl rand -base64 32)',
+  ).optional(),
   GITHUB_APP_ID: z.string().optional(),
   GITHUB_PRIVATE_KEY: z.string().optional(),
   GITHUB_WEBHOOK_SECRET: z.string().optional(),

@@ -23,6 +23,9 @@ declare module 'fastify' {
 export function buildServer(deps: ServerDeps): FastifyInstance {
   const app = Fastify({ logger: false, bodyLimit: 20 * 1024 * 1024 });
   app.setErrorHandler((err: Error & { statusCode?: number }, request, reply) => {
+    // Postgres: 22P05 (непереводимый символ), 22021 (неверная кодировка) — ошибка входных данных, не сервиса.
+    const pgCode = (err as { code?: string }).code;
+    if (pgCode === '22P05' || pgCode === '22021') return reply.code(400).send({ error: 'invalid_settings', message: 'Недопустимые символы во входных данных' });
     const status = err.statusCode ?? 500;
     if (status >= 500) {
       request.log.error({ err }, 'ошибка запроса');
