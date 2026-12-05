@@ -25,7 +25,8 @@ COPY --from=build /opt/greenproof/packages/engine/dist packages/engine/dist
 COPY --from=build /opt/greenproof/apps/cli/package.json apps/cli/
 COPY --from=build /opt/greenproof/apps/cli/bin apps/cli/bin
 COPY --from=build /opt/greenproof/apps/cli/dist apps/cli/dist
-RUN ln -s /opt/greenproof/apps/cli/bin/greenproof.js /usr/local/bin/greenproof
+RUN ln -s /opt/greenproof/apps/cli/bin/greenproof.js /usr/local/bin/greenproof \
+ && mkdir -p /work && chown pwuser:pwuser /work
 # не root; рабочий каталог (клонированный репозиторий) монтирует воркер
 USER pwuser
 WORKDIR /work

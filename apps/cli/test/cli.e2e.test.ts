@@ -1,7 +1,8 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
 import { createServer as createHttps } from 'node:https';
-import { createServer, type Server } from 'node:net';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
+import { connect as netConnect, createServer, type AddressInfo, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -191,5 +192,58 @@ describe('greenproof CLI', () => {
     expect(await exit).toBe(130);
     expect(pgrep()).toBe(false);
     expect(await readdir(tmpRoot)).toEqual([]);
+  });
+});
+
+describe('GREENPROOF_EGRESS_PROXY', () => {
+  it.each([['nonsense'], ['ftp://x:1'], ['socks5://x:1']])('rejects invalid value %j with exit 2', async (bad) => {
+    const r = await run(['run', suite, '--base-url', app.url], { GREENPROOF_EGRESS_PROXY: bad });
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('GREENPROOF_EGRESS_PROXY');
+  });
+
+  it('stand probe, engine traffic and --upload all go through the egress proxy', { timeout: 300_000 }, async () => {
+    const appPort = Number(new URL(app.url).port);
+    const api = createHttpServer((req, res) => {
+      req.resume();
+      req.on('end', () => { res.writeHead(201, { 'content-type': 'application/json' }); res.end(JSON.stringify({ url: 'http://reports.invalid/r/1/tok' })); });
+    });
+    await new Promise<void>((r) => api.listen(0, '127.0.0.1', r));
+    const apiPort = (api.address() as AddressInfo).port;
+    // единственный путь к *.invalid — через этот прокси; он отображает всё на 127.0.0.1
+    const seen = new Set<string>();
+    const egress = createHttpServer((req, res) => {
+      const u = new URL(req.url!);
+      seen.add(u.hostname);
+      const fwd = httpRequest({ host: '127.0.0.1', port: Number(u.port), method: req.method, path: u.pathname + u.search, headers: { ...req.headers, host: u.host } }, (ur) => { res.writeHead(ur.statusCode!, ur.headers); ur.pipe(res); });
+      fwd.on('error', () => { res.writeHead(502); res.end(); });
+      req.pipe(fwd);
+    });
+    egress.on('connect', (req, client, head) => {
+      const [host, port] = req.url!.split(':');
+      seen.add(host!);
+      const up = netConnect(Number(port), '127.0.0.1', () => { client.write('HTTP/1.1 200 OK\r\n\r\n'); if (head.length) up.write(head); up.pipe(client); client.pipe(up); });
+      up.on('error', () => client.destroy());
+      client.on('error', () => up.destroy());
+    });
+    await new Promise<void>((r) => egress.listen(0, '127.0.0.1', r));
+    const egressPort = (egress.address() as AddressInfo).port;
+    try {
+      const out = join(tmp, 'out-egress');
+      const r = await run(['run', suite, '--base-url', `http://stand.invalid:${appPort}`, '--catalog', catalog, '--out', out, '--upload'], {
+        GREENPROOF_EGRESS_PROXY: `http://127.0.0.1:${egressPort}`,
+        GREENPROOF_API_URL: `http://api.invalid:${apiPort}`,
+        GREENPROOF_TOKEN: 'gp_00000000000000000000000000000000',
+      });
+      expect(r.code, r.stderr).toBe(0);
+      expect(r.stdout).toContain('http://reports.invalid/r/1/tok');
+      expect(seen.has('stand.invalid')).toBe(true);
+      expect(seen.has('api.invalid')).toBe(true);
+    } finally {
+      egress.closeAllConnections();
+      await new Promise<void>((r) => egress.close(() => r()));
+      api.closeAllConnections();
+      await new Promise<void>((r) => api.close(() => r()));
+    }
   });
 });

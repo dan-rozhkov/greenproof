@@ -40,7 +40,10 @@ export async function startProxy(opts: {
   caDir: string;
   /** Не проверять TLS-сертификаты upstream (по умолчанию false). */
   insecureUpstream?: boolean;
-  /** Upstream-прокси (egress) для всего исходящего трафика движка; сам его хост не проксируется повторно. */
+  /**
+   * Upstream-прокси (egress) для всего исходящего трафика движка. Сам его хост не проксируется повторно;
+   * mockttp noProxy не умеет точный host:port, поэтому исключается весь хост (любой порт), без скобок IPv6.
+   */
   egressProxy?: string;
 }): Promise<GreenproofProxy> {
   const ca = await ensureCa(opts.caDir);
@@ -88,7 +91,7 @@ export async function startProxy(opts: {
 
   const egress = opts.egressProxy ? new URL(opts.egressProxy) : undefined;
   await server.forAnyRequest().thenPassThrough({
-    ...(egress ? { proxyConfig: { proxyUrl: opts.egressProxy!, noProxy: [egress.host] } } : {}),
+    ...(egress ? { proxyConfig: { proxyUrl: opts.egressProxy!, noProxy: [egress.hostname.replace(/^\[|\]$/g, '')] } } : {}),
     ...(opts.insecureUpstream ? { ignoreHostHttpsErrors: true } : {}),
     beforeRequest: async (req) => {
       const { u, direct, thirdParty } = classify(req, server.port);

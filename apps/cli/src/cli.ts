@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Command } from 'commander';
 import pc from 'picocolors';
+import { ProxyAgent, fetch as undiciFetch, request as undiciRequest } from 'undici';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import {
@@ -29,6 +30,19 @@ class UploadError extends Error {}
 
 interface UploadEnv { apiUrl: string; token: string; repo?: string; commitSha?: string; ref?: string }
 
+/** GREENPROOF_EGRESS_PROXY: http(s)-адрес upstream-прокси; через него идут и зонд стенда, и выгрузка отчёта, и трафик движка. */
+function egressProxyEnv(): string | undefined {
+  const raw = process.env.GREENPROOF_EGRESS_PROXY?.trim();
+  if (!raw) return undefined;
+  try {
+    const u = new URL(raw);
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) throw new Error('protocol');
+  } catch {
+    throw new UserError('GREENPROOF_EGRESS_PROXY: ожидается адрес http(s), например http://egress:3128');
+  }
+  return raw;
+}
+
 function uploadEnv(): UploadEnv {
   const apiUrl = process.env.GREENPROOF_API_URL?.trim();
   const token = process.env.GREENPROOF_TOKEN?.trim();
@@ -50,12 +64,14 @@ function uploadEnv(): UploadEnv {
   return env;
 }
 
-async function uploadReport(env: UploadEnv, report: Report, signal: AbortSignal): Promise<string> {
+async function uploadReport(env: UploadEnv, report: Report, signal: AbortSignal, egressProxy?: string): Promise<string> {
   const { apiUrl, token, ...meta } = env;
   let res: Response;
   let text: string;
   try {
-    res = await fetch(`${apiUrl}/v1/reports`, {
+    const doFetch = (egressProxy ? undiciFetch : fetch) as typeof fetch;
+    res = await doFetch(`${apiUrl}/v1/reports`, {
+      ...(egressProxy ? { dispatcher: new ProxyAgent(egressProxy) } : {}),
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
       body: JSON.stringify({ report, ...meta }),
@@ -100,7 +116,28 @@ function probeTarget(raw: string): { url: URL; authorization?: string } {
 
 const TLS_ERROR = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|ERR_TLS|ERR_SSL|HOSTNAME_MISMATCH/;
 
-function standAvailable(target: { url: URL; authorization?: string }, insecureTls: boolean): Promise<Probe> {
+async function standAvailableViaProxy(target: { url: URL; authorization?: string }, insecureTls: boolean, proxy: string): Promise<Probe> {
+  const agent = new ProxyAgent({ uri: proxy, requestTls: { rejectUnauthorized: !insecureTls }, proxyTls: {} });
+  try {
+    const res = await undiciRequest(target.url, {
+      method: 'GET',
+      dispatcher: agent,
+      headers: target.authorization ? { authorization: target.authorization } : {},
+      signal: AbortSignal.timeout(10_000),
+    });
+    res.body.destroy();
+    return { ok: true };
+  } catch (e) {
+    const err = e as { code?: string; cause?: { code?: string } };
+    const code = err.code ?? err.cause?.code ?? '';
+    return TLS_ERROR.test(code) ? { ok: false, tls: code } : { ok: false };
+  } finally {
+    void agent.close();
+  }
+}
+
+function standAvailable(target: { url: URL; authorization?: string }, insecureTls: boolean, proxy?: string): Promise<Probe> {
+  if (proxy) return standAvailableViaProxy(target, insecureTls, proxy);
   return new Promise((resolve) => {
     const { url, authorization } = target;
     const lib = url.protocol === 'https:' ? https : http;
@@ -186,6 +223,7 @@ program
   .option('--upload', 'загрузить отчёт в API (GREENPROOF_API_URL, GREENPROOF_TOKEN) и напечатать ссылку')
   .option('--json', 'печатать JSON отчёта вместо сводки')
   .action(async (dirArg: string, o: { out: string; baseUrl?: string; mode?: string; catalog?: string; insecureTls?: boolean; keepWork?: boolean; upload?: boolean; json?: boolean }) => {
+    const egressProxy = egressProxyEnv();
     const upload = o.upload ? uploadEnv() : undefined;
     const dir = resolve(dirArg);
     if (o.mode !== undefined && !(MODES as readonly string[]).includes(o.mode)) {
@@ -201,7 +239,7 @@ program
     if (o.mode !== undefined) config.proxy.mode = o.mode as (typeof MODES)[number];
     if (o.catalog !== undefined) config.corruptions = await readCatalog(o.catalog);
     const url = config.app.base_url;
-    const probe = await standAvailable(probeTarget(url), config.app.insecure_tls);
+    const probe = await standAvailable(probeTarget(url), config.app.insecure_tls, egressProxy);
     if (!probe.ok) {
       if (probe.tls !== undefined) {
         throw new UserError(`Сертификат стенда не принят: ${probe.tls}. Если это тестовый стенд, добавьте --insecure-tls`);
@@ -209,7 +247,6 @@ program
       throw new UserError(`Стенд недоступен: ${safeBaseUrl(url)}. Укажите доступный base_url или запустите агента в CI (модель B)`);
     }
     const proxyPort = parsePort(process.env.GREENPROOF_PROXY_PORT);
-    const egressProxy = process.env.GREENPROOF_EGRESS_PROXY?.trim() || undefined;
     const workDir = await mkdtemp(join(tmpdir(), 'greenproof-run-'));
     const ac = new AbortController();
     let killedBy: NodeJS.Signals | undefined;
@@ -231,7 +268,7 @@ program
       const out = await writeReport(resolve(o.out), report);
       console.log(o.json ? JSON.stringify(report, null, 2) : summary(report, out.html));
       if (upload && !killedBy) {
-        const url = await uploadReport(upload, report, ac.signal);
+        const url = await uploadReport(upload, report, ac.signal, egressProxy);
         // с --json stdout остаётся чистым JSON
         (o.json ? console.error : console.log)(`Ссылка на отчёт: ${url}`);
       }

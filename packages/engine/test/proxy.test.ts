@@ -311,10 +311,12 @@ describe('upstream (egress) proxy', () => {
     extra.push(egress);
     const egressUrl = `http://127.0.0.1:${(egress.address() as AddressInfo).port}`;
     await proxy!.stop();
-    proxy = await startProxy({ upstream: app!.url, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')), egressProxy: egressUrl });
+    // egress-хост (127.0.0.1) исключён из проксирования целиком, поэтому стенд адресуем по имени localhost
+    const standUrl = app!.url.replace('127.0.0.1', 'localhost');
+    proxy = await startProxy({ upstream: standUrl, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')), egressProxy: egressUrl });
     const r = await fetch(`${base()}/api/plan`, { headers: auth });
     expect(await r.json()).toEqual({ plan: 'pro', seats: 5 });
-    expect(seen).toEqual([`CONNECT ${new URL(app!.url).host}`]);
+    expect(seen).toEqual([`CONNECT ${new URL(standUrl).host}`]);
   });
 
   it('does not forward requests addressed to the egress proxy host through itself', async () => {
@@ -329,6 +331,20 @@ describe('upstream (egress) proxy', () => {
     proxy = await startProxy({ upstream: `http://${egressHost}`, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')), egressProxy: `http://${egressHost}` });
     const r = await fetch(`${base()}/x`);
     expect(await r.text()).toBe('egress-direct');
+    expect(seen).toEqual(['GET /x']);
+  });
+
+  it('IPv6 egress host: noProxy uses the bare hostname and the proxy still starts and passes through directly', async () => {
+    const seen: string[] = [];
+    const egress = createHttp((req, res) => { seen.push(`${req.method} ${req.url}`); res.end('egress-direct6'); });
+    egress.on('connect', (req, client) => { seen.push(`CONNECT ${req.url}`); client.destroy(); });
+    await new Promise<void>((r) => egress.listen(0, '::1', r));
+    extra.push(egress);
+    const egressHost = `[::1]:${(egress.address() as AddressInfo).port}`;
+    await proxy!.stop();
+    proxy = await startProxy({ upstream: `http://${egressHost}`, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')), egressProxy: `http://${egressHost}` });
+    const r = await fetch(`${base()}/x`);
+    expect(await r.text()).toBe('egress-direct6');
     expect(seen).toEqual(['GET /x']);
   });
 });

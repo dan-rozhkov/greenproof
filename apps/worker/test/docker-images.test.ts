@@ -24,7 +24,8 @@ describe.skipIf(!dockerAvailable)('docker images (docker)', () => {
         if (!out) execFileSync('sleep', ['0.5']);
       }
       expect(out).toContain('403');
-      expect(execFileSync('docker', ['logs', name], { encoding: 'utf8', stdio: 'pipe' })).toBeDefined();
+      const logs = spawnSync('docker', ['logs', name], { encoding: 'utf8' });
+      expect(logs.stderr).toContain('egress запрещён: evil.test');
     } finally {
       spawnSync('docker', ['rm', '-f', name], { stdio: 'ignore' });
     }
@@ -39,5 +40,7 @@ describe.skipIf(!dockerAvailable)('docker images (docker)', () => {
     expect(help).toContain('greenproof');
     const uid = execFileSync('docker', ['run', '--rm', '--entrypoint', 'id', tags.runner, '-u'], { encoding: 'utf8' }).trim();
     expect(uid).not.toBe('0');
+    const w = execFileSync('docker', ['run', '--rm', '--entrypoint', 'sh', tags.runner, '-c', 'touch /work/probe && echo writable'], { encoding: 'utf8' });
+    expect(w.trim()).toBe('writable');
   });
 });
