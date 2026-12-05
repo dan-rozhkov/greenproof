@@ -2,7 +2,8 @@ import { connect, createServer as createTcp, type Server as TcpServer } from 'no
 import { createServer as createHttp, request as httpRequest, type Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { apiAllowEntry, buildAllowList, DEFAULT_EGRESS_ALLOW, EgressAllowError, hostAllowed, isInternalAddress, startEgressProxy, type EgressProxy } from '../src/egress/proxy.js';
+import { buildAllowList, EgressAllowError } from '../src/allow-list.js';
+import { apiAllowEntry, DEFAULT_EGRESS_ALLOW, hostAllowed, isInternalAddress, startEgressProxy, type EgressProxy } from '../src/egress/proxy.js';
 import { parseAllowPrivate, parsePort } from '../src/egress/config.js';
 
 const closers: Array<() => Promise<void>> = [];
@@ -72,6 +73,12 @@ describe('hostAllowed / buildAllowList', () => {
     const l = buildAllowList({ baseUrl: 'https://Preview.Example.com/app', apiUrl: 'http://api.gp.dev:8080', repoAllow: ['x.io', 'registry.npmjs.org'] });
     for (const d of DEFAULT_EGRESS_ALLOW) expect(l).toContain(d);
     expect(l).toContain('preview.example.com:443');
+    expect(l).toContain('preview.example.com:80'); // редирект http↔https на тот же хост
+    expect(l).not.toContain('api.gp.dev:80');
+    const withPort = buildAllowList({ baseUrl: 'http://stand.test:8080/x', apiUrl: 'http://api.gp.dev:8080' });
+    expect(withPort).toContain('stand.test:8080');
+    expect(withPort).not.toContain('stand.test:80');
+    expect(withPort).not.toContain('stand.test:443');
     expect(l).toContain('api.gp.dev:8080');
     expect(l).toContain('x.io');
     expect(l.filter((h) => h === 'registry.npmjs.org')).toHaveLength(1);

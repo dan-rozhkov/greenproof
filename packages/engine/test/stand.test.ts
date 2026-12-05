@@ -15,6 +15,8 @@ beforeAll(async () => {
     if (req.url === '/r3') { res.writeHead(302, { location: '/api/health' }); res.end(); return; }
     if (req.url === '/loop') { res.writeHead(302, { location: '/loop' }); res.end(); return; }
     if (req.url === '/away') { res.writeHead(302, { location: 'http://example.invalid/' }); res.end(); return; }
+    if (req.url === '/to-denied') { res.writeHead(302, { location: '/denied-hop' }); res.end(); return; }
+    if (req.url === '/denied-hop') { res.writeHead(403, { 'x-greenproof-egress': 'denied' }); res.end('egress запрещён'); return; }
     if (req.url === '/down') { res.writeHead(503); res.end('nope'); return; }
     res.writeHead(404); res.end('Not Found');
   });
@@ -25,6 +27,17 @@ afterAll(() => new Promise<void>((r) => srv.close(() => r())));
 
 const cfg = (expect_?: GreenproofConfig['app']['expect']): GreenproofConfig =>
   ({ app: { base_url: url, base_url_env: 'BASE_URL', insecure_tls: false, ...(expect_ ? { expect: expect_ } : {}) } }) as GreenproofConfig;
+
+describe('checkStand: редирект, запрещённый egress', () => {
+  it('сообщение называет цель редиректа и подсказывает egress_allow', async () => {
+    const r = await checkStand(cfg({ path: '/to-denied' }), { baseUrl: url });
+    expect(r).toMatchObject({ ok: false, code: 'stand_unavailable' });
+    const m = (r as { message: string }).message;
+    expect(m).toContain(`редирект на ${url}`);
+    expect(m).toContain('запрещён egress-прокси');
+    expect(m).toContain('egress_allow');
+  });
+});
 
 describe('checkStand', () => {
   it('без expect: любой ответ — ок', async () => {

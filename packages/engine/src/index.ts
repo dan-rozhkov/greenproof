@@ -13,3 +13,4 @@ export * from './pipeline/run.js';
 export { killAllActive } from './runner/exec.js';
 export * from './report/verdict.js';
 export * from './report/html.js';
+export * from './repo-settings.js';

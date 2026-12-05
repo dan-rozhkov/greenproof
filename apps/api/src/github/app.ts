@@ -1,7 +1,8 @@
 import { createSign } from 'node:crypto';
 
 export interface GitHubClient {
-  installationToken(installationId: number): Promise<{ token: string; expiresAt: string }>;
+  /** minValidityMs: минимальный остаток жизни токена; кэш с меньшим остатком обходится. */
+  installationToken(installationId: number, opts?: { minValidityMs?: number }): Promise<{ token: string; expiresAt: string }>;
   /** Токен выпускается и кэшируется внутри. null = файла нет (или это каталог/подмодуль). */
   getFile(installationId: number, repo: string, path: string, ref: string): Promise<string | null>;
 }
@@ -128,9 +129,10 @@ export function createGitHubClient(opts: GitHubClientOptions): GitHubClient & { 
     return { token: json.token, expiresAt: json.expires_at };
   }
 
-  function installationToken(installationId: number): Promise<Token> {
+  function installationToken(installationId: number, o: { minValidityMs?: number } = {}): Promise<Token> {
+    const margin = Math.max(CACHE_MARGIN_MS, o.minValidityMs ?? 0);
     const hit = cache.get(installationId);
-    if (hit && Date.parse(hit.expiresAt) - CACHE_MARGIN_MS > now()) return Promise.resolve(hit);
+    if (hit && Date.parse(hit.expiresAt) - margin > now()) return Promise.resolve(hit);
     let p = pending.get(installationId);
     if (!p) {
       p = mint(installationId)

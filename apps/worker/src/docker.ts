@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorkerConfig } from './config.js';
 
@@ -44,10 +44,18 @@ export function ensureImages(cfg: Pick<WorkerConfig, 'dockerBin' | 'runnerImage'
 
 export const names = (runId: string, attempt: number) => ({ network: `gp-${runId}-a${attempt}`, egress: `gp-egress-${runId}-a${attempt}`, runner: `gp-run-${runId}-a${attempt}` });
 
+/**
+ * Метки ресурсов прогона: worker (для отображения), host и pid (по ним cleanupOrphans понимает,
+ * что процесс-владелец умер, даже если GREENPROOF_WORKER_ID после перезапуска стал другим).
+ */
+export function resourceLabels(cfg: Pick<WorkerConfig, 'workerId'>): string[] {
+  return ['--label', `greenproof.worker=${cfg.workerId}`, '--label', `greenproof.host=${hostname()}`, '--label', `greenproof.pid=${process.pid}`];
+}
+
 const SECURITY = ['--cap-drop', 'ALL', '--security-opt', 'no-new-privileges'];
 
 export async function createNetwork(cfg: WorkerConfig, runId: string, attempt: number): Promise<void> {
-  await mustDocker(cfg, ['network', 'create', '--internal', '--label', `greenproof.worker=${cfg.workerId}`, names(runId, attempt).network], 'network create');
+  await mustDocker(cfg, ['network', 'create', '--internal', ...resourceLabels(cfg), names(runId, attempt).network], 'network create');
 }
 
 export interface EgressOptions { allow: string[]; trusted: string[] }
@@ -56,7 +64,7 @@ export interface EgressOptions { allow: string[]; trusted: string[] }
 export async function startEgress(cfg: WorkerConfig, runId: string, attempt: number, o: EgressOptions): Promise<string> {
   const n = names(runId, attempt);
   const args = [
-    'run', '-d', '--name', n.egress, '--network', n.network, '--label', `greenproof.worker=${cfg.workerId}`, ...SECURITY,
+    'run', '-d', '--name', n.egress, '--network', n.network, ...resourceLabels(cfg), ...SECURITY,
     '--memory', '512m', '--pids-limit', '256', '--read-only',
     '-e', `EGRESS_ALLOW=${o.allow.join(',')}`,
     '-e', `EGRESS_TRUSTED=${o.trusted.join(',')}`,
@@ -109,7 +117,7 @@ const STDERR_KEEP = 1024 * 1024;
 export function runRunner(cfg: WorkerConfig, runId: string, attempt: number, o: RunnerOptions): RunnerHandle {
   const n = names(runId, attempt);
   const args = [
-    'run', '--rm', '--name', n.runner, '--network', o.network, '--label', `greenproof.worker=${cfg.workerId}`,
+    'run', '--rm', '--name', n.runner, '--network', o.network, ...resourceLabels(cfg),
     ...SECURITY, '--cpus', '2', '--memory', '4g', '--pids-limit', '1024',
     '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=2g',
     '-v', `${o.srcDir}:/work/src:ro`,
@@ -124,10 +132,13 @@ export function runRunner(cfg: WorkerConfig, runId: string, attempt: number, o: 
   let timedOut = false;
   let killed = false;
   let stdout = '';
+  let stdoutBytes = 0;
   let stdoutTruncated = false;
   let stderr = '';
   child.stdout.setEncoding('utf8').on('data', (d: string) => {
-    if (stdout.length + d.length > STDOUT_LIMIT) { stdoutTruncated = true; return; }
+    const b = Buffer.byteLength(d);
+    if (stdoutBytes + b > STDOUT_LIMIT) { stdoutTruncated = true; return; }
+    stdoutBytes += b;
     stdout += d;
   });
   child.stderr.setEncoding('utf8').on('data', (d: string) => {
@@ -163,11 +174,43 @@ export async function cleanupRun(cfg: Pick<WorkerConfig, 'dockerBin'>, runId: st
   await docker(cfg, ['network', 'rm', n.network]);
 }
 
-/** При старте: убирает остатки упавшего процесса этого воркера (по метке). */
-export async function cleanupOrphans(cfg: WorkerConfig): Promise<void> {
-  const f = `label=greenproof.worker=${cfg.workerId}`;
-  const ids = (await docker(cfg, ['ps', '-aq', '--filter', f])).stdout.split('\n').filter(Boolean);
-  if (ids.length) await docker(cfg, ['rm', '-f', ...ids]);
-  const nets = (await docker(cfg, ['network', 'ls', '-q', '--filter', f])).stdout.split('\n').filter(Boolean);
+/** Жив ли процесс (kill 0: ESRCH — нет, EPERM — есть, но чужой). */
+export function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+/**
+ * При старте: убирает ресурсы gp-* этого хоста, чей процесс-владелец не работает: pid мёртв, не указан
+ * или равен нашему собственному (мы только что стартовали, значит, это след предыдущего процесса с тем же pid,
+ * например PID 1 в контейнере). Ресурсы живых соседей-воркеров на том же хосте не трогаем.
+ * Ресурсы со старой меткой только по workerId (до введения host/pid) тоже снимаются.
+ */
+export async function cleanupOrphans(cfg: WorkerConfig, alive: (pid: number) => boolean = pidAlive): Promise<void> {
+  const fmt = '{{.ID}} {{.Label "greenproof.pid"}}';
+  const stale = (line: string): string | null => {
+    const [id, rawPid] = line.trim().split(/\s+/);
+    if (!id) return null;
+    const pid = /^\d+$/.test(rawPid ?? '') ? Number(rawPid) : null;
+    return pid === null || pid === process.pid || !alive(pid) ? id : null;
+  };
+  const lines = async (args: string[], filter: string) => (await docker(cfg, [...args, '--filter', filter, '--format', fmt])).stdout.split('\n');
+  const hostF = `label=greenproof.host=${hostname()}`;
+  const legacyF = `label=greenproof.worker=${cfg.workerId}`;
+  const ids = new Set<string>();
+  for (const l of [...(await lines(['ps', '-a'], hostF)), ...(await lines(['ps', '-a'], legacyF))]) {
+    const id = stale(l);
+    if (id) ids.add(id);
+  }
+  if (ids.size) await docker(cfg, ['rm', '-f', ...ids]);
+  const nets = new Set<string>();
+  for (const l of [...(await lines(['network', 'ls'], hostF)), ...(await lines(['network', 'ls'], legacyF))]) {
+    const id = stale(l);
+    if (id) nets.add(id);
+  }
   for (const id of nets) await docker(cfg, ['network', 'rm', id]);
 }

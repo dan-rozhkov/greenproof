@@ -176,7 +176,7 @@ export function renderHtml(r: Report): string {
   if (r.degraded.includes('stand-suspect')) {
     banners.push(`<div class="banner" role="alert"><strong>Похоже, на ${esc(r.config.base_url)} отвечает не то приложение.</strong> Базовый прогон не дошёл до стенда или упал целиком; результаты ниже ненадёжны. Проверьте base_url или задайте <code>app.expect</code> в greenproof.yml.</div>`);
   }
-  for (const d of r.degraded.filter((x) => x !== 'stand-suspect')) banners.push(`<div class="banner" role="status">Ограничение: ${esc(DEGRADED_RU[d])}</div>`);
+  for (const d of r.degraded.filter((x) => x !== 'stand-suspect')) banners.push(`<div class="banner" role="status">Ограничение: ${esc(DEGRADED_RU[d as Report['degraded'][number]] ?? d)}</div>`);
 
   const nothingScored = !r.tests.some((t) => t.score.applicable > 0);
   const whyNothing = [...new Set(r.tests.filter((t) => t.reason).map((t) => reasonRu(t.reason!)))].join('; ') || 'нет применимых проверок';

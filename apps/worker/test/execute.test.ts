@@ -4,7 +4,7 @@ import type { FinishInput } from '@greenproof/api';
 import { WorkerApiError, type ClaimResponse, type WorkerApi } from '../src/api-client.js';
 import { loadWorkerConfig } from '../src/config.js';
 import { writeEnvFile } from '../src/docker.js';
-import { createLogBuffer, executeRun, mapStandFailure, reportLooksSuspicious } from '../src/execute.js';
+import { createLogBuffer, executeRun, finishWithFallback, mapStandFailure, reportLooksSuspicious } from '../src/execute.js';
 
 const RUN = '11111111-1111-4111-8111-111111111111';
 const cfg = loadWorkerConfig({ GREENPROOF_API_URL: 'http://127.0.0.1:1', GREENPROOF_WORKER_TOKEN: 'worker-token-0123456789' });
@@ -123,5 +123,29 @@ describe('reportLooksSuspicious', () => {
     expect(reportLooksSuspicious(rep(['no-junit'], ['passed']))).toBe(true);
     expect(reportLooksSuspicious(rep([], ['failed', 'failed']))).toBe(true);
     expect(reportLooksSuspicious(rep([], ['passed', 'failed']))).toBe(false);
+  });
+});
+
+describe('finishWithFallback (413)', () => {
+  const REPORT_IN = { report: { x: 1 }, log: 'LOG' } as unknown as FinishInput;
+  it('413 → повтор без журнала', async () => {
+    const seen: FinishInput[] = [];
+    const api = fakeApi({ finish: async (_i, _a, input) => { seen.push(input); if ('log' in input) throw new WorkerApiError(413, 'payload_too_large', 'big'); return true; } }).api;
+    expect(await finishWithFallback(api, RUN, 1, REPORT_IN)).toBe(true);
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toEqual({ report: { x: 1 } });
+  });
+  it('снова 413 → завершает ошибкой report_invalid', async () => {
+    const seen: FinishInput[] = [];
+    const api = fakeApi({ finish: async (_i, _a, input) => { seen.push(input); if ('report' in input) throw new WorkerApiError(413, 'payload_too_large', 'big'); return true; } }).api;
+    expect(await finishWithFallback(api, RUN, 1, REPORT_IN)).toBe(true);
+    expect(seen).toHaveLength(3);
+    expect(seen[2]).toEqual({ error: { code: 'report_invalid', message: 'Отчёт слишком большой' } });
+  });
+  it('другие ошибки пробрасываются, без лишних повторов', async () => {
+    let n = 0;
+    const api = fakeApi({ finish: async () => { n++; throw new WorkerApiError(500, 'x', 'boom'); } }).api;
+    await expect(finishWithFallback(api, RUN, 1, REPORT_IN)).rejects.toThrow('boom');
+    expect(n).toBe(1);
   });
 });

@@ -1,13 +1,14 @@
 import { chmodSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { GitHubAccessError } from '@greenproof/api';
-import { ReportSchema, secretEnvName } from '@greenproof/engine';
+import { GitHubAccessError, type FinishInput } from '@greenproof/api';
+import { isReservedVariableName, UploadReportSchema, secretEnvName } from '@greenproof/engine';
 import { WorkerApiError, type ClaimResponse, type WorkerApi } from './api-client.js';
 import { cloneRepo } from './clone.js';
 import type { WorkerConfig } from './config.js';
 import { cleanupRun, createNetwork, names, runRunner, startEgress, writeEnvFile, type EnvFile, type RunnerHandle } from './docker.js';
-import { apiAllowEntry, buildAllowList, EgressAllowError } from './egress/proxy.js';
+import { buildAllowList, EgressAllowError } from './allow-list.js';
+import { apiAllowEntry } from './egress/proxy.js';
 
 export interface ExecuteDeps {
   api: WorkerApi;
@@ -21,9 +22,9 @@ export interface ExecuteDeps {
 }
 
 export const STAND_MESSAGE = 'Прогон не начат: стенд недоступен — base_url не задан или не отвечает. Укажите доступный из интернета base_url в настройках репозитория или запустите агента в CI (модель B).';
-const LOG_LIMIT = 4 * 1024 * 1024;
+/** Журнал ≤ 2 МБ, stdout раннера ≤ 24 МБ (STDOUT_LIMIT): вместе укладываются в лимит finish API (32 МБ). */
+const LOG_LIMIT = 2 * 1024 * 1024;
 const VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const RESERVED = /^(GREENPROOF_|(http|https|no|all)_proxy$)/i;
 
 /** Код выхода 2 раннера со стендовой ошибкой → код прогона; иначе null. */
 export function mapStandFailure(code: number | null, stderr: string): { code: 'stand_unavailable' | 'stand_mismatch'; message: string } | null {
@@ -64,6 +65,29 @@ export function createLogBuffer(mask: (t: string) => string, limit: number): { a
       return m.length > limit ? `…(начало журнала обрезано)\n${m.slice(-limit)}` : m;
     },
   };
+}
+
+/**
+ * finish с запасным планом на 413 (тело больше лимита API): повтор без журнала, и если снова 413 —
+ * прогон завершается ошибкой report_invalid. Остальные ошибки пробрасываются.
+ */
+export async function finishWithFallback(api: WorkerApi, runId: string, attempt: number, input: FinishInput, wlog: (l: string) => void = () => {}): Promise<boolean> {
+  const tooBig = (e: unknown) => e instanceof WorkerApiError && e.status === 413;
+  try {
+    return await api.finish(runId, attempt, input);
+  } catch (e) {
+    if (!tooBig(e)) throw e;
+  }
+  wlog('finish: тело больше лимита API (413), повторяю без журнала');
+  const { log: _log, ...noLog } = input;
+  void _log;
+  try {
+    return await api.finish(runId, attempt, noLog as FinishInput);
+  } catch (e) {
+    if (!tooBig(e)) throw e;
+  }
+  wlog('finish: отчёт не помещается в лимит API, завершаю прогон ошибкой report_invalid');
+  return api.finish(runId, attempt, { error: { code: 'report_invalid', message: 'Отчёт слишком большой' } });
 }
 
 class Fail extends Error {
@@ -119,7 +143,7 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
 
       const env: Record<string, string> = {};
       for (const [k, v] of Object.entries(claimed.variables)) {
-        if (!VAR_NAME.test(k) || RESERVED.test(k)) return new Fail('invalid_variable', `Переменная "${k}" недопустима: имя должно быть вида [A-Za-z_][A-Za-z0-9_]* и не начинаться с GREENPROOF_.`);
+        if (!VAR_NAME.test(k) || isReservedVariableName(k)) return new Fail('invalid_variable', `Переменная "${k}" недопустима: имя должно быть вида [A-Za-z_][A-Za-z0-9_]* и не начинаться с GREENPROOF_.`);
         env[k] = String(v);
       }
       for (const [k, v] of Object.entries(claimed.secrets)) env[secretEnvName(k)] = v;
@@ -187,7 +211,7 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
         if (res.stdoutTruncated) return new Fail('report_invalid', 'Отчёт раннера слишком большой.');
         let json: unknown;
         try { json = JSON.parse(res.stdout); } catch { return new Fail('report_invalid', 'Раннер завершился успешно, но отчёт не является JSON.'); }
-        const parsed = ReportSchema.safeParse(json);
+        const parsed = UploadReportSchema.safeParse(json);
         if (!parsed.success) {
           return new Fail('report_invalid', `Отчёт раннера не соответствует схеме: ${parsed.error.issues.slice(0, 3).map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`);
         }
@@ -213,7 +237,7 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
       ? { error: { code: outcome.code, message: mask(outcome.message) }, log: currentLog() }
       : { report: outcome.report, log: currentLog() };
     try {
-      const ok = await api.finish(runId, attempt, input);
+      const ok = await finishWithFallback(api, runId, attempt, input, wlog);
       wlog(ok ? `завершён: ${'report' in input ? 'done' : `failed (${outcome instanceof Fail ? outcome.code : ''})`}` : 'finish отклонён (409): прогон перехвачен другим воркером');
     } catch (e) {
       wlog(`finish не удался: ${errText(e)}`);

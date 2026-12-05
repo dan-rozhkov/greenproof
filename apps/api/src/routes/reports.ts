@@ -1,11 +1,13 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { ReportSchema, renderHtml } from '@greenproof/engine';
+import { renderHtml, UploadReportSchema } from '@greenproof/engine';
 import type { ServerDeps } from '../server.js';
 import { normalizeRepoName } from './repos.js';
 
 export const REPORT_BODY_LIMIT = 20 * 1024 * 1024;
+/** finish воркера: stdout раннера (до 24 МБ) + лог (до 2 МБ) + обёртка. */
+export const FINISH_BODY_LIMIT = 32 * 1024 * 1024;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -57,7 +59,7 @@ export function registerReportRoutes(app: FastifyInstance, deps: ServerDeps): vo
     }
     const { report, ...rest } = body as Record<string, unknown>;
     const meta = Meta.safeParse(rest);
-    const parsed = ReportSchema.safeParse(report);
+    const parsed = UploadReportSchema.safeParse(report);
     if (!meta.success || !parsed.success) {
       const list = [...(meta.success ? [] : issues(meta.error)), ...(parsed.success ? [] : issues(parsed.error, 'report.'))];
       return reply.code(400).send({ error: 'invalid_report', message: `Отчёт не прошёл проверку: ${list.join('; ')}`, issues: list });
@@ -124,11 +126,11 @@ export function registerReportRoutes(app: FastifyInstance, deps: ServerDeps): vo
     const r = await db.query<{ share_token: string; report: unknown }>('SELECT share_token, report FROM runs WHERE id = $1', [id]);
     const row = r.rows[0];
     if (!row || row.report === null || !tokenEquals(row.share_token, token)) return reply.code(404).send(notFound);
-    const parsed = ReportSchema.safeParse(row.report);
+    const parsed = UploadReportSchema.safeParse(row.report);
     if (!parsed.success) return reply.code(404).send(notFound);
     return reply
       .header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'")
       .type('text/html; charset=utf-8')
-      .send(renderHtml(parsed.data));
+      .send(renderHtml(parsed.data as Parameters<typeof renderHtml>[0]));
   });
 }

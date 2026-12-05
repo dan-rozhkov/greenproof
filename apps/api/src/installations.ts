@@ -19,7 +19,8 @@ export async function upsertInstallationRepo(db: Db, installationId: number, ten
   const r = await db.query(
     `INSERT INTO repos (tenant_id, installation_id, full_name) VALUES ($1, $2, $3)
      ON CONFLICT (tenant_id, full_name) DO UPDATE SET installation_id = EXCLUDED.installation_id
-     WHERE repos.installation_id IS NULL OR repos.installation_id = EXCLUDED.installation_id`,
+     WHERE repos.installation_id IS NULL OR repos.installation_id = EXCLUDED.installation_id
+        OR EXISTS (SELECT 1 FROM installations i WHERE i.id = repos.installation_id AND i.deleted_at IS NOT NULL)`,
     [tenantId, installationId, normalizeRepoName(fullName)],
   );
   return r.rowCount === 1;
@@ -38,7 +39,9 @@ export async function attachRepoToTenant(
   tenantId: string,
 ): Promise<{ id: string; merged: boolean }> {
   const manual = await db.query<{ id: string; installation_id: string | null }>(
-    'SELECT id, installation_id FROM repos WHERE tenant_id = $1 AND full_name = $2 FOR UPDATE',
+    `SELECT r.id, CASE WHEN i.deleted_at IS NULL THEN r.installation_id END AS installation_id
+     FROM repos r LEFT JOIN installations i ON i.id = r.installation_id
+     WHERE r.tenant_id = $1 AND r.full_name = $2 FOR UPDATE OF r`,
     [tenantId, orphan.full_name],
   );
   const m = manual.rows[0];

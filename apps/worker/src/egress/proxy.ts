@@ -16,8 +16,10 @@ export const DEFAULT_EGRESS_ALLOW: readonly string[] = [
 
 const DEFAULT_PORTS = new Set([80, 443]);
 
+// Этот файл едет в образ egress без зависимостей (docker/egress.Dockerfile), поэтому разбор записей продублирован
+// из @greenproof/engine (repo-settings.ts); test/allow-list.test.ts следит, чтобы копии не разошлись.
 /** Нижний регистр, без точки в конце и без скобок IPv6. */
-function normHost(h: string): string {
+export function normHost(h: string): string {
   let s = h.trim().toLowerCase();
   if (s.startsWith('[') && s.endsWith(']')) s = s.slice(1, -1);
   return s.replace(/\.+$/, '');
@@ -25,7 +27,7 @@ function normHost(h: string): string {
 
 interface Rule { host: string; wildcard: boolean; port: number | null }
 
-function parseRule(raw: string): Rule | null {
+export function parseRule(raw: string): Rule | null {
   let s = raw.trim().toLowerCase();
   if (!s) return null;
   let port: number | null = null;
@@ -63,50 +65,12 @@ export function hostAllowed(allow: readonly string[], host: string, port: number
   return false;
 }
 
-export class EgressAllowError extends Error {}
-
-/** Небольшой статический список общих суффиксов (не полный Public Suffix List). */
-const SHARED_SUFFIXES = new Set([
-  'github.io', 'co.uk', 'com.au', 'herokuapp.com', 'vercel.app', 'pages.dev',
-  'netlify.app', 'cloudfront.net', 'amazonaws.com', 'azurewebsites.net', 'appspot.com', 'workers.dev',
-]);
-
-/** Проверка записи `egress.allow` репозитория: без IP, без слишком широких шаблонов, порт 1..65535. */
-function validateRepoEntry(raw: string): void {
-  const bad = (why: string) => new EgressAllowError(`egress.allow: запись "${raw}" отклонена: ${why}`);
-  const r = parseRule(raw);
-  if (!r) throw bad('пустая запись');
-  if (r.port !== null && !(r.port >= 1 && r.port <= 65535)) throw bad('порт должен быть в диапазоне 1..65535');
-  if (/:(?![0-9]+$)/.test(raw.trim().replace(/^\[.*\]/, '')) && isIP(r.host) === 0) throw bad('некорректный порт');
-  if (isIP(r.host) !== 0) throw bad('IP-адреса не допускаются, укажите имя хоста');
-  const t = raw.trim();
-  if (t.includes('*') && !(t.startsWith('*.') && t.indexOf('*', 1) === -1)) throw bad('"*" допустима только один раз в начале как "*.домен"');
-  if (r.wildcard && SHARED_SUFFIXES.has(r.host)) throw bad('шаблон над общим суффиксом (им владеют разные клиенты), укажите конкретный хост');
-  if (r.wildcard && r.host.split('.').length < 2) throw bad('шаблон слишком широкий, нужно минимум два уровня после "*."');
-}
-
 /** Запись `host:port` для API оператора: освобождается от блокировки внутренних адресов (`trusted`). */
 export function apiAllowEntry(apiUrl: string): string {
   const url = new URL(apiUrl);
   const port = url.port || (url.protocol === 'https:' ? '443' : '80');
   const host = normHost(url.hostname);
   return isIP(host) === 6 ? `[${host}]:${port}` : `${host}:${port}`;
-}
-
-/** Список по умолчанию + хост base_url + хост API + `egress.allow` репозитория, без дублей. */
-export function buildAllowList(opts: { baseUrl: string; apiUrl: string; repoAllow?: readonly string[] }): string[] {
-  const out = new Set<string>(DEFAULT_EGRESS_ALLOW);
-  for (const u of [opts.baseUrl, opts.apiUrl]) {
-    const url = new URL(u);
-    const port = url.port || (url.protocol === 'https:' ? '443' : '80');
-    const host = normHost(url.hostname);
-    out.add(isIP(host) === 6 ? `[${host}]:${port}` : `${host}:${port}`);
-  }
-  for (const a of opts.repoAllow ?? []) {
-    validateRepoEntry(a);
-    out.add(a.trim().toLowerCase());
-  }
-  return [...out];
 }
 
 const HOP = new Set(['connection', 'proxy-connection', 'proxy-authorization', 'keep-alive', 'te', 'trailer', 'transfer-encoding', 'upgrade']);

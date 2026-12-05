@@ -198,6 +198,9 @@ async function onInstallation(db: Pool, log: Log, p: z.infer<typeof Installation
     }
     case 'deleted':
       await db.query('UPDATE installations SET deleted_at = now() WHERE id = $1', [id]);
+      // Строки арендатора хранят настройки и секреты: только отвязываем (их подхватит переустановка). Безарендные — след установки.
+      await db.query('DELETE FROM repos WHERE installation_id = $1 AND tenant_id IS NULL', [id]);
+      await db.query('UPDATE repos SET installation_id = NULL WHERE installation_id = $1', [id]);
       return ok('installation_deleted');
     case 'suspend':
       await db.query('UPDATE installations SET suspended_at = now() WHERE id = $1', [id]);

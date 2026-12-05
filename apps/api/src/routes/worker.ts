@@ -1,12 +1,12 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { ReportSchema } from '@greenproof/engine';
+import { UploadReportSchema } from '@greenproof/engine';
 import { GitHubAccessError } from '../github/app.js';
 import { claim, finish, heartbeat, type FinishInput } from '../runs.js';
 import { createSecretStore, type SecretStore } from '../secrets.js';
 import type { ServerDeps } from '../server.js';
-import { REPORT_BODY_LIMIT, sanitizeForJsonb } from './reports.js';
+import { FINISH_BODY_LIMIT, sanitizeForJsonb } from './reports.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const Lease = z.object({ leaseSec: z.number().int().min(10).max(3600).default(120), workerId: z.string().min(1).max(200).optional() });
@@ -18,6 +18,7 @@ const ErrorBody = z.object({
   log: z.string().max(5 * 1024 * 1024).optional(),
 });
 
+const TOKEN_MIN_VALIDITY_MS = 30 * 60_000;
 const sha = (s: string) => createHash('sha256').update(s).digest();
 
 export function registerWorkerRoutes(app: FastifyInstance, deps: ServerDeps): void {
@@ -77,7 +78,8 @@ export function registerWorkerRoutes(app: FastifyInstance, deps: ServerDeps): vo
     if (!row) return reply.code(409).send(conflict);
     if (row.installation_id === null) return reply.code(422).send({ error: 'repo_missing', message: 'Репозиторий прогона удалён или не привязан к установке приложения greenproof. Подключите репозиторий заново.' });
     try {
-      const t = await deps.github.installationToken(Number(row.installation_id));
+      // Токен нужен на весь прогон (клон + подмодули): не отдаём из кэша тот, у которого осталось мало жизни.
+      const t = await deps.github.installationToken(Number(row.installation_id), { minValidityMs: TOKEN_MIN_VALIDITY_MS });
       reply.header('cache-control', 'no-store');
       return { token: t.token, expiresAt: t.expiresAt };
     } catch (e) {
@@ -86,7 +88,7 @@ export function registerWorkerRoutes(app: FastifyInstance, deps: ServerDeps): vo
     }
   });
 
-  app.post<{ Params: { id: string } }>('/v1/worker/runs/:id/finish', { bodyLimit: REPORT_BODY_LIMIT, onRequest: auth }, async (req, reply) => {
+  app.post<{ Params: { id: string } }>('/v1/worker/runs/:id/finish', { bodyLimit: FINISH_BODY_LIMIT, onRequest: auth }, async (req, reply) => {
     if (!UUID.test(req.params.id)) return reply.code(404).send(badId);
     const body = req.body;
     if (typeof body !== 'object' || body === null || Array.isArray(body)) {
@@ -97,7 +99,7 @@ export function registerWorkerRoutes(app: FastifyInstance, deps: ServerDeps): vo
     if (!att.success) return reply.code(400).send({ error: 'bad_request', message: 'Нужен attempt (целое >= 1) из ответа claim' });
     let input: FinishInput;
     if ('report' in b) {
-      const parsed = ReportSchema.safeParse(b.report);
+      const parsed = UploadReportSchema.safeParse(b.report);
       if (!parsed.success) {
         return reply.code(400).send({ error: 'invalid_report', message: 'Отчёт не соответствует схеме', issues: parsed.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`) });
       }

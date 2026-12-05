@@ -132,6 +132,19 @@ describe('очередь прогонов', () => {
     expect(await finish(t.pool, r.id, b.attempt, { report: REPORT })).toBe(true);
   });
 
+  it('claim не сдаётся после 10 неподходящих прогонов подряд: идёт дальше до годного или пустой очереди', async () => {
+    const bad = await q(`INSERT INTO repos (tenant_id, installation_id, full_name) VALUES ($1, NULL, 'acme/bad') RETURNING id`, [tenant]);
+    const dead: string[] = [];
+    for (let i = 0; i < 25; i++) dead.push((await enqueue(t.pool, { tenantId: tenant, repoId: bad[0].id, commitSha: SHA, ref: 'refs/heads/main', deliveryId: `bad${i}` }))!.id);
+    const good = await mk();
+    const c = (await claim(t.pool, { leaseSec: 60 }))!;
+    expect(c.run.id).toBe(good.id);
+    expect((await q(`SELECT count(*)::int n FROM runs WHERE status='failed' AND error_code='repo_missing'`))[0].n).toBe(25);
+    for (let i = 0; i < 25; i++) await enqueue(t.pool, { tenantId: tenant, repoId: bad[0].id, commitSha: SHA, ref: 'refs/heads/main', deliveryId: `bad2-${i}` });
+    expect(await claim(t.pool, { leaseSec: 60 })).toBeNull();
+    expect((await q(`SELECT count(*)::int n FROM runs WHERE status='queued'`))[0].n).toBe(0);
+  });
+
   it('claim пропускает прогон без репозитория/установки (repo_missing) и берёт следующий', async () => {
     const noRepo = await mk();
     await q('UPDATE runs SET repo_id = NULL WHERE id=$1', [noRepo.id]);
@@ -246,6 +259,16 @@ describe('очередь прогонов', () => {
         expect(res.statusCode).toBe(200);
         expect(res.json()).toEqual({ token: 'ghs_tok', expiresAt: '2030-01-01T00:00:00Z' });
         expect(calls).toEqual([7]);
+      });
+
+      it('просит у GitHub токен, живущий не меньше 30 минут', async () => {
+        const seen: unknown[] = [];
+        const gh: GitHubClient = { installationToken: async (_id, o) => { seen.push(o); return { token: 'ghs_tok', expiresAt: '2030-01-01T00:00:00Z' }; }, getFile: async () => null };
+        const app = ghServer(gh);
+        const r = await mk();
+        await post(app, '/v1/worker/claim', {});
+        expect((await post(app, `/v1/worker/runs/${r.id}/token`, { attempt: 1 })).statusCode).toBe(200);
+        expect(seen).toEqual([{ minValidityMs: 30 * 60_000 }]);
       });
 
       it('чужая попытка, не running, без attempt, не uuid, без токена воркера', async () => {

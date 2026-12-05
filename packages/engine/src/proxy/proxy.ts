@@ -102,7 +102,7 @@ export async function startProxy(opts: {
         const dest = direct ? upstream : u;
         const bare = (h: string) => h.toLowerCase().replace(/^\[|\]$/g, '');
         if (bare(dest.hostname) === bare(egress.hostname) && (dest.port || (dest.protocol === 'https:' ? '443' : '80')) !== (egress.port || (egress.protocol === 'https:' ? '443' : '80'))) {
-          log.push({ method: req.method, host: dest.host, path: u.pathname, status: 403 });
+          log.push({ method: req.method, host: dest.host, path: u.pathname, status: 403, proxyGenerated: true });
           return { response: { statusCode: 403, body: 'greenproof: хост egress-прокси доступен только на порту прокси' } };
         }
       }
@@ -209,6 +209,8 @@ export async function startProxy(opts: {
         ...(corrupted && rule ? { corruptedBy: rule.id } : {}),
         ...(contentType ? { contentType } : {}),
         ...((st?.thirdParty ?? thirdParty) ? { thirdParty: true } : {}),
+        // ответ egress-прокси (запрет/недоступность), а не стенда
+        ...(res.headers['x-greenproof-egress'] !== undefined ? { proxyGenerated: true } : {}),
       });
       return override;
     },

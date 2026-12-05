@@ -78,14 +78,15 @@ export interface ClaimedRun {
   secrets: Record<string, string>;
 }
 
-const MAX_CLAIM_SKIPS = 10;
+/** Предел неподходящих прогонов, помечаемых failed за один claim (защита от бесконечного цикла). */
+const MAX_CLAIM_SKIPS = 100;
 
 /**
  * Берёт самый старый queued-прогон (FOR UPDATE SKIP LOCKED: параллельные claim не пересекаются),
  * ставит running, аренду на leaseSec и attempts+1. null — очередь пуста.
  * Всё в одной транзакции: при непредвиденной ошибке откат, прогон остаётся queued с прежним attempts.
  * Прогоны без репозитория/установки (repo_missing) и с нерасшифровываемыми секретами (secrets_unavailable)
- * помечаются failed, и claim берёт следующий (не больше MAX_CLAIM_SKIPS за вызов).
+ * помечаются failed, и claim берёт следующий (до MAX_CLAIM_SKIPS за вызов; цикл идёт, пока не найдётся годный прогон или очередь не опустеет).
  * loadSecrets вызывается внутри транзакции.
  */
 export async function claim(

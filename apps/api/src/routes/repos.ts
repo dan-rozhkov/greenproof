@@ -1,13 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import { z } from 'zod';
+import { egressEntryProblem, isReservedVariableName, secretEnvName } from '@greenproof/engine';
 import type { ServiceConfig } from '../config.js';
 import { createSecretStore, type SecretStore } from '../secrets.js';
 
 const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const SECRET_NAME = /^[a-z0-9][a-z0-9-_.]{0,63}$/;
 const VAR_NAME = /^[A-Z_][A-Z0-9_]*$/;
-const HOST = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i;
 const MAX_SECRETS = 100;
 const NO_CREDS = 'Логин и пароль в base_url не храним: передайте адрес через секрет и ${VAR} в greenproof.yml';
 
@@ -36,9 +36,15 @@ const Settings = z.object({
   variables: z.record(z.string(), Str(4096)).superRefine((v, ctx) => {
     const names = Object.keys(v);
     if (names.length > 100) ctx.addIssue({ code: 'custom', message: 'не больше 100 переменных' });
-    for (const n of names) if (n.length > 64 || !VAR_NAME.test(n)) ctx.addIssue({ code: 'custom', message: `имя переменной ${JSON.stringify(n.slice(0, 70))}: ^[A-Z_][A-Z0-9_]*$, до 64 символов` });
+    for (const n of names) {
+      if (n.length > 64 || !VAR_NAME.test(n)) ctx.addIssue({ code: 'custom', message: `имя переменной ${JSON.stringify(n.slice(0, 70))}: ^[A-Z_][A-Z0-9_]*$, до 64 символов` });
+      else if (isReservedVariableName(n)) ctx.addIssue({ code: 'custom', message: `имя переменной ${n} зарезервировано: GREENPROOF_*, HTTP_PROXY, HTTPS_PROXY, NO_PROXY, ALL_PROXY задаёт сам greenproof` });
+    }
   }).optional(),
-  egress_allow: z.array(Str(253).regex(HOST, 'ожидается хост или шаблон *.домен')).max(50).optional(),
+  egress_allow: z.array(Str(260).superRefine((e, ctx) => {
+    const why = egressEntryProblem(e);
+    if (why) ctx.addIssue({ code: 'custom', message: `запись "${e.slice(0, 80)}" отклонена: ${why}` });
+  })).max(50).optional(),
 }).strict();
 
 const SecretBody = z.object({ value: z.string().min(1).max(16 * 1024).refine(noNul, 'нулевой символ недопустим') }).strict();
@@ -100,6 +106,11 @@ export function registerRepoRoutes(app: FastifyInstance, deps: { db: Pool; confi
     }
     const body = SecretBody.safeParse(req.body);
     if (!body.success) return reply.code(400).send({ error: 'invalid_secret', message: 'Тело запроса: { "value": "<непустая строка до 16 КиБ без нулевых символов>" }' });
+    // Разные имена могут давать одну переменную GREENPROOF_SECRET_*: молча затёртый секрет — худший сбой.
+    const envName = secretEnvName(req.params.secret);
+    const others = await db.query<{ name: string }>('SELECT name FROM repo_secrets WHERE repo_id = $1 AND name <> $2', [repo.id, req.params.secret]);
+    const clash = others.rows.find((x) => secretEnvName(x.name) === envName);
+    if (clash) return reply.code(409).send({ error: 'secret_name_collision', message: `Секрет "${req.params.secret}" даёт ту же переменную ${envName}, что и существующий секрет "${clash.name}". Выберите другое имя или удалите "${clash.name}".` });
     const cnt = await db.query<{ n: number; has: boolean }>('SELECT count(*)::int AS n, bool_or(name = $2) AS has FROM repo_secrets WHERE repo_id = $1', [repo.id, req.params.secret]);
     if (cnt.rows[0]!.n >= MAX_SECRETS && !cnt.rows[0]!.has) return reply.code(400).send({ error: 'too_many_secrets', message: `Не больше ${MAX_SECRETS} секретов на репозиторий` });
     await store.put(repo.id, req.params.secret, body.data.value);

@@ -358,6 +358,43 @@ describe('webhook GitHub App', () => {
     });
   });
 
+  describe('переустановка приложения', () => {
+    it('удаление установки отвязывает репозитории арендатора, переустановка под новым id наследует настройки', async () => {
+      await send('installation', install(31, ['Acme/Web', 'Acme/Tmp']));
+      await linkInstallation(t.pool, 31, tenant);
+      await t.pool.query(`UPDATE repos SET base_url='https://s.test' WHERE full_name='acme/web'`);
+      await t.pool.query(`INSERT INTO repos (tenant_id, installation_id, full_name) VALUES (NULL, 31, 'acme/orphan')`);
+      await send('installation', { action: 'deleted', installation: { id: 31, account: { login: 'Acme' } } });
+      const after = (await t.pool.query('SELECT full_name, installation_id, tenant_id FROM repos ORDER BY full_name')).rows;
+      expect(after.map((r) => r.full_name)).toEqual(['acme/tmp', 'acme/web']);
+      expect(after.every((r) => r.installation_id === null && r.tenant_id === tenant)).toBe(true);
+
+      await send('installation', install(32, ['Acme/Web']));
+      await linkInstallation(t.pool, 32, tenant);
+      const web = (await t.pool.query(`SELECT installation_id, base_url FROM repos WHERE full_name='acme/web'`)).rows;
+      expect(web).toEqual([{ installation_id: '32', base_url: 'https://s.test' }]);
+      gh.files.set(`Acme/Web@${SHA}:greenproof.yml`, 'x');
+      const p = await send('push', push(32, 'Acme/Web'));
+      expect(p.body.outcome).toBe('enqueued');
+      expect(await runs()).toHaveLength(1);
+    });
+
+    it('строка за установкой с deleted_at (пропущено событие deleted) перехватывается', async () => {
+      await send('installation', install(41, ['Acme/Web']));
+      await linkInstallation(t.pool, 41, tenant);
+      await t.pool.query('UPDATE installations SET deleted_at = now() WHERE id = 41');
+      await send('installation', install(42, ['Acme/Web']));
+      await linkInstallation(t.pool, 42, tenant);
+      expect((await t.pool.query(`SELECT installation_id FROM repos WHERE full_name='acme/web'`)).rows).toEqual([{ installation_id: '42' }]);
+      // upsert со связанной установкой тоже перехватывает
+      await send('installation', install(43, []));
+      await t.pool.query('UPDATE installations SET tenant_id = $1 WHERE id = 43', [tenant]);
+      await t.pool.query('UPDATE installations SET deleted_at = now() WHERE id = 42');
+      await send('installation_repositories', { action: 'added', installation: { id: 43 }, repositories_added: [{ full_name: 'Acme/Web' }] });
+      expect((await t.pool.query(`SELECT installation_id FROM repos WHERE full_name='acme/web'`)).rows).toEqual([{ installation_id: '43' }]);
+    });
+  });
+
   describe('link-installation', () => {
     it('проставляет арендатора установке и репозиториям', async () => {
       await send('installation', install(21, ['Acme/Web']));

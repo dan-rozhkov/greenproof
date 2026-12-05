@@ -74,6 +74,9 @@ export async function checkStand(
     // ответ самого egress-прокси (запрет/недоступность), а не стенда
     if (res.headers['x-greenproof-egress']) {
       res.body.destroy();
+      if (current !== probeUrl && res.headers['x-greenproof-egress'] === 'denied') {
+        return { ok: false, code: 'stand_unavailable', message: `Стенд недоступен: редирект на ${current.origin} запрещён egress-прокси; добавьте хост в egress_allow.` };
+      }
       return { ok: false, code: 'stand_unavailable', message: `Стенд недоступен: ${origin}` };
     }
     if (!expect) {

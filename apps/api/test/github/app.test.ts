@@ -55,6 +55,20 @@ describe('installationToken', () => {
     expect(fake.tokenRequests).toHaveLength(2);
   });
 
+  it('minValidityMs: кэш с меньшим остатком обходится, выпускается свежий токен', async () => {
+    fake.installations.set(1, { status: 201, token: 'tok1', expiresAt: future(60) });
+    const c = mk();
+    await c.installationToken(1);
+    nowMs += 35 * 60_000; // осталось 25 минут: для обычных нужд токен ещё годен
+    expect((await c.installationToken(1)).token).toBe('tok1');
+    fake.installations.set(1, { status: 201, token: 'tok2', expiresAt: future(60) });
+    expect((await c.installationToken(1, { minValidityMs: 30 * 60_000 })).token).toBe('tok2');
+    expect(fake.tokenRequests).toHaveLength(2);
+    // свежий токен лежит в кэше и годен дальше
+    expect((await c.installationToken(1, { minValidityMs: 30 * 60_000 })).token).toBe('tok2');
+    expect(fake.tokenRequests).toHaveLength(2);
+  });
+
   it.each([404, 403])('%i → github_access_revoked с русским текстом', async (status) => {
     fake.installations.set(7, { status });
     const err = await mk().installationToken(7).catch((e) => e);
