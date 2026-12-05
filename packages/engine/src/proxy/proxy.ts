@@ -199,7 +199,7 @@ export async function startProxy(opts: {
       ...(st.thirdParty ? { thirdParty: true } : {}),
     });
   };
-  await server.on('response', (res) => flushLeft(res.id, 0));
+  await server.on('response', (res) => flushLeft(res.id, res.statusCode));
   await server.on('abort', (req) => flushLeft(req.id, 0));
 
   await server.start(opts.port);

@@ -205,7 +205,7 @@ describe('proxy review fixes', () => {
     const r = await fetch(`${base()}/api/plan`, { headers: auth }).catch(() => undefined);
     void r;
     const log = await waitLog(1);
-    expect(log[0]).toMatchObject({ path: '/api/plan', status: 0 });
+    expect(log[0]).toMatchObject({ path: '/api/plan', status: 502 });
     app = undefined;
   });
 
