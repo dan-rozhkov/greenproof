@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { GitHubAccessError } from '@greenproof/api';
-import { cloneRepo } from '../src/clone.js';
+import { AUTH_FAILURE, buildGitEnv, cloneRepo, lastEnteringPath } from '../src/clone.js';
 import { addExternalSubmoduleRepo, buildFixture, startGitServer, type Fixture, type GitServer } from './gitServer.js';
 
 const TOKEN = 'ghs_SeCrEtInstallationToken123';
@@ -21,6 +21,40 @@ function grepDir(dir: string, needles: string[]): string {
   }
   return out.join('');
 }
+
+function lfsInstalled(): boolean {
+  try { execFileSync('git', ['lfs', 'version'], { stdio: 'ignore' }); return true; } catch { return false; }
+}
+
+describe('buildGitEnv и классификация ошибок', () => {
+  it('пробрасывает прокси и сертификаты, оставляет изоляцию конфига', () => {
+    const env = buildGitEnv({
+      base: 'https://github.com', host: 'github.com', header: 'AUTHORIZATION: basic xxx', home: '/h',
+      parent: { PATH: '/bin', HTTPS_PROXY: 'http://p:1', no_proxy: 'x', SSL_CERT_FILE: '/c.pem', GIT_SSL_CAINFO: '/ca', SECRET_OTHER: 'no' },
+    });
+    expect(env.HTTPS_PROXY).toBe('http://p:1');
+    expect(env.no_proxy).toBe('x');
+    expect(env.SSL_CERT_FILE).toBe('/c.pem');
+    expect(env.GIT_SSL_CAINFO).toBe('/ca');
+    expect(env.SECRET_OTHER).toBeUndefined();
+    expect(env.GIT_CONFIG_GLOBAL).toBe('/dev/null');
+    expect(env.GIT_CONFIG_NOSYSTEM).toBe('1');
+    expect(env.GIT_CONFIG_KEY_0).toBe('http.https://github.com/.extraheader');
+    expect(env.GIT_CONFIG_VALUE_1).toBe('git@github.com:');
+  });
+
+  it('git-lfs ошибки авторизации распознаются, ошибки файловой системы — нет', () => {
+    expect(AUTH_FAILURE.test('batch response: Authorization error: x')).toBe(true);
+    expect(AUTH_FAILURE.test('batch response: Repository or object not found')).toBe(true);
+    expect(AUTH_FAILURE.test('Authentication required')).toBe(true);
+    expect(AUTH_FAILURE.test("fatal: could not create work tree dir 'x': Permission denied")).toBe(false);
+  });
+
+  it('путь подмодуля берётся из последнего «Entering»', () => {
+    expect(lastEnteringPath("Entering 'a'\nEntering 'b/c'\nbatch response: Authorization error")).toBe('b/c');
+    expect(lastEnteringPath('nothing')).toBeUndefined();
+  });
+});
 
 describe('cloneRepo', () => {
   let fx: Fixture;
@@ -50,16 +84,15 @@ describe('cloneRepo', () => {
     const dest = tmp();
     const { log } = await cloneRepo({ repo: 'acme/app', sha: fx.mainSha, token: TOKEN, dest, gitBaseUrl: ok.url });
     expect(existsSync(join(dest, '.gitattributes'))).toBe(true);
-    let lfs = true;
-    try { execFileSync('git', ['lfs', 'version'], { stdio: 'ignore' }); } catch { lfs = false; }
-    if (lfs) expect(log).toContain('lfs pull');
+    if (lfsInstalled()) expect(log).toContain('lfs pull');
     else expect(log).toContain('git-lfs не установлен, LFS пропущен');
   });
 
   it('LFS запускается и без .gitattributes, если git-lfs установлен', async () => {
     const dest = tmp();
     const { log } = await cloneRepo({ repo: 'acme/lib', sha: libShaOf(), token: TOKEN, dest, gitBaseUrl: ok.url });
-    expect(log).toMatch(/git-lfs не установлен, LFS пропущен|lfs pull/);
+    if (lfsInstalled()) expect(log).toContain('$ git lfs pull');
+    else expect(log).toContain('git-lfs не установлен, LFS пропущен');
   });
 
   it('заголовок авторизации не уходит на другой хост (подмодуль с абсолютным URL)', async () => {
@@ -72,6 +105,20 @@ describe('cloneRepo', () => {
       expect(other.requests.length).toBeGreaterThan(0);
       expect(other.auths.filter((a) => a !== undefined)).toEqual([]);
     } finally { await other.close(); }
+  });
+
+  it('SSH-URL подмодуля (git@host:) идёт по HTTPS с заголовком', async () => {
+    const srv = await startGitServer(fx.root, { '/acme/': TOKEN });
+    try {
+      const sha = addExternalSubmoduleRepo(fx, 'git@127.0.0.1:acme/lib.git', 'ssh');
+      const dest = tmp();
+      await cloneRepo({ repo: 'acme/ssh', sha, token: TOKEN, dest, gitBaseUrl: srv.url });
+      expect(readFileSync(join(dest, 'lib', 'lib.txt'), 'utf8')).toBe('lib\n');
+    } finally { await srv.close(); }
+  });
+
+  it('учётные данные в gitBaseUrl отклоняются', async () => {
+    await expect(cloneRepo({ repo: 'acme/app', sha: fx.mainSha, token: TOKEN, dest: tmp(), gitBaseUrl: 'http://u:p@127.0.0.1:1' })).rejects.toThrow(/gitBaseUrl/);
   });
 
   it('коммит только под не-веточным ref (PR из форка) клонируется', async () => {
@@ -88,7 +135,7 @@ describe('cloneRepo', () => {
     expect(readFileSync(join(dest, 'keep.txt'), 'utf8')).toBe('x');
   });
 
-  it('ошибка файловой системы — не github_access_revoked', async () => {
+  it.skipIf(process.getuid?.() === 0)('ошибка файловой системы — не github_access_revoked', async () => {
     const dest = tmp();
     const parent = join(dest, '..');
     chmodSync(parent, 0o500);

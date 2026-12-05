@@ -27,7 +27,44 @@ function maskSecrets(text: string, secrets: string[]): string {
 }
 
 // Только признаки HTTP/авторизации; «Permission denied» (файловая система, ssh) сюда не входит.
-const AUTH_FAILURE = /returned error: 40[134]|Authentication failed|Repository not found|could not read Username|terminal prompts disabled/i;
+export const AUTH_FAILURE = /returned error: 40[134]|Authentication failed|Repository not found|could not read Username|terminal prompts disabled|batch response: (?:Authorization error|Repository or object not found)|Authentication required/i;
+
+/** Последний «Entering '<путь>'» из вывода `git submodule foreach`. */
+export function lastEnteringPath(output: string): string | undefined {
+  let last: string | undefined;
+  for (const m of output.matchAll(/Entering '([^']+)'/g)) last = m[1];
+  return last;
+}
+
+const PASS_ENV = ['HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'ALL_PROXY', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'GIT_SSL_CAINFO', 'SYSTEMROOT', 'TEMP', 'TMP'];
+
+/** Окружение git: белый список + конфиг через GIT_CONFIG_*; токен только в значении заголовка. */
+export function buildGitEnv(o: { base: string; host: string; header: string; home: string; parent?: NodeJS.ProcessEnv }): NodeJS.ProcessEnv {
+  const parent = o.parent ?? process.env;
+  const env: NodeJS.ProcessEnv = {};
+  for (const k of PASS_ENV) {
+    for (const key of [k, k.toLowerCase()]) if (parent[key] !== undefined) env[key] = parent[key];
+  }
+  const pairs: [string, string][] = [
+    [`http.${o.base}/.extraheader`, o.header],
+    [`url.${o.base}/.insteadOf`, `git@${o.host}:`],
+    [`url.${o.base}/.insteadOf`, `ssh://git@${o.host}/`],
+  ];
+  Object.assign(env, {
+    PATH: parent.PATH ?? '',
+    HOME: o.home,
+    LANG: 'C',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_COUNT: String(pairs.length),
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_ASKPASS: '',
+    SSH_ASKPASS: '',
+    GCM_INTERACTIVE: 'never',
+  });
+  pairs.forEach(([k, v], i) => { env[`GIT_CONFIG_KEY_${i}`] = k; env[`GIT_CONFIG_VALUE_${i}`] = v; });
+  return env;
+}
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 const SHA_RE = /^[0-9a-f]{40}$/;
 
@@ -76,9 +113,10 @@ export async function cloneRepo(opts: CloneOptions): Promise<{ log: string }> {
     throw new Error('Некорректный gitBaseUrl: ожидается http(s) URL');
   }
   if (baseUrl.protocol !== 'http:' && baseUrl.protocol !== 'https:') throw new Error('Некорректный gitBaseUrl: ожидается http(s) URL');
+  if (baseUrl.username || baseUrl.password) throw new Error('Некорректный gitBaseUrl: учётные данные в URL запрещены');
   await ensureGitVersion();
 
-  const base = rawBase.replace(/\/+$/, '');
+  const base = `${baseUrl.origin}${baseUrl.pathname}`.replace(/\/+$/, '');
   const url = `${base}/${opts.repo}.git`;
   const basic = Buffer.from(`x-access-token:${opts.token}`).toString('base64');
   const header = `AUTHORIZATION: basic ${basic}`;
@@ -86,26 +124,14 @@ export async function cloneRepo(opts: CloneOptions): Promise<{ log: string }> {
   const mask = (t: string) => maskSecrets(t, secrets);
 
   if (existsSync(opts.dest)) throw new Error(`Каталог ${opts.dest} уже существует`);
+  const home = mkdtempSync(join(tmpdir(), 'gp-githome-'));
   try {
-    mkdirSync(opts.dest);
+    mkdirSync(opts.dest, { recursive: true });
   } catch (e) {
+    rmSync(home, { recursive: true, force: true });
     throw new Error(`Не удалось создать каталог ${opts.dest}: ${(e as Error).message}`);
   }
-  const home = mkdtempSync(join(tmpdir(), 'gp-githome-'));
-  const env: NodeJS.ProcessEnv = {
-    PATH: process.env.PATH ?? '',
-    HOME: home,
-    LANG: 'C',
-    GIT_CONFIG_GLOBAL: '/dev/null',
-    GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_COUNT: '1',
-    GIT_CONFIG_KEY_0: `http.${base}/.extraheader`,
-    GIT_CONFIG_VALUE_0: header,
-    GIT_TERMINAL_PROMPT: '0',
-    GIT_ASKPASS: '',
-    SSH_ASKPASS: '',
-    GCM_INTERACTIVE: 'never',
-  };
+  const env = buildGitEnv({ base, host: baseUrl.hostname, header, home });
   let log = '';
   const step = async (title: string, args: string[], cwd?: string): Promise<GitResult> => {
     const r = await runGit(args, cwd, env);
@@ -150,7 +176,11 @@ export async function cloneRepo(opts: CloneOptions): Promise<{ log: string }> {
         ['submodule foreach --recursive git lfs pull', ['submodule', 'foreach', '--recursive', 'git lfs pull']],
       ] as const) {
         const r = await step(title, [...args], opts.dest);
-        if (r.code !== 0) throw revokedOrPlain(title, r);
+        if (r.code !== 0) {
+          const subPath = lastEnteringPath(r.output);
+          if (title.startsWith('submodule') && subPath && AUTH_FAILURE.test(r.output)) throw GitHubAccessError.submoduleDenied(subPath);
+          throw revokedOrPlain(title, r);
+        }
       }
     } else {
       log += 'git-lfs не установлен, LFS пропущен\n';

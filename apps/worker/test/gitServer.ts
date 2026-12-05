@@ -59,8 +59,8 @@ export function buildFixture(opts: { lfsAttributes?: boolean } = {}): Fixture {
 }
 
 /** acme/ext.git: подмодуль lib с абсолютным URL (другой «хост»). */
-export function addExternalSubmoduleRepo(fx: Fixture, libUrl: string): string {
-  const dir = join(fx.root, 'work', 'ext');
+export function addExternalSubmoduleRepo(fx: Fixture, libUrl: string, name = 'ext'): string {
+  const dir = join(fx.root, 'work', name);
   mkdirSync(dir, { recursive: true });
   git(dir, 'init');
   writeFileSync(join(dir, 'a.txt'), 'a\n');
@@ -71,7 +71,7 @@ export function addExternalSubmoduleRepo(fx: Fixture, libUrl: string): string {
   git(dir, 'update-index', '--add', '--cacheinfo', `160000,${libSha},lib`);
   git(dir, 'commit', '-m', 'sub');
   const sha = git(dir, 'rev-parse', 'HEAD');
-  const bare = join(fx.root, 'srv', 'acme', 'ext.git');
+  const bare = join(fx.root, 'srv', 'acme', `${name}.git`);
   git(fx.root, 'clone', '--bare', dir, bare);
   git(bare, 'config', 'uploadpack.allowFilter', 'true');
   return sha;
