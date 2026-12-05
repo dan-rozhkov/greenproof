@@ -24,6 +24,56 @@ import {
 /** Ошибка конфигурации или стенда: код выхода 2. */
 class UserError extends Error {}
 
+/** Не удалось загрузить отчёт в API: код выхода 3, локальный отчёт остаётся. */
+class UploadError extends Error {}
+
+interface UploadEnv { apiUrl: string; token: string; repo?: string; commitSha?: string; ref?: string }
+
+function uploadEnv(): UploadEnv {
+  const apiUrl = process.env.GREENPROOF_API_URL?.trim();
+  const token = process.env.GREENPROOF_TOKEN?.trim();
+  if (!apiUrl || !token) throw new UserError('--upload: задайте GREENPROOF_API_URL и GREENPROOF_TOKEN');
+  try {
+    const u = new URL(apiUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('protocol');
+  } catch {
+    throw new UserError('--upload: GREENPROOF_API_URL должен быть адресом http(s)');
+  }
+  const opt = (v: string | undefined) => (v && v.trim() !== '' ? v.trim() : undefined);
+  const env: UploadEnv = { apiUrl: apiUrl.replace(/\/+$/, ''), token };
+  const repo = opt(process.env.GITHUB_REPOSITORY);
+  const commitSha = opt(process.env.GITHUB_SHA);
+  const ref = opt(process.env.GITHUB_REF);
+  if (repo) env.repo = repo;
+  if (commitSha) env.commitSha = commitSha;
+  if (ref) env.ref = ref;
+  return env;
+}
+
+async function uploadReport(env: UploadEnv, report: Report): Promise<string> {
+  const { apiUrl, token, ...meta } = env;
+  let res: Response;
+  try {
+    res = await fetch(`${apiUrl}/v1/reports`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ report, ...meta }),
+      signal: AbortSignal.timeout(120_000),
+    });
+  } catch (e) {
+    const cause = (e as { cause?: { code?: string; message?: string } }).cause;
+    throw new UploadError(`Не удалось загрузить отчёт: ${apiUrl} недоступен (${cause?.code ?? cause?.message ?? (e as Error).message})`);
+  }
+  const text = await res.text();
+  let data: { url?: unknown; message?: unknown } = {};
+  try { data = JSON.parse(text) as typeof data; } catch { /* не JSON */ }
+  if (res.status !== 201 || typeof data.url !== 'string') {
+    const reason = typeof data.message === 'string' ? data.message : text.slice(0, 300);
+    throw new UploadError(`Не удалось загрузить отчёт: ответ ${res.status}${reason ? `: ${reason}` : ''}. Локальный отчёт сохранён.`);
+  }
+  return data.url;
+}
+
 const MODES = ['base_url', 'system', 'both'] as const;
 
 type Probe = { ok: true } | { ok: false; tls?: string };
@@ -131,8 +181,10 @@ program
   .option('--catalog <file>', 'YAML со списком правил, заменяет corruptions из конфига')
   .option('--insecure-tls', 'не проверять TLS-сертификат стенда (самоподписанный или внутренний CA)')
   .option('--keep-work', 'не удалять рабочий каталог')
+  .option('--upload', 'загрузить отчёт в API (GREENPROOF_API_URL, GREENPROOF_TOKEN) и напечатать ссылку')
   .option('--json', 'печатать JSON отчёта вместо сводки')
-  .action(async (dirArg: string, o: { out: string; baseUrl?: string; mode?: string; catalog?: string; insecureTls?: boolean; keepWork?: boolean; json?: boolean }) => {
+  .action(async (dirArg: string, o: { out: string; baseUrl?: string; mode?: string; catalog?: string; insecureTls?: boolean; keepWork?: boolean; upload?: boolean; json?: boolean }) => {
+    const upload = o.upload ? uploadEnv() : undefined;
     const dir = resolve(dirArg);
     if (o.mode !== undefined && !(MODES as readonly string[]).includes(o.mode)) {
       throw new UserError(`--mode: ожидается ${MODES.join('|')}, получено "${o.mode}"`);
@@ -175,6 +227,11 @@ program
       const report = await runSensitivity({ dir, config, workDir, signal: ac.signal, ...(proxyPort !== undefined ? { proxyPort } : {}) });
       const out = await writeReport(resolve(o.out), report);
       console.log(o.json ? JSON.stringify(report, null, 2) : summary(report, out.html));
+      if (upload && !killedBy) {
+        const url = await uploadReport(upload, report);
+        // с --json stdout остаётся чистым JSON
+        (o.json ? console.error : console.log)(`Отчёт: ${url}`);
+      }
     } catch (e) {
       if (!killedBy) throw e;
     } finally {
@@ -207,6 +264,10 @@ program
   });
 
 program.parseAsync().catch((e: unknown) => {
+  if (e instanceof UploadError) {
+    console.error(e.message);
+    process.exit(3);
+  }
   if (e instanceof UserError) {
     console.error(e.message);
     process.exit(2);

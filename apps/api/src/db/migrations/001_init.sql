@@ -45,6 +45,8 @@ CREATE TABLE runs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   repo_id uuid REFERENCES repos(id) ON DELETE SET NULL,
+  -- имя репозитория (нормализованное), если загрузивший его не заведён в repos
+  repo_name text,
   source text NOT NULL CHECK (source IN ('hosted', 'agent')),
   commit_sha text,
   ref text,

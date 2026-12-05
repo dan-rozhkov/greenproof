@@ -3,6 +3,7 @@ import type { Pool } from 'pg';
 import { makeRequireToken } from './auth.js';
 import type { ServiceConfig } from './config.js';
 import type { GitHubClient } from './github/app.js';
+import { registerReportRoutes } from './routes/reports.js';
 import { registerRepoRoutes } from './routes/repos.js';
 import type { SecretStore } from './secrets.js';
 
@@ -27,6 +28,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const pgCode = (err as { code?: string }).code;
     if (pgCode === '22P05' || pgCode === '22021') return reply.code(400).send({ error: 'invalid_settings', message: 'Недопустимые символы во входных данных' });
     const status = err.statusCode ?? 500;
+    if (status === 413) return reply.code(413).send({ error: 'payload_too_large', message: 'Тело запроса больше 20 МБ' });
     if (status >= 500) {
       request.log.error({ err }, 'ошибка запроса');
       return reply.code(status).send({ error: 'internal_error', message: 'Внутренняя ошибка сервиса' });
@@ -36,6 +38,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.decorateRequest('tenantId', '');
   app.decorate('requireToken', makeRequireToken(deps.db));
   registerRepoRoutes(app, deps);
+  registerReportRoutes(app, deps);
   app.get('/healthz', async () => ({ ok: true }));
   return app;
 }
