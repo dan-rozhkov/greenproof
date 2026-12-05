@@ -4,6 +4,7 @@ import type { GreenproofConfig } from '../config.js';
 import { deriveCatalog } from '../corruptions/derive.js';
 import { normalizeUrlPath } from '../corruptions/match.js';
 import { CATALOG_VERSION, type CorruptionRule } from '../corruptions/schema.js';
+import { matchTargets } from '../gate/targets.js';
 import { startProxy, type GreenproofProxy, type RequestLogEntry } from '../proxy/proxy.js';
 import { execCommand, killAllActive } from '../runner/exec.js';
 import { buildEnv } from '../runner/env.js';
@@ -24,6 +25,13 @@ export interface RunOptions {
   proxyPort?: number;
   /** Upstream-прокси для исходящего трафика (GREENPROOF_EGRESS_PROXY; читает CLI). */
   egressProxy?: string;
+  /** Заголовок доступа к стенду (gate.stand_auth); уходит только на хост стенда. */
+  standAuth?: { header: string; value: string };
+  /**
+   * Гейт: baseline идёт по всему набору, трассировка и поломки — только для тестов из этих файлов
+   * (сопоставление по суффиксу пути, см. matchTargets); остальные получают `not_targeted`.
+   */
+  targetFiles?: string[];
   caDir?: string;
   /** Отмена: убивает активные прогоны, останавливает прокси, бросает ошибку 'aborted'. */
   signal?: AbortSignal;
@@ -108,7 +116,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
   try {
     const caDir = opts.caDir ?? join(opts.workDir, 'ca');
     try {
-      proxies.push(await startProxy({ upstream: cfg.app.base_url, caDir, ...(cfg.app.insecure_tls ? { insecureUpstream: true } : {}), ...(opts.proxyPort !== undefined ? { port: opts.proxyPort } : {}), ...(opts.egressProxy ? { egressProxy: opts.egressProxy } : {}) }));
+      proxies.push(await startProxy({ upstream: cfg.app.base_url, caDir, ...(cfg.app.insecure_tls ? { insecureUpstream: true } : {}), ...(opts.proxyPort !== undefined ? { port: opts.proxyPort } : {}), ...(opts.egressProxy ? { egressProxy: opts.egressProxy } : {}), ...(opts.standAuth ? { standAuth: opts.standAuth } : {}) }));
     } catch (e) {
       return unavailable(`proxy-failed: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -144,10 +152,19 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
       .sort((a, b) => cmp(a.id, b.id));
     const tests = base.tests;
     if (tests.length === 0) return unavailable('no-tests-found');
+    if (opts.targetFiles !== undefined) {
+      const { targetIds } = matchTargets(opts.targetFiles, baseTests);
+      for (const t of baseTests) {
+        if (t.baseline === 'passed' && t.verdict === undefined && !targetIds.has(t.id)) {
+          t.verdict = 'not_targeted';
+          t.reason = 'outside-target-files';
+        }
+      }
+    }
 
     // Трассировка: одиночный прогон каждого зелёного теста
     const template = cfg.run.single ?? defaultSingleTemplate(cfg.run.command);
-    const green = baseTests.filter((t) => t.baseline === 'passed');
+    const green = baseTests.filter((t) => t.baseline === 'passed' && t.verdict === undefined);
     const traceLogs: RequestLogEntry[] = [];
     const rawVisited = new Map<string, string[]>();
     let traced = 0;

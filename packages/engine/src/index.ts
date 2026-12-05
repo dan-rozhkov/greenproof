@@ -14,3 +14,6 @@ export { killAllActive, execCommand, type ExecResult } from './runner/exec.js';
 export * from './report/verdict.js';
 export * from './report/html.js';
 export * from './repo-settings.js';
+export * from './gate/policy.js';
+export * from './gate/targets.js';
+export * from './gate/evaluate.js';

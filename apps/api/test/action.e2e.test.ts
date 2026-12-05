@@ -37,7 +37,10 @@ describe('action.yml', () => {
     expect(action.name).toBeTruthy();
     expect(action.description).toBeTruthy();
     expect(action.runs.using).toBe('composite');
-    expect(Object.keys(action.inputs).sort()).toEqual(['api-url', 'base-url', 'catalog', 'out', 'token', 'working-directory']);
+    expect(Object.keys(action.inputs).sort()).toEqual(['api-url', 'base-ref', 'base-url', 'catalog', 'gate', 'out', 'token', 'working-directory']);
+    expect(action.inputs.gate!.default).toBe('false');
+    expect(action.inputs['base-ref']!.default).toBe('');
+    expect(action.inputs.gate!.description).toContain('fetch-depth: 0');
     for (const k of ['api-url', 'base-url', 'token']) expect(action.inputs[k]!.required, k).toBe(true);
     expect(Object.keys(action.outputs)).toEqual(['report-url', 'report-dir']);
     for (const s of action.runs.steps) {
@@ -64,6 +67,69 @@ describe('action.yml', () => {
     expect(run.run!.indexOf('::add-mask::')).toBeLessThan(run.run!.indexOf('greenproof.js'));
     expect(run.env!.GREENPROOF_TOKEN).toBe('${{ inputs.token }}');
     expect(run.run).not.toMatch(/--token/);
+  });
+});
+
+describe('шаг run: аргументы гейта', () => {
+  // подмена CLI: печатает argv, чтобы проверить сборку аргументов без прогона
+  let tmp: string;
+  let script: string;
+  const env = (over: Record<string, string>): Record<string, string> => {
+    const base = action.runs.steps.find((s) => s.id === 'run')!.env!;
+    const inp: Record<string, string> = { 'api-url': 'http://x', token: 'gp_t', 'base-url': 'http://stand', catalog: '', 'working-directory': '.', out: 'rep', gate: 'false', 'base-ref': '' };
+    return Object.fromEntries(Object.entries(base).map(([k, v]) => [k, v.replace(/\$\{\{\s*inputs\.([\w-]+)\s*\}\}/g, (_m, n: string) => over[n] ?? inp[n] ?? '')]));
+  };
+  const exec = (over: Record<string, string>, extra: Record<string, string> = {}) =>
+    new Promise<{ code: number; stdout: string }>((resolve) => {
+      execFile('bash', ['-c', script], {
+        cwd: tmp,
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env(over), ...extra, GP_NODE_BIN: dirname(process.execPath), GITHUB_ACTION_PATH: tmp, GITHUB_WORKSPACE: tmp, RUNNER_TEMP: tmp, GITHUB_OUTPUT: join(tmp, 'out') },
+      }, (err, stdout) => resolve({ code: err ? ((err as { code?: number }).code ?? 1) : 0, stdout }));
+    });
+  const argv = (stdout: string): string[] => JSON.parse(stdout.split('\n').find((l) => l.startsWith('['))!) as string[];
+
+  beforeAll(async () => {
+    script = action.runs.steps.find((s) => s.id === 'run')!.run!;
+    tmp = await mkdtemp(join(tmpdir(), 'gp-action-args-'));
+    await mkdir(join(tmp, 'apps/cli/bin'), { recursive: true });
+    await writeFile(join(tmp, 'apps/cli/bin/greenproof.js'), 'console.log(JSON.stringify(process.argv.slice(2)));\nif (process.env.FAKE_URL) console.log(`Ссылка на отчёт: ${process.env.FAKE_URL}`);\nprocess.exit(Number(process.env.FAKE_RC ?? 0));\n');
+    await writeFile(join(tmp, 'out'), '');
+  });
+  afterAll(async () => { await rm(tmp, { recursive: true, force: true }); });
+
+  it('gate: true и GITHUB_BASE_REF=main → --gate --base-ref origin/main', async () => {
+    const r = await exec({ gate: 'true' }, { GITHUB_BASE_REF: 'main' });
+    expect(r.code).toBe(0);
+    const a = argv(r.stdout);
+    expect(a).toContain('--gate');
+    expect(a.slice(a.indexOf('--base-ref'), a.indexOf('--base-ref') + 2)).toEqual(['--base-ref', 'origin/main']);
+  });
+
+  it('явный base-ref важнее GITHUB_BASE_REF; значение не интерполируется в скрипт', async () => {
+    const r = await exec({ gate: 'true', 'base-ref': 'refs/x; echo pwned' }, { GITHUB_BASE_REF: 'main' });
+    expect(argv(r.stdout)).toContain('refs/x; echo pwned');
+    expect(r.stdout).not.toMatch(/^pwned$/m);
+  });
+
+  it('без gate аргументы как раньше; gate без базы — код 2', async () => {
+    const a = argv((await exec({}, { GITHUB_BASE_REF: 'main' })).stdout);
+    expect(a).not.toContain('--gate');
+    expect(a).not.toContain('--base-ref');
+    const r = await exec({ gate: 'true' });
+    expect(r.code).toBe(2);
+    expect(r.stdout).toContain('::error::');
+  });
+
+  it('код 5 (гейт не пускает): report-url записан в GITHUB_OUTPUT, шаг завершается с кодом 5', async () => {
+    await writeFile(join(tmp, 'out'), '');
+    const r = await exec({ gate: 'true' }, { GITHUB_BASE_REF: 'main', FAKE_RC: '5', FAKE_URL: 'http://gp/r/1/tok' });
+    expect(r.code).toBe(5);
+    expect(await readFile(join(tmp, 'out'), 'utf8')).toContain('report-url=http://gp/r/1/tok');
+  });
+
+  it('gate: true и в run: нет интерполяции входов', () => {
+    const run = action.runs.steps.find((s) => s.id === 'run')!.run!;
+    expect(run).not.toMatch(/\$\{\{/);
   });
 });
 

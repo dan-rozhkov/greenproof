@@ -79,6 +79,37 @@ describe('pipeline e2e', () => {
   });
 });
 
+describe('targetFiles', () => {
+  it('Playwright: только тесты целевого файла гоняются с поломками', { timeout: 600_000 }, async () => {
+    vi.stubEnv('BASE_URL', app.url);
+    const cfg = await loadConfig(fixtureDir('suite-playwright'));
+    cfg.corruptions = rules;
+    const r = await runSensitivity({ dir: fixtureDir('suite-playwright'), config: cfg, workDir: join(work, 'pw-target'), targetFiles: ['tests/dashboard.spec.ts'] });
+    expect(r.sensitivity.status).toBe('available');
+    const outside = r.tests.filter((t) => !t.file.endsWith('dashboard.spec.ts') && t.baseline === 'passed');
+    expect(outside.length).toBeGreaterThan(0);
+    for (const t of outside) expect(t).toMatchObject({ verdict: 'not_targeted', reason: 'outside-target-files' });
+    expect(r.tests.find((t) => t.name === 'url only')?.verdict).toBe('catches_nothing');
+    expect(r.tests.find((t) => t.name === 'shows pro plan')?.score.caught).toBeGreaterThan(0);
+    for (const a of r.attempts) expect(a.testId).toContain('dashboard.spec.ts');
+  });
+
+  it('node:test: целевой файл даёт прежний отчёт; секрет стенда не попадает в отчёт', { timeout: 600_000 }, async () => {
+    vi.stubEnv('APP_ORIGIN', app.url);
+    vi.stubEnv('GREENPROOF_SECRET_X', 's3cret-value');
+    const cfg = await loadConfig(fixtureDir('suite-node'));
+    cfg.corruptions = rules;
+    cfg.budget.browser_minutes = 10_000;
+    const plain = await runSensitivity({ dir: fixtureDir('suite-node'), config: cfg, workDir: join(work, 'node-plain') });
+    const all = await runSensitivity({ dir: fixtureDir('suite-node'), config: cfg, workDir: join(work, 'node-all'), targetFiles: ['tests/plan.test.mjs'], standAuth: { header: 'x-bypass', value: 's3cret-value' } });
+    expect(stripVolatile(all)).toEqual(stripVolatile(plain));
+    expect(JSON.stringify(all)).not.toContain('s3cret-value');
+    const none = await runSensitivity({ dir: fixtureDir('suite-node'), config: cfg, workDir: join(work, 'node-none'), targetFiles: ['nope.test.mjs'] });
+    expect(none.attempts).toHaveLength(0);
+    expect(none.tests.every((t) => t.verdict === 'not_targeted')).toBe(true);
+  });
+});
+
 describe('stand identity', () => {
   it('чужой сервер на порту без app.expect: отчёт degraded stand-suspect', { timeout: 300_000 }, async () => {
     const { createServer } = await import('node:http');

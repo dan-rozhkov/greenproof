@@ -13,13 +13,13 @@ describe('migrate', () => {
     const second = await migrate(t.pool);
     expect(second).toEqual([]);
     const rec = await t.pool.query('SELECT name FROM schema_migrations');
-    expect(rec.rows.map((r) => r.name)).toEqual(['001_init.sql']);
+    expect(rec.rows.map((r) => r.name).sort()).toEqual(['001_init.sql', '002_gate.sql', '003_gate_attempts.sql']);
   });
 
   it('создаёт все таблицы схемы', async () => {
     const r = await t.pool.query(`SELECT table_name FROM information_schema.tables WHERE table_schema='public'`);
     const names = r.rows.map((x) => x.table_name);
-    for (const n of ['tenants', 'api_tokens', 'installations', 'repos', 'repo_secrets', 'runs', 'webhook_deliveries', 'schema_migrations']) {
+    for (const n of ['tenants', 'api_tokens', 'installations', 'repos', 'repo_secrets', 'runs', 'webhook_deliveries', 'gate_checks', 'schema_migrations']) {
       expect(names).toContain(n);
     }
   });
@@ -29,7 +29,7 @@ describe('migrate', () => {
     try {
       await Promise.all([migrate(t2.pool), migrate(t2.pool)]);
       const r = await t2.pool.query('SELECT count(*)::int AS n FROM schema_migrations');
-      expect(r.rows[0].n).toBe(1);
+      expect(r.rows[0].n).toBe(3);
     } finally { await t2.drop(); }
   });
 });

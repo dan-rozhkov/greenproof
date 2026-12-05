@@ -102,6 +102,8 @@ export interface RunnerOptions {
   baseUrl: string;
   network: string;
   timeoutSec: number;
+  /** Гейт: файлы тестов PR; каждый — отдельным аргументом `--target-files=<файл>` (имена с пробелом и ведущим «-» не ломаются). */
+  targetFiles?: string[];
   /** Вызывается при каждой порции stderr (маскирование — снаружи). */
   onStderr?: (chunk: string) => void;
 }
@@ -115,9 +117,14 @@ export interface RunnerHandle {
 export const STDOUT_LIMIT = 24 * 1024 * 1024;
 const STDERR_KEEP = 1024 * 1024;
 
-export function runRunner(cfg: WorkerConfig, runId: string, attempt: number, o: RunnerOptions): RunnerHandle {
+/** Скрипт раннера: значения (адрес стенда, файлы) приходят позиционными аргументами `sh`, в строку команды не подставляются. */
+export const RUNNER_SCRIPT =
+  'base="$1"; shift; mkdir /tmp/suite && cp -R /work/src/. /tmp/suite/ && exec greenproof run /tmp/suite --out /tmp/out --json --base-url "$base" "$@"';
+
+/** Аргументы `docker run` для раннера (вынесено из runRunner, чтобы тестировать без docker). */
+export function buildRunnerArgs(cfg: WorkerConfig, runId: string, attempt: number, o: RunnerOptions): string[] {
   const n = names(runId, attempt);
-  const args = [
+  return [
     'run', '--rm', '--name', n.runner, '--network', o.network, ...resourceLabels(cfg),
     ...SECURITY, '--cpus', '2', '--memory', '4g', '--pids-limit', '1024',
     '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=2g',
@@ -126,9 +133,15 @@ export function runRunner(cfg: WorkerConfig, runId: string, attempt: number, o: 
     ...Object.keys(o.envFile.passThrough).flatMap((k) => ['-e', k]),
     // набор копируется из ro-тома в tmpfs: раннеру нужна запись (mkdir reports и т.п.)
     '--entrypoint', 'sh', cfg.runnerImage,
-    '-c', 'mkdir /tmp/suite && cp -R /work/src/. /tmp/suite/ && exec greenproof run /tmp/suite --out /tmp/out --json --base-url "$1"',
+    '-c', RUNNER_SCRIPT,
     'sh', o.baseUrl,
+    ...(o.targetFiles ?? []).map((f) => `--target-files=${f}`),
   ];
+}
+
+export function runRunner(cfg: WorkerConfig, runId: string, attempt: number, o: RunnerOptions): RunnerHandle {
+  const n = names(runId, attempt);
+  const args = buildRunnerArgs(cfg, runId, attempt, o);
   const child = spawn(cfg.dockerBin, args, { env: { ...process.env, ...o.envFile.passThrough }, stdio: ['ignore', 'pipe', 'pipe'] });
   let timedOut = false;
   let killed = false;

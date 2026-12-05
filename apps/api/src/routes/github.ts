@@ -3,7 +3,9 @@ import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import { GitHubAccessError } from '../github/app.js';
 import { verifyWebhook } from '../github/webhook.js';
-import { attachRepoToTenant, RepoConflictError, upsertInstallationRepo } from '../installations.js';
+import { parseGatePolicy } from '@greenproof/engine';
+import { DeploymentStatusEvent, onDeploymentStatus, onPullRequest, readConfig } from '../gate.js';
+import { resolveEventRepo, upsertInstallationRepo } from '../installations.js';
 import { enqueue } from '../runs.js';
 import type { ServerDeps } from '../server.js';
 import { normalizeRepoName } from './repos.js';
@@ -11,7 +13,6 @@ import { sanitizeForJsonb } from './reports.js';
 
 /** Потолок GitHub для тела webhook — 25 МБ. */
 const WEBHOOK_BODY_LIMIT = 25 * 1024 * 1024;
-const CONFIG_FILES = ['greenproof.yml', 'vgate.yml'] as const;
 /** Строка доставки без исхода дольше этого срока считается оборвавшейся обработкой. */
 const STALE_MINUTES = 5;
 
@@ -28,13 +29,34 @@ const PushEvent = z.object({
   ref: z.string(),
   after: z.string(),
   deleted: z.boolean().optional(),
-  repository: Repo,
+  repository: Repo.extend({ default_branch: z.string().optional() }),
   installation: z.object({ id: z.number().int() }).optional(),
 });
+export const PullRequestEvent = z.object({
+  action: z.string(),
+  number: z.number().int(),
+  pull_request: z.object({
+    draft: z.boolean().optional(),
+    head: z.object({ sha: z.string().min(1), repo: z.object({ full_name: z.string().min(1) }).nullable() }),
+    base: z.object({ sha: z.string().min(1), repo: z.object({ full_name: z.string().min(1) }) }),
+  }),
+  repository: Repo.extend({ private: z.boolean().default(false), default_branch: z.string().default('main') }),
+  installation: z.object({ id: z.number().int() }).optional(),
+});
+export type PullRequestEventT = z.infer<typeof PullRequestEvent>;
 
 interface Result { status: number; outcome: string }
 interface Log { warn(msg: string): void }
 const ok = (outcome: string, status = 200): Result => ({ status, outcome });
+
+/** Блок gate есть и валиден. Ошибка разбора — не «гейт включён»: push идёт обычным прогоном (PR создаст neutral с ошибкой). */
+function hasGatePolicy(config: string): boolean {
+  try {
+    return parseGatePolicy(config) !== null;
+  } catch {
+    return false;
+  }
+}
 
 export function registerGithubRoutes(app: FastifyInstance, deps: ServerDeps): void {
   // Отдельный контекст: сырой Buffer для подписи нужен только здесь, остальные маршруты парсят JSON как раньше.
@@ -164,6 +186,14 @@ async function handle(deps: ServerDeps, log: Log, event: string, delivery: strin
       const p = PushEvent.safeParse(payload);
       return p.success ? onPush(deps, delivery, p.data) : ok('invalid_payload');
     }
+    case 'pull_request': {
+      const p = PullRequestEvent.safeParse(payload);
+      return p.success ? onPullRequest(deps, p.data, log) : ok('invalid_payload');
+    }
+    case 'deployment_status': {
+      const p = DeploymentStatusEvent.safeParse(payload);
+      return p.success ? onDeploymentStatus(deps, p.data, log) : ok('invalid_payload');
+    }
     default:
       return ok('ignored');
   }
@@ -240,67 +270,33 @@ async function onPush(deps: ServerDeps, delivery: string, p: z.infer<typeof Push
   if (p.deleted === true || /^0+$/.test(p.after)) return ok('branch_deleted');
   if (!p.ref.startsWith('refs/heads/')) return ok('not_branch');
   if (!p.installation) return ok('ignored');
-  const inst = (
-    await db.query<{ tenant_id: string | null; suspended_at: Date | null; deleted_at: Date | null }>(
-      'SELECT tenant_id, suspended_at, deleted_at FROM installations WHERE id = $1',
-      [p.installation.id],
-    )
-  ).rows[0];
-  if (!inst) return ok('unknown_installation');
-  if (inst.deleted_at || inst.suspended_at) return ok('installation_inactive');
-  if (inst.tenant_id === null) return ok('unlinked');
-  // Только (installation_id, full_name): чужие ручные строки с тем же именем не затрагиваются.
-  let repo = (
-    await db.query<{ id: string; tenant_id: string | null; full_name: string }>('SELECT id, tenant_id, full_name FROM repos WHERE installation_id = $1 AND full_name = $2', [
-      p.installation.id,
-      normalizeRepoName(p.repository.full_name),
-    ])
-  ).rows[0];
-  if (!repo) return ok('unknown_repo');
-  if (repo.tenant_id === null) {
-    // Гонка link-installation и webhook: строка репозитория ещё без арендатора, а установка уже привязана.
-    try {
-      const attached = await attachInTx(db, repo, p.installation.id, inst.tenant_id);
-      repo = { id: attached.id, tenant_id: inst.tenant_id, full_name: repo.full_name };
-    } catch (e) {
-      if (e instanceof RepoConflictError) return ok('repo_conflict');
-      throw e;
-    }
-  } else if (repo.tenant_id !== inst.tenant_id) {
-    return ok('unknown_repo');
-  }
+  const res = await resolveEventRepo(db, p.installation.id, p.repository.full_name);
+  if (!res.ok) return ok(res.outcome);
+  const inst = { tenant_id: res.tenantId };
+  const repo = { id: res.repoId };
 
-  let found = false;
+  let config: string | null = null;
   try {
-    for (const file of CONFIG_FILES) {
-      const content = await deps.github!.getFile(p.installation.id, p.repository.full_name, file, p.after);
-      if (content !== null) {
-        found = true;
-        break;
-      }
-    }
+    config = await readConfig(deps, p.installation.id, p.repository.full_name, p.after);
   } catch (e) {
     if (e instanceof GitHubAccessError) return ok('access_revoked');
     throw e; // лимит, настройка приложения, сеть: runDelivery запишет retry
   }
-  if (!found) return ok('no_config', 202);
+  if (config === null) return ok('no_config', 202);
+  // Гейт включён (блок gate в конфиге ветки по умолчанию): коммиты PR проверяет гейт, push-прогоны — только для ветки
+  // по умолчанию. Решение по ветке по умолчанию, не по пушнутому коммиту: ветка не может сама отключить гейт для себя.
+  if (p.repository.default_branch !== undefined && p.ref !== `refs/heads/${p.repository.default_branch}`) {
+    let defaultConfig: string | null;
+    try {
+      defaultConfig = await readConfig(deps, p.installation.id, p.repository.full_name, p.repository.default_branch);
+    } catch (e) {
+      if (e instanceof GitHubAccessError) return ok('access_revoked');
+      throw e;
+    }
+    if (defaultConfig !== null && hasGatePolicy(defaultConfig)) return ok('gate_pr_only');
+  }
   const run = await enqueue(db, { tenantId: inst.tenant_id, repoId: repo.id, commitSha: p.after, ref: p.ref, deliveryId: delivery });
   return run ? ok('enqueued', 202) : ok('duplicate');
-}
-
-async function attachInTx(db: Pool, repo: { id: string; full_name: string }, installationId: number, tenantId: string): Promise<{ id: string }> {
-  const client = await db.connect();
-  try {
-    await client.query('BEGIN');
-    const r = await attachRepoToTenant(client, repo, installationId, tenantId);
-    await client.query('COMMIT');
-    return r;
-  } catch (e) {
-    await client.query('ROLLBACK').catch(() => {});
-    throw e;
-  } finally {
-    client.release();
-  }
 }
 
 async function inTx(db: Pool, fn: (c: PoolClient) => Promise<void>): Promise<void> {

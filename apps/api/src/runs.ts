@@ -28,6 +28,10 @@ export interface EnqueueInput {
   commitSha: string;
   ref: string;
   deliveryId?: string;
+  /** Гейт: номер PR, файлы тестов PR и стенд (preview-деплой) вместо repos.base_url. */
+  prNumber?: number;
+  targetFiles?: string[];
+  baseUrlOverride?: string;
 }
 
 const COLUMNS = 'id, tenant_id, repo_id, source, commit_sha, ref, status, error_code, error_message, share_token, attempts, lease_until, created_at, finished_at';
@@ -57,11 +61,11 @@ export function toRunRow(r: Record<string, unknown>): RunRow {
  */
 export async function enqueue(db: Pool | PoolClient, input: EnqueueInput): Promise<RunRow | null> {
   const r = await db.query(
-    `INSERT INTO runs (tenant_id, repo_id, source, commit_sha, ref, status, share_token, delivery_id)
-     VALUES ($1, $2, 'hosted', $3, $4, 'queued', $5, $6)
+    `INSERT INTO runs (tenant_id, repo_id, source, commit_sha, ref, status, share_token, delivery_id, pr_number, target_files, base_url_override)
+     VALUES ($1, $2, 'hosted', $3, $4, 'queued', $5, $6, $7, $8, $9)
      ON CONFLICT (delivery_id) DO NOTHING
      RETURNING ${COLUMNS}`,
-    [input.tenantId, input.repoId, input.commitSha, input.ref, randomBytes(32).toString('base64url'), input.deliveryId ?? null],
+    [input.tenantId, input.repoId, input.commitSha, input.ref, randomBytes(32).toString('base64url'), input.deliveryId ?? null, input.prNumber ?? null, input.targetFiles ?? null, input.baseUrlOverride ?? null],
   );
   return r.rows[0] ? toRunRow(r.rows[0]) : null;
 }
@@ -73,6 +77,8 @@ export interface ClaimedRun {
   repoFullName: string;
   installationId: number;
   baseUrl: string | null;
+  /** Гейт: файлы тестов PR (null — прогон всего набора). */
+  targetFiles: string[] | null;
   variables: Record<string, string>;
   egressAllow: string[];
   secrets: Record<string, string>;
@@ -104,11 +110,14 @@ export async function claim(
         const r = await client.query(
           `UPDATE runs SET status = 'running', lease_until = now() + make_interval(secs => $1), attempts = attempts + 1, worker_id = $2
            WHERE id = (SELECT id FROM runs WHERE status = 'queued' AND source = 'hosted' ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1)
-           RETURNING ${COLUMNS}`,
+           RETURNING ${COLUMNS}, base_url_override, target_files`,
           [opts.leaseSec, opts.workerId ?? null],
         );
         if (!r.rows[0]) { await client.query('COMMIT'); return null; }
         const run = toRunRow(r.rows[0]);
+        const baseUrlOverride = (r.rows[0].base_url_override as string | null) ?? null;
+        const targetFiles = (r.rows[0].target_files as string[] | null) ?? null;
+        await client.query(`UPDATE gate_checks SET state = 'running', updated_at = now() WHERE run_id = $1 AND state = 'queued'`, [run.id]);
         const repo = run.repoId
           ? (await client.query('SELECT full_name, installation_id, base_url, variables, egress_allow FROM repos WHERE id = $1', [run.repoId])).rows[0]
           : undefined;
@@ -132,7 +141,8 @@ export async function claim(
           attempt: run.attempts,
           repoFullName: repo.full_name as string,
           installationId: Number(repo.installation_id),
-          baseUrl: (repo.base_url as string | null) ?? null,
+          baseUrl: baseUrlOverride ?? (repo.base_url as string | null) ?? null,
+          targetFiles,
           variables: (repo.variables as Record<string, string>) ?? {},
           egressAllow: (repo.egress_allow as string[]) ?? [],
           secrets,

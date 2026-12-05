@@ -123,14 +123,26 @@ prod и stage нет: направляйте его на preview-стенд.**
 
 | Что | Значение |
 |---|---|
-| Repository permissions | `Contents: Read`, `Checks: Write`, `Metadata: Read` |
-| Subscribe to events | `Push`, `Installation`, `Installation repositories` |
+| Repository permissions | `Contents: Read`, `Metadata: Read`, `Checks: Write`, `Pull requests: Read`, `Deployments: Read` |
+| Subscribe to events | `Push`, `Installation`, `Installation repositories`, `Pull request`, `Deployment status` |
 | Webhook URL | `<PUBLIC_URL>/github/webhook` |
 | Webhook secret | то же значение, что `GITHUB_WEBHOOK_SECRET` |
 
 Устанавливайте App на выбранные репозитории (Only select repositories).
-Запись в код не запрашивается. `Checks: Write` нужна для будущих статусов:
-сейчас API их не публикует.
+Запись в код не запрашивается. `Checks: Write`, `Pull requests: Read`,
+`Deployments: Read` и события `Pull request`, `Deployment status` нужны гейту
+на PR (раздел «Гейт на PR» ниже). Без них гейт молчит (в логе и в исходе
+доставки `gate_permissions_missing`), а прогоны по push работают как раньше.
+
+**Как обновить права у существующих установок.** Права и события App задаются
+в настройках App (Settings → Developer settings → GitHub Apps → ваш App →
+Permissions & events): добавьте три права и два события и сохраните. GitHub не
+применяет новые права молча: у каждой установки (организации или пользователя)
+появится запрос «Review request», пока владелец не нажмёт «Accept new
+permissions» на странице установки (`Settings → Applications → Installed
+GitHub Apps → greenproof`). До этого `POST /check-runs` отвечает 403, а гейт
+пишет `gate_permissions_missing`. После принятия прав повторите доставку
+webhook (раздел «Повторная доставка webhook») или сделайте новый push в PR.
 
 ### Создание
 
@@ -182,6 +194,83 @@ GitHub сам не повторяет доставки, поэтому это д
 второй прогон не создаёт. Payload доставок стирается retention-ом вместе с
 отчётами.
 
+## Гейт на PR
+
+Проверка `greenproof / test strength` в PR оценивает только тесты, которые
+изменил PR, против его preview-деплоя. Включается блоком `gate` в
+`greenproof.yml`; без блока всё работает как раньше.
+
+```yaml
+gate:
+  stand: deployment          # deployment | base_url
+  environment: /preview/i    # необязательно: фильтр по имени окружения деплоя
+  wait_minutes: 30           # сколько ждать деплой
+  fail_on: [harmful, catches_nothing]   # вердикты, дающие failure
+  min_strength: null         # необязательно: 0..1 на каждый новый тест
+  stand_auth:                # необязательно: защищённый preview
+    header: x-vercel-protection-bypass
+    secret: vercel-bypass    # секрет репозитория (PUT /v1/repos/.../secrets)
+```
+
+- **Политика читается из базового коммита PR**: автор PR не может ослабить гейт
+  в том же PR. Нет блока в базе, но он есть в head — гейт для этого PR не
+  включается (заработает после мержа). Остальное (`run`, `app`) берётся из head.
+- **Ход проверки.** `pull_request` (`opened`, `synchronize`, `reopened`,
+  `ready_for_review`) создаёт check run и ожидание; `deployment_status` со
+  `state: success` для head-коммита (окружение подходит под `environment`)
+  ставит прогон с `base_url = environment_url`. С `stand: base_url` прогон
+  ставится сразу, стенд — `base_url` репозитория. Новый коммит в PR отменяет
+  прежние проверки («устарело: есть новый коммит»); нет деплоя за
+  `wait_minutes` — `neutral`.
+- **Что не вина автора PR — `neutral` с причиной**: нет деплоя, стенд не
+  отвечает, бюджет, инфраструктурный сбой прогона, не сопоставились тесты, PR
+  из форка (не запускается в контейнере), слишком большой PR (≥ 3000 файлов).
+  Исключение: при `partial` подтверждённое нарушение — `failure`.
+- **Решают только новые тесты**: заголовок после последнего `›` не встречается
+  в тексте того же файла в базе. Старые тесты показаны в сводке с пометкой
+  «был до PR».
+- **Ссылка на отчёт** (`details_url`) ставится только для приватных
+  репозиториев; в публичном остаётся сводка в проверке.
+- **Push-прогоны** при включённом гейте создаются только для ветки по умолчанию
+  (исход `gate_pr_only` для остальных веток).
+
+**Защищённый preview (`stand_auth`).** У Vercel защита preview включена по
+умолчанию. Задайте секрет репозитория (например `vercel-bypass`, значение —
+Protection Bypass for Automation) и `gate.stand_auth`: заголовок добавляется ко
+всем запросам к хосту стенда (зонд и прокси движка). На сторонние хосты и в
+редиректы на другой хост он не уходит; значение маскируется как любой секрет и
+не попадает в отчёт, сводку проверки и журнал. Если стенд отвечает страницей
+входа, проверка получает `neutral` с подсказкой про `stand_auth`.
+
+**Без App (модель B).** `greenproof run --gate --base-ref origin/main` в CI
+клиента считает то же решение: файлы PR берутся из
+`git diff --name-only <ref>...HEAD`, тексты базы — из `git show <ref>:<path>`,
+политика — из конфига базы (нет блока — из head, нет нигде — умолчания). Код
+выхода `5` — `failure`; `neutral` и `success` — `0`. Вместо `--base-ref`
+можно задать `--target-files <файлы>`: базы нет, все тесты этих файлов
+считаются новыми. Action: `gate: true` (нужен `actions/checkout` с
+`fetch-depth: 0`), база — вход `base-ref` или `origin/$GITHUB_BASE_REF`.
+
+```yaml
+on: pull_request
+jobs:
+  greenproof:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: <owner>/greenproof@<ref>
+        with:
+          gate: 'true'
+          base-url: https://<preview>
+          api-url: https://<адрес сервиса>
+          token: ${{ secrets.GREENPROOF_TOKEN }}
+```
+
+Коды выхода CLI: `0` успех, `1` внутренняя ошибка, `2` конфигурация или стенд,
+`3` выгрузка отчёта, `4` законы ждут проверки, `5` гейт: `failure`,
+`130`/`143` сигналы.
+
 ## Проверка локально через туннель
 
 Чтобы GitHub дошёл до API на вашей машине, без деплоя:
@@ -225,7 +314,8 @@ jobs:
 
 Входы: `base-url`, `api-url`, `token` (обязательны), `catalog` (YAML со своим
 списком поломок), `working-directory` (каталог с `greenproof.yml`), `out`
-(каталог отчёта внутри рабочего каталога job, по умолчанию `greenproof-report`).
+(каталог отчёта внутри рабочего каталога job, по умолчанию `greenproof-report`),
+`gate` и `base-ref` (режим гейта, см. «Гейт на PR»).
 Выходы: `report-url` и `report-dir`. Токен берите только из `secrets.*`; он
 маскируется (`::add-mask::`) и передаётся CLI только через переменную
 окружения `GREENPROOF_TOKEN`.
