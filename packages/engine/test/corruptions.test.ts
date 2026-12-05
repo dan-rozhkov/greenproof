@@ -64,6 +64,11 @@ describe('applyAction', () => {
     expect(applyAction({ json_path: '$.a.b', value: 1 }, res('{"x":1}'))).toBe('not_applicable');
     expect(applyAction({ json_path: '$..a', value: 1 }, res('{"a":1}'))).toBe('not_applicable');
   });
+  it('json_path with the same value as present -> not_applicable', () => {
+    expect(applyAction({ json_path: '$.a', value: 1 }, res('{"a":1}'))).toBe('not_applicable');
+    expect(applyAction({ json_path: '$.a', value: { x: [1] } }, res('{"a":{"x":[1]}}'))).toBe('not_applicable');
+    expect(applyAction({ json_path: '$.a', value: null }, res('{"a":1}'))).not.toBe('not_applicable');
+  });
   it('json_path does not create keys or sparse array entries', () => {
     expect(applyAction({ json_path: '$.a.c', value: 1 }, res('{"a":{"b":1}}'))).toBe('not_applicable');
     expect(applyAction({ json_path: '$.a[3]', value: 1 }, res('{"a":[1]}'))).toBe('not_applicable');

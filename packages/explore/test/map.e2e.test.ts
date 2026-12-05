@@ -57,14 +57,14 @@ describe('карта законов e2e', () => {
       timeoutMs: 15_000,
     });
     const config = await loadConfig(suiteDir);
-    const { report, rows } = await runLawMap({ dir: suiteDir, config, laws, walk, workDir: join(work, 'run') });
+    const { report, rows } = await runLawMap({ dir: suiteDir, config, laws, area: 'dashboard', walk, workDir: join(work, 'run') });
     expect(report.sensitivity.status).toBe('available');
     const l1 = rows.find((r) => r.lawId === 'L1')!;
     const l2 = rows.find((r) => r.lawId === 'L2')!;
     expect(l1.status).toBe('caught');
     expect(l1.caughtBy.some((t) => t.endsWith('::shows pro plan'))).toBe(true);
     expect(l1.caughtBy.some((t) => t.endsWith('::url only'))).toBe(false);
-    expect(report.corruptions.find((c) => c.id === 'law:L1:0:null')!.caughtBy.some((t) => t.endsWith('::shows pro plan'))).toBe(true);
+    expect(report.corruptions.find((c) => c.id === 'law:dashboard:L1:0:null')!.caughtBy.some((t) => t.endsWith('::shows pro plan'))).toBe(true);
     expect(l2.status).toBe('touched');
     expect(l2.tests.some((t) => t.endsWith('::shows pro plan'))).toBe(true);
   });

@@ -46,6 +46,8 @@ function setPath(root: unknown, steps: Step[], value: unknown): boolean {
   } else if (Array.isArray(cur) || !Object.prototype.hasOwnProperty.call(cur, last)) {
     return false;
   }
+  // подмена тем же значением ничего не ломает: не считаем поломку применённой
+  if (JSON.stringify(cur[last]) === JSON.stringify(value)) return false;
   cur[last] = value;
   return true;
 }
