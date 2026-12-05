@@ -1,0 +1,8 @@
+{
+  "name": "@greenproof/fixture-suite-playwright",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@playwright/test": "^1.65.2"
+  }
+}

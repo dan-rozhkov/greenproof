@@ -1,0 +1,7 @@
+app:
+  base_url: ${APP_ORIGIN}
+proxy:
+  mode: system
+command: mkdir -p reports && node --test --test-reporter=junit --test-reporter-destination=reports/junit.xml tests/
+junit: reports/junit.xml
+single: mkdir -p reports && node --test --test-reporter=junit --test-reporter-destination=reports/junit.xml --test-name-pattern {grep} tests/
