@@ -199,7 +199,7 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
       if (lost) return 'lost';
       wlog('запускаю контейнер раннера');
       runner = runRunner(config, runId, attempt, {
-        srcDir: src, envFile, baseUrl, network: names(runId, attempt).network, timeoutSec: config.runTimeoutSec,
+        srcDir: src, envFile, baseUrl, ...(claimed.target_files ? { targetFiles: claimed.target_files } : {}), network: names(runId, attempt).network, timeoutSec: config.runTimeoutSec,
         onStderr: (c) => append(c),
       });
       const res = await runner.done;
