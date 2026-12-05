@@ -66,6 +66,7 @@ WebdriverIO — включая наборы, написанные руками �
 | `docs/04-product.md` | покупатель, moat, соседи по каждому сигналу, цена, GTM |
 | `docs/05-build-and-risks.md` | архитектура, порядок работ, риски, решения |
 | `docs/06-spec.md` | спека на разработку V1: что строить, контракты, критерии приёмки |
+| `docs/07-operations.md` | эксплуатация: env, GitHub App, воркер, GitHub Action, модель угроз |
 | `captured/` | дампы страниц с датой и URL |
 
 ## Ядро в одну строку
@@ -98,3 +99,18 @@ npm run greenproof -- run fixtures/suite-playwright --base-url http://127.0.0.1:
 
 Коды выхода: `0` — отчёт создан (в том числе с «чувствительность недоступна»);
 `2` — ошибка конфигурации или стенд недоступен; `1` — внутренняя ошибка.
+
+## Запуск в CI клиента (GitHub Action)
+
+```yaml
+- id: gp
+  uses: <owner>/greenproof@<ref>
+  with:
+    base-url: http://127.0.0.1:3000     # preview-стенд, не прод
+    api-url: https://<адрес сервиса>
+    token: ${{ secrets.GREENPROOF_TOKEN }}
+- run: echo "${{ steps.gp.outputs.report-url }}"
+```
+
+Env сервиса и воркера, создание GitHub App, админ-команды и модель угроз:
+`docs/07-operations.md`.

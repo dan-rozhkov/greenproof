@@ -2,6 +2,10 @@
   "name": "@greenproof/cli",
   "version": "0.0.0",
   "private": true,
+  "files": [
+    "bin",
+    "dist"
+  ],
   "type": "module",
   "bin": {
     "greenproof": "bin/greenproof.js"
