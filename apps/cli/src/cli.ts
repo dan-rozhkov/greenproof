@@ -291,10 +291,12 @@ program
     }
     let policy: GatePolicy | undefined;
     let standAuth: { header: string; value: string } | undefined;
-    if (o.gate) {
-      policy = await resolveGatePolicy(dir, base, config.gate);
+    if (o.gate) policy = await resolveGatePolicy(dir, base, config.gate);
+    // stand_auth нужен и хостед-раннеру (он зовёт CLI без --gate): берём из политики гейта или из конфига head
+    const authPolicy = policy ?? config.gate;
+    if (authPolicy) {
       try {
-        standAuth = resolveStandAuth(policy);
+        standAuth = resolveStandAuth(authPolicy);
       } catch (e) {
         throw new UserError((e as Error).message);
       }

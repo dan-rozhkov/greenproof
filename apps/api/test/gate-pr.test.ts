@@ -126,6 +126,24 @@ describe('webhook pull_request: проверка гейта', () => {
     expect(await e.checks()).toHaveLength(0);
   });
 
+  it('гонка: строка уже вставлена другой доставкой — лишний check run закрывается neutral, а не висит queued', async () => {
+    e.setPr(['a.spec.ts']);
+    const orig = e.gh.createCheckRun.bind(e.gh);
+    e.gh.createCheckRun = async (...a) => {
+      const id = await orig(...a);
+      // «победитель» успевает вставить строку, пока мы создавали check run
+      await e.t.pool.query(
+        `INSERT INTO gate_checks (tenant_id, repo_id, pr_number, head_sha, base_sha, state, changed_files, private, policy) VALUES ($1, $2, 42, $3, $4, 'waiting_deploy', ARRAY['a.spec.ts'], true, '{}')`,
+        [e.tenant, e.repoId, HEAD_SHA, BASE_SHA],
+      );
+      return id;
+    };
+    expect((await e.send('pull_request', prEvent())).outcome).toBe('gate_duplicate');
+    expect(e.gh.checkRuns).toHaveLength(1);
+    expect(e.gh.checkRuns[0]!.current.status).toBe('completed');
+    expect(e.gh.checkRuns[0]!.current.conclusion).toBe('neutral');
+  });
+
   it('неизвестная установка и чужой репозиторий не создают проверку', async () => {
     e.setPr(['a.spec.ts']);
     const ev = prEvent();

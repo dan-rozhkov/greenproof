@@ -96,6 +96,26 @@ describe('deployment_status и постановка прогона', () => {
     expect(await runs()).toHaveLength(1);
   });
 
+  it('деплой был до открытия PR (или PR из черновика): pull_request находит успешный деплой и ставит прогон', async () => {
+    e.setPr(['a.spec.ts'], { yml: gateYml('{ environment: "/preview/i" }') });
+    e.gh.deployments.set(`${REPO}@${HEAD_SHA}`, [
+      { environment: 'production', url: 'https://prod.example.com' },
+      { environment: 'Preview', url: 'https://early.preview.example.com' },
+    ]);
+    const r = await e.send('pull_request', prEvent());
+    expect(r.outcome).toBe('gate_queued');
+    const rows = await runs();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.base_url_override).toBe('https://early.preview.example.com');
+  });
+
+  it('нет подходящего прежнего деплоя: проверка ждёт', async () => {
+    e.setPr(['a.spec.ts']);
+    e.gh.deployments.set(`${REPO}@${HEAD_SHA}`, []);
+    expect((await e.send('pull_request', prEvent())).outcome).toBe('gate_waiting');
+    expect(await runs()).toHaveLength(0);
+  });
+
   it('второй synchronize: старая проверка neutral «устарело», её queued-прогон failed/superseded', async () => {
     e.setPr(['a.spec.ts']);
     await e.send('pull_request', prEvent());

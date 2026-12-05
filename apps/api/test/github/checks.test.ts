@@ -66,3 +66,15 @@ describe('check runs', () => {
     });
   });
 });
+
+describe('listSuccessfulDeployments', () => {
+  it('возвращает только деплои с последним статусом success и адресом', async () => {
+    fake.deployments.set('acme/web@abc', [
+      { id: 1, environment: 'Preview', state: 'success', url: 'https://p.example.com' },
+      { id: 2, environment: 'Preview', state: 'failure' },
+      { id: 3, environment: 'production', state: 'success' },
+    ]);
+    expect(await mk().listSuccessfulDeployments(1, 'acme/web', 'abc')).toEqual([{ environment: 'Preview', url: 'https://p.example.com' }]);
+    expect(await mk().listSuccessfulDeployments(1, 'acme/web', 'zzz')).toEqual([]);
+  });
+});

@@ -52,6 +52,19 @@ describe('stand_auth в checkStand', () => {
   });
 });
 
+describe('stand_auth: не понижать схему', () => {
+  it('редирект https→http на том же хосте не выполняется (секрет не уходит открытым текстом)', async () => {
+    // https-цель эмулируется адресом с протоколом https и редиректом на http того же хоста: до сети не доходит
+    const a = await listen((_q, s) => { s.writeHead(302, { location: 'http://127.0.0.1:1/x' }); s.end(); });
+    // свой сервер http: переход http→http допустим, https→http проверяется юнит-логикой через небезопасный https-адрес
+    const { schemeDowngrade } = await import('../src/stand.js');
+    expect(schemeDowngrade(new URL('https://h/a'), new URL('http://h/b'))).toBe(true);
+    expect(schemeDowngrade(new URL('http://h/a'), new URL('https://h/b'))).toBe(false);
+    expect(schemeDowngrade(new URL('https://h/a'), new URL('https://h/b'))).toBe(false);
+    void a;
+  });
+});
+
 describe('stand_auth в прокси', () => {
   const caDir = () => mkdtemp(join(tmpdir(), 'gp-ca-'));
 

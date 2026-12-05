@@ -17,8 +17,9 @@ export interface FakeCheckRun {
 }
 
 /** Заглушки методов гейта для тестов, которым они не нужны. */
-export const gateStubs: Pick<GitHubClient, 'listPullFiles' | 'createCheckRun' | 'updateCheckRun'> = {
+export const gateStubs: Pick<GitHubClient, 'listPullFiles' | 'listSuccessfulDeployments' | 'createCheckRun' | 'updateCheckRun'> = {
   listPullFiles: async () => { throw new Error('не используется'); },
+  listSuccessfulDeployments: async () => { throw new Error('не используется'); },
   createCheckRun: async () => { throw new Error('не используется'); },
   updateCheckRun: async () => { throw new Error('не используется'); },
 };
@@ -29,6 +30,8 @@ export class FakeGitHubClient implements GitHubClient {
   files = new Map<string, string>();
   /** `${repo}#${pr}` → файлы PR */
   pullFiles = new Map<string, { path: string; status: string }[]>();
+  /** `${repo}@${sha}` → успешные деплои */
+  deployments = new Map<string, { environment: string; url: string }[]>();
   checkRuns: FakeCheckRun[] = [];
   /** Все тела запросов к GitHub (для проверки отсутствия секретов). */
   bodies: string[] = [];
@@ -43,6 +46,9 @@ export class FakeGitHubClient implements GitHubClient {
   async getFile(_installationId: number, repo: string, path: string, ref: string): Promise<string | null> {
     this.getFileCalls.push(`${repo}@${ref}:${path}`);
     return this.files.get(`${repo}@${ref}:${path}`) ?? null;
+  }
+  async listSuccessfulDeployments(_i: number, repo: string, sha: string) {
+    return this.deployments.get(`${repo}@${sha}`) ?? [];
   }
   async listPullFiles(_i: number, repo: string, pr: number) {
     if (this.tooLarge) throw new GateTooLargeError();

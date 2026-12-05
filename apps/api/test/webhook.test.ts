@@ -18,6 +18,7 @@ class FakeClient implements GitHubClient {
   failWith: Error | undefined;
   async installationToken(): Promise<{ token: string; expiresAt: string }> { throw new Error('не используется'); }
   listPullFiles = gateStubs.listPullFiles;
+  listSuccessfulDeployments = gateStubs.listSuccessfulDeployments;
   createCheckRun = gateStubs.createCheckRun;
   updateCheckRun = gateStubs.updateCheckRun;
   async getFile(installationId: number, repo: string, path: string, ref: string): Promise<string | null> {

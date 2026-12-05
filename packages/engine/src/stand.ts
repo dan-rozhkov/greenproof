@@ -29,6 +29,11 @@ export function parseStandTarget(raw: string): StandTarget {
   return { url: u };
 }
 
+/** Переход https→http: заголовки (в т. ч. стендовый секрет) не должны уходить открытым текстом. */
+export function schemeDowngrade(from: URL, to: URL): boolean {
+  return from.protocol === 'https:' && to.protocol !== 'https:';
+}
+
 const cut = (s: string) => (s.length > SNIPPET ? `${s.slice(0, SNIPPET)}…` : s);
 
 /**
@@ -72,8 +77,8 @@ export async function checkStand(
       let next: URL | undefined;
       try { next = typeof loc === 'string' ? new URL(loc, current) : undefined; } catch { /* битый location */ }
       // только тот же хост (http→https допустим), не больше 3 переходов
-      if (!next || hops >= 3 || next.hostname !== probeUrl.hostname) {
-        return { ok: false, code: 'stand_mismatch', message: `На ${origin} отвечает не то приложение: ${expect.path} ${next && next.hostname !== probeUrl.hostname ? 'перенаправляет на другой хост' : 'уходит в слишком длинную цепочку редиректов'} (статус ${res.statusCode}).` };
+      if (!next || hops >= 3 || next.hostname !== probeUrl.hostname || schemeDowngrade(current, next)) {
+        return { ok: false, code: 'stand_mismatch', message: `На ${origin} отвечает не то приложение: ${expect.path} ${next && (next.hostname !== probeUrl.hostname || schemeDowngrade(current, next)) ? 'перенаправляет на другой хост или на http' : 'уходит в слишком длинную цепочку редиректов'} (статус ${res.statusCode}).` };
       }
       current = next;
       res = await request(current, { method: 'GET', dispatcher: opts.dispatcher ?? own!, headers, signal: AbortSignal.timeout(10_000) });

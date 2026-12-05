@@ -123,7 +123,23 @@ export async function onPullRequest(deps: ServerDeps, p: PullRequestEventT, log:
      RETURNING *`,
     [ctx.tenantId, ctx.repoId, p.number, pr.head.sha, pr.base.sha, checkRunId, changed, p.repository.private, JSON.stringify(pol)],
   );
-  if (ins.rowCount === 0) return res('gate_duplicate');
+  if (ins.rowCount === 0) {
+    // параллельная доставка успела вставить строку: наш check run лишний, закрываем его, чтобы не висел queued
+    await github
+      .updateCheckRun(installationId, repoName, checkRunId, { status: 'completed', conclusion: 'neutral', output: { title: 'Дубль проверки', summary: 'Для этого коммита проверка уже создана.' } })
+      .catch((e: unknown) => log.warn(`гейт ${repoName}#${p.number}: не удалось закрыть дубль проверки: ${e instanceof Error ? e.message.slice(0, 200) : 'ошибка'}`));
+    return res('gate_duplicate');
+  }
+  if (pol.stand === 'deployment') {
+    // preview мог задеплоиться раньше, чем появилась строка (ветку пушнули до PR, черновик, reopened)
+    try {
+      const filter = parseEnvironmentFilter(pol.environment);
+      const found = (await github.listSuccessfulDeployments(installationId, repoName, pr.head.sha)).find((d) => filter(d.environment) && /^https?:\/\//i.test(d.url));
+      if (found && (await queueGateRun(deps, ins.rows[0]!, found.url, log))) return res('gate_queued', 202);
+    } catch (e) {
+      log.warn(`гейт ${repoName}#${p.number}: не удалось прочитать прежние деплои: ${e instanceof Error ? e.message.slice(0, 200) : 'ошибка'}`);
+    }
+  }
   if (pol.stand === 'base_url') {
     // стенд — общий base_url репозитория: прогон ставится сразу
     await queueGateRun(deps, ins.rows[0]!, undefined, log);

@@ -81,6 +81,15 @@ async function repo(change: (dir: string) => Promise<void>, gate = 'gate: {}\n')
 const gate = (dir: string, extra: string[] = [], env: Record<string, string> = {}) =>
   run(['run', dir, '--gate', '--base-ref', 'main', '--base-url', app.url, '--out', join(dir, 'out'), ...extra], { APP_ORIGIN: app.url, ...env });
 
+describe('stand_auth без --gate (так запускает воркер)', () => {
+  it('--target-files без --gate тоже читает stand_auth: нет секрета → код 2', { timeout: 120_000 }, async () => {
+    const dir = await repo(async (d) => writeFile(join(d, 'README.md'), 'x\n'), 'gate:\n  stand_auth: { header: x-bypass, secret: bypass }\n');
+    const r = await run(['run', dir, '--base-url', app.url, '--out', join(dir, 'out'), '--target-files=tests/base.test.mjs'], { APP_ORIGIN: app.url, GREENPROOF_SECRET_BYPASS: '' });
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('Не задан секрет "bypass"');
+  });
+});
+
 describe('greenproof run --gate', () => {
   it('новый тест, который ничего не ловит → код 5, в stdout имя теста и «ничего не ловит»', { timeout: 300_000 }, async () => {
     const dir = await repo(async (d) => writeFile(join(d, 'tests/new.test.mjs'), HEAD + WEAK('url only')));

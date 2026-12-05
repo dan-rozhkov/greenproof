@@ -7,6 +7,8 @@ export interface GitHubClient {
   getFile(installationId: number, repo: string, path: string, ref: string): Promise<string | null>;
   /** Файлы PR (постранично). ≥ 3000 — `GateTooLargeError`; нет прав приложения — `GitHubPermissionError`. */
   listPullFiles(installationId: number, repo: string, prNumber: number): Promise<{ path: string; status: string }[]>;
+  /** Успешные деплои коммита (окружение и адрес): preview мог задеплоиться до открытия PR. */
+  listSuccessfulDeployments(installationId: number, repo: string, sha: string): Promise<{ environment: string; url: string }[]>;
   /** Создаёт check run, возвращает его id. */
   createCheckRun(installationId: number, repo: string, p: CheckRunParams & { name: string; headSha: string }): Promise<number>;
   updateCheckRun(installationId: number, repo: string, checkRunId: number, patch: CheckRunParams): Promise<void>;
@@ -235,6 +237,23 @@ export function createGitHubClient(opts: GitHubClientOptions): GitHubClient & { 
         for (const r of rows) out.push({ path: String(r.filename), status: String(r.status) });
         if (out.length >= PULL_FILES_LIMIT) throw new GateTooLargeError();
         if (rows.length < 100) break;
+      }
+      return out;
+    },
+    async listSuccessfulDeployments(installationId, repo, sha) {
+      const res = await checked(
+        await request(installationId, `${api}/repos/${repo}/deployments?sha=${encodeURIComponent(sha)}&per_page=30`, JSON_ACCEPT, true),
+        'чтения деплоев',
+      );
+      const deployments = (await res.json()) as { id?: unknown; environment?: unknown }[];
+      const out: { environment: string; url: string }[] = [];
+      for (const d of deployments) {
+        if (typeof d.id !== 'number') continue;
+        const sr = await checked(await request(installationId, `${api}/repos/${repo}/deployments/${d.id}/statuses?per_page=1`, JSON_ACCEPT, true), 'чтения статусов деплоя');
+        const st = ((await sr.json()) as { state?: unknown; environment_url?: unknown }[])[0]; // последний статус первым
+        if (st && st.state === 'success' && typeof st.environment_url === 'string' && st.environment_url !== '') {
+          out.push({ environment: String(d.environment ?? ''), url: st.environment_url });
+        }
       }
       return out;
     },

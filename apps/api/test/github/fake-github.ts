@@ -29,6 +29,8 @@ export interface FakeGitHub {
   checkRuns: Array<{ id: number; repo: string; created: Record<string, unknown>; patches: Record<string, unknown>[]; authorization?: string }>;
   /** принудительный статус для POST/PATCH check-runs (например 403) */
   checksStatus?: number;
+  /** `${repo}@${sha}` → деплои с последним статусом */
+  deployments: Map<string, { id: number; environment: string; state: string; url?: string }[]>;
   close(): Promise<void>;
 }
 
@@ -45,6 +47,7 @@ export async function startFakeGitHub(): Promise<FakeGitHub> {
     badTokens: new Set(),
     pullFiles: new Map(),
     checkRuns: [],
+    deployments: new Map(),
     close: () => new Promise((r) => server.close(() => r())),
   };
   const server = http.createServer((req, res) => {
@@ -66,6 +69,18 @@ export async function startFakeGitHub(): Promise<FakeGitHub> {
       const page = Number(url.searchParams.get('page') ?? 1);
       res.writeHead(200, { 'content-type': 'application/json' });
       return void res.end(JSON.stringify(all.slice((page - 1) * per, page * per)));
+    }
+    const dl = /^\/repos\/([^/]+\/[^/]+)\/deployments$/.exec(url.pathname);
+    if (req.method === 'GET' && dl) {
+      const list = fake.deployments.get(`${dl[1]}@${url.searchParams.get('sha')}`) ?? [];
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return void res.end(JSON.stringify(list.map((d) => ({ id: d.id, environment: d.environment }))));
+    }
+    const ds = /^\/repos\/([^/]+\/[^/]+)\/deployments\/(\d+)\/statuses$/.exec(url.pathname);
+    if (req.method === 'GET' && ds) {
+      const d = [...fake.deployments.values()].flat().find((x) => x.id === Number(ds[2]));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return void res.end(JSON.stringify(d ? [{ state: d.state, ...(d.url ? { environment_url: d.url } : {}) }] : []));
     }
     const cr = /^\/repos\/([^/]+\/[^/]+)\/check-runs(?:\/(\d+))?$/.exec(url.pathname);
     if (cr && (req.method === 'POST' || req.method === 'PATCH')) {
