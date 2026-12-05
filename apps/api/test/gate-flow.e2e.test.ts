@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { gateIdle } from '../src/gate.js';
 import { HEAD_SHA, REPO, mkReport, mkTest, prEvent, useGateEnv } from './gate-helpers.js';
 
 const TOKEN = 'w'.repeat(20);
@@ -27,6 +28,7 @@ describe('гейт: сквозной сценарий (фейк GitHub + реа�
     expect(c.commit_sha).toBe(HEAD_SHA);
     const fin = await post(`/v1/worker/runs/${c.run.id}/finish`, { attempt: c.run.attempt, report: mkReport(tests) });
     expect(fin.statusCode).toBe(200);
+    await gateIdle(); // закрытие проверки идёт в фоне
     return c;
   }
   const t = (name: string, v: 'strong' | 'catches_nothing', value: number) => mkTest(name, v, value, 'dashboard.spec.ts');

@@ -6,6 +6,7 @@ import {
   GateTooLargeError,
   GitHubAccessError,
   GitHubPermissionError,
+  GitHubRejectedError,
   type CheckRunParams,
 } from './github/app.js';
 import { resolveEventRepo } from './installations.js';
@@ -70,10 +71,12 @@ export async function onPullRequest(deps: ServerDeps, p: PullRequestEventT, log:
   }
   if (policy === null && policyError === undefined) return res('gate_no_policy');
 
-  const existing = await db.query('SELECT 1 FROM gate_checks WHERE repo_id = $1 AND pr_number = $2 AND head_sha = $3', [repoRes.repoId, p.number, pr.head.sha]);
-  if (existing.rowCount) return res('gate_duplicate');
-
   const ctx: Ctx = { deps, log, p, installationId, repoName, tenantId: repoRes.tenantId, repoId: repoRes.repoId };
+
+  // Дублем считаются только живые (ждёт/в очереди/идёт) и закрытые проверки. superseded/expired для того же sha
+  // (force-push A→B→A, reopened после истечения) получают свежую проверку: см. upsert ниже и в finishAtCreation.
+  const existing = await findCheck(db, ctx.repoId, p.number, pr.head.sha);
+  if (existing && existing.state !== 'superseded' && existing.state !== 'expired') return handleExisting(ctx, existing);
 
   if (policyError !== undefined) {
     return finishAtCreation(ctx, { conclusion: 'neutral', title: 'Некорректный gate в greenproof.yml', summary: `${policyError}\n\nИсправьте блок gate в базовой ветке.` }, {}, 'gate_invalid_policy');
@@ -101,51 +104,106 @@ export async function onPullRequest(deps: ServerDeps, p: PullRequestEventT, log:
     return finishAtCreation(ctx, { conclusion: 'success', title: 'PR не меняет тесты', summary: 'PR не меняет тесты: поломки не запускались.' }, pol, 'gate_no_tests', changed);
   }
 
-  let checkRunId: number;
-  try {
-    checkRunId = await github.createCheckRun(installationId, repoName, {
-      name: CHECK_RUN_NAME,
-      headSha: pr.head.sha,
-      status: 'queued',
-      output: { title: pol.stand === 'deployment' ? 'Ожидание preview-деплоя' : 'В очереди', summary: pol.stand === 'deployment' ? `Ждём успешный деплой коммита ${pr.head.sha.slice(0, 7)} (до ${pol.wait_minutes} мин).` : 'Прогон поставлен в очередь.' },
-    });
-  } catch (e) {
-    if (e instanceof GitHubPermissionError) {
-      log.warn(`гейт ${repoName}#${p.number}: ${e.message}`);
-      return res('gate_permissions_missing');
-    }
-    throw e;
+  // Строка создаётся до check run и постановки прогона: любой сбой дальше (GitHub, БД, очередь) доводится повтором
+  // доставки по этой же строке (handleExisting), а не плодит check runs и не оставляет проверку без прогона.
+  const row = await upsertPending(ctx, changed, pol);
+  if (!row) {
+    const cur = await findCheck(db, ctx.repoId, p.number, pr.head.sha);
+    return cur ? handleExisting(ctx, cur) : res('gate_duplicate');
   }
-  const ins = await db.query<GateCheckRow>(
-    `INSERT INTO gate_checks (tenant_id, repo_id, pr_number, head_sha, base_sha, check_run_id, state, changed_files, private, policy)
-     VALUES ($1, $2, $3, $4, $5, $6, 'waiting_deploy', $7, $8, $9)
-     ON CONFLICT (repo_id, pr_number, head_sha) DO NOTHING
+  return completeCreation(ctx, row);
+}
+
+const rowStatus = (row: GateCheckRow): CheckRunParams => {
+  const pol = row.policy;
+  if (row.state !== 'waiting_deploy') return { status: 'in_progress', output: { title: 'Идёт проверка тестов PR', summary: 'Поломки гоняются только для тестов, которые изменил этот PR.' } };
+  const dep = pol.stand === 'deployment';
+  return {
+    status: 'queued',
+    output: { title: dep ? 'Ожидание preview-деплоя' : 'В очереди', summary: dep ? `Ждём успешный деплой коммита ${row.head_sha.slice(0, 7)} (до ${pol.wait_minutes} мин).` : 'Прогон поставлен в очередь.' },
+  };
+};
+
+/** Исход, при котором повтор бессмыслен (нет прав, коммит исчез): доставка закрывается, а не уходит в retry. */
+function terminalGithubOutcome(e: unknown): string | null {
+  if (e instanceof GitHubPermissionError) return 'gate_permissions_missing';
+  if (e instanceof GitHubRejectedError) return 'gate_check_rejected';
+  return null;
+}
+
+async function findCheck(db: Pool, repoId: string, prNumber: number, headSha: string): Promise<GateCheckRow | undefined> {
+  return (await db.query<GateCheckRow>('SELECT * FROM gate_checks WHERE repo_id = $1 AND pr_number = $2 AND head_sha = $3', [repoId, prNumber, headSha])).rows[0];
+}
+
+/** Вставляет ожидание; для superseded/expired того же sha — сбрасывает строку в свежее ожидание. null — строка живая или закрытая. */
+async function upsertPending(ctx: Ctx, changed: string[], pol: GatePolicy): Promise<GateCheckRow | null> {
+  const { p } = ctx;
+  const r = await ctx.deps.db.query<GateCheckRow>(
+    `INSERT INTO gate_checks (tenant_id, repo_id, pr_number, head_sha, base_sha, state, changed_files, private, policy)
+     VALUES ($1, $2, $3, $4, $5, 'waiting_deploy', $6, $7, $8)
+     ON CONFLICT (repo_id, pr_number, head_sha) DO UPDATE SET
+       base_sha = EXCLUDED.base_sha, state = 'waiting_deploy', check_run_id = NULL, run_id = NULL, conclusion = NULL,
+       changed_files = EXCLUDED.changed_files, private = EXCLUDED.private, policy = EXCLUDED.policy,
+       attempts = 0, created_at = now(), updated_at = now()
+     WHERE gate_checks.state IN ('superseded', 'expired')
      RETURNING *`,
-    [ctx.tenantId, ctx.repoId, p.number, pr.head.sha, pr.base.sha, checkRunId, changed, p.repository.private, JSON.stringify(pol)],
+    [ctx.tenantId, ctx.repoId, p.number, p.pull_request.head.sha, p.pull_request.base.sha, changed, p.repository.private, JSON.stringify(pol)],
   );
-  if (ins.rowCount === 0) {
-    // параллельная доставка успела вставить строку: наш check run лишний, закрываем его, чтобы не висел queued
-    await github
-      .updateCheckRun(installationId, repoName, checkRunId, { status: 'completed', conclusion: 'neutral', output: { title: 'Дубль проверки', summary: 'Для этого коммита проверка уже создана.' } })
-      .catch((e: unknown) => log.warn(`гейт ${repoName}#${p.number}: не удалось закрыть дубль проверки: ${e instanceof Error ? e.message.slice(0, 200) : 'ошибка'}`));
-    return res('gate_duplicate');
+  return r.rows[0] ?? null;
+}
+
+/**
+ * Повтор события для уже существующей строки. Закрытая или ждущая деплой с check run — дубль; недоделанная
+ * (нет check run, либо ждёт, а прогон не поставлен из-за сбоя) — дозавершается по сохранённой политике.
+ */
+async function handleExisting(ctx: Ctx, row: GateCheckRow): Promise<GateResultOutcome> {
+  const live = row.state === 'waiting_deploy' || row.state === 'queued' || row.state === 'running';
+  const incomplete = live && (row.check_run_id === null || (row.state === 'waiting_deploy' && row.policy.stand === 'base_url'));
+  if (!incomplete) return res('gate_duplicate');
+  return completeCreation(ctx, row);
+}
+
+/** Создаёт check run строки (если нет) и ставит прогон, когда стенд известен. Идемпотентно. */
+async function completeCreation(ctx: Ctx, row: GateCheckRow): Promise<GateResultOutcome> {
+  const { deps, log, p, installationId, repoName } = ctx;
+  const github = deps.github!;
+  if (row.check_run_id === null) {
+    let checkRunId: number;
+    try {
+      checkRunId = await github.createCheckRun(installationId, repoName, { name: CHECK_RUN_NAME, headSha: row.head_sha, ...rowStatus(row) });
+    } catch (e) {
+      const outcome = terminalGithubOutcome(e);
+      if (outcome === null) throw e; // строка остаётся без check run: повтор доставки дозавершит
+      log.warn(`гейт ${repoName}#${p.number}: ${(e as Error).message}`);
+      // прогон ещё не поставлен (ждёт): убираем недоделанную строку, чтобы следующее событие начало заново
+      await deps.db.query(`DELETE FROM gate_checks WHERE id = $1 AND check_run_id IS NULL AND state = 'waiting_deploy'`, [row.id]);
+      return res(outcome);
+    }
+    const set = await deps.db.query<GateCheckRow>('UPDATE gate_checks SET check_run_id = $2, updated_at = now() WHERE id = $1 AND check_run_id IS NULL RETURNING *', [row.id, checkRunId]);
+    if (set.rowCount === 0) {
+      // параллельная доставка успела создать свой check run: наш лишний закрываем, чтобы не висел queued
+      await github
+        .updateCheckRun(installationId, repoName, checkRunId, { status: 'completed', conclusion: 'neutral', output: { title: 'Дубль проверки', summary: 'Для этого коммита проверка уже создана.' } })
+        .catch((e: unknown) => log.warn(`гейт ${repoName}#${p.number}: не удалось закрыть дубль проверки: ${e instanceof Error ? e.message.slice(0, 200) : 'ошибка'}`));
+      return res('gate_duplicate');
+    }
+    row = set.rows[0]!;
   }
+  if (row.state !== 'waiting_deploy') return res('gate_duplicate');
+  const pol = row.policy;
   if (pol.stand === 'deployment') {
     // preview мог задеплоиться раньше, чем появилась строка (ветку пушнули до PR, черновик, reopened)
     try {
       const filter = parseEnvironmentFilter(pol.environment);
-      const found = (await github.listSuccessfulDeployments(installationId, repoName, pr.head.sha)).find((d) => filter(d.environment) && /^https?:\/\//i.test(d.url));
-      if (found && (await queueGateRun(deps, ins.rows[0]!, found.url, log))) return res('gate_queued', 202);
+      const found = (await github.listSuccessfulDeployments(installationId, repoName, row.head_sha)).find((d) => filter(d.environment) && /^https?:\/\//i.test(d.url));
+      if (found && (await queueGateRun(deps, row, found.url, log))) return res('gate_queued', 202);
     } catch (e) {
       log.warn(`гейт ${repoName}#${p.number}: не удалось прочитать прежние деплои: ${e instanceof Error ? e.message.slice(0, 200) : 'ошибка'}`);
     }
+    return res('gate_waiting', 202);
   }
-  if (pol.stand === 'base_url') {
-    // стенд — общий base_url репозитория: прогон ставится сразу
-    await queueGateRun(deps, ins.rows[0]!, undefined, log);
-    return res('gate_queued', 202);
-  }
-  return res('gate_waiting', 202);
+  // стенд — общий base_url репозитория: прогон ставится сразу (сбой очереди — исключение: доставка повторится)
+  return (await queueGateRun(deps, row, undefined, log)) ? res('gate_queued', 202) : res('gate_duplicate');
 }
 
 interface Ctx {
@@ -178,16 +236,19 @@ async function finishAtCreation(
   try {
     checkRunId = await deps.github!.createCheckRun(ctx.installationId, ctx.repoName, params);
   } catch (e) {
-    if (e instanceof GitHubPermissionError) {
-      ctx.log.warn(`гейт ${ctx.repoName}#${p.number}: ${e.message}`);
-      return res('gate_permissions_missing');
-    }
-    throw e;
+    const outcome = terminalGithubOutcome(e);
+    if (outcome === null) throw e;
+    ctx.log.warn(`гейт ${ctx.repoName}#${p.number}: ${(e as Error).message}`);
+    return res(outcome);
   }
   await deps.db.query(
     `INSERT INTO gate_checks (tenant_id, repo_id, pr_number, head_sha, base_sha, check_run_id, state, changed_files, private, policy, conclusion)
      VALUES ($1, $2, $3, $4, $5, $6, 'done', $7, $8, $9, $10)
-     ON CONFLICT (repo_id, pr_number, head_sha) DO NOTHING`,
+     ON CONFLICT (repo_id, pr_number, head_sha) DO UPDATE SET
+       base_sha = EXCLUDED.base_sha, check_run_id = EXCLUDED.check_run_id, state = 'done', run_id = NULL,
+       changed_files = EXCLUDED.changed_files, private = EXCLUDED.private, policy = EXCLUDED.policy,
+       conclusion = EXCLUDED.conclusion, attempts = 0, created_at = now(), updated_at = now()
+     WHERE gate_checks.state IN ('superseded', 'expired')`,
     [ctx.tenantId, ctx.repoId, p.number, p.pull_request.head.sha, p.pull_request.base.sha, checkRunId, changed, p.repository.private, JSON.stringify(policy), t.conclusion],
   );
   return res(outcome);
@@ -207,6 +268,7 @@ export interface GateCheckRow {
   private: boolean;
   policy: GatePolicy;
   conclusion: string | null;
+  attempts: number;
   created_at: Date;
 }
 
@@ -259,8 +321,18 @@ export async function queueGateRun(deps: ServerDeps, check: GateCheckRow, baseUr
   } finally {
     client.release();
   }
-  await updateCheck(deps, check, { status: 'in_progress', output: { title: 'Идёт проверка тестов PR', summary: 'Поломки гоняются только для тестов, которые изменил этот PR.' } }, log);
+  await markInProgress(deps, check, log);
   return true;
+}
+
+/**
+ * Check run → `in_progress`, только пока проверка не закрыта: воркер мог успеть завершить прогон (и закрыть check run),
+ * позднее `in_progress` перетёрло бы итог.
+ */
+export async function markInProgress(deps: ServerDeps, check: GateCheckRow, log: Log = console): Promise<void> {
+  const cur = (await deps.db.query<{ state: string; check_run_id: string | null }>('SELECT state, check_run_id FROM gate_checks WHERE id = $1', [check.id])).rows[0];
+  if (!cur || (cur.state !== 'queued' && cur.state !== 'running')) return;
+  await updateCheck(deps, { repo_id: check.repo_id, check_run_id: cur.check_run_id }, { status: 'in_progress', output: { title: 'Идёт проверка тестов PR', summary: 'Поломки гоняются только для тестов, которые изменил этот PR.' } }, log);
 }
 
 export const DeploymentStatusEvent = z.object({
@@ -354,6 +426,11 @@ const FAILURE_HINTS: Record<string, string> = {
   github_access_revoked: 'Доступ приложения greenproof к репозиторию отозван.',
 };
 const TITLE_MAX = 200;
+/** Сбоев закрытия проверки (сеть, лимит) до отказа от повторов. */
+export const MAX_SETTLE_ATTEMPTS = 5;
+
+/** Сбой закрытия, который повтором не лечится. */
+class TerminalSettleError extends Error {}
 
 interface SettleRow extends GateCheckRow {
   run_status: 'done' | 'failed' | 'expired';
@@ -382,11 +459,14 @@ export async function settleGateChecks(deps: ServerDeps, onlyRunId?: string, log
   ).rows;
   let closed = 0;
   for (const c of rows) {
-    const claimed = await db.query(`UPDATE gate_checks SET state = 'done', updated_at = now() WHERE id = $1 AND state IN ('queued', 'running')`, [c.id]);
+    const claimed = await db.query<{ attempts: number }>(
+      `UPDATE gate_checks SET state = 'done', attempts = attempts + 1, updated_at = now() WHERE id = $1 AND state IN ('queued', 'running') RETURNING attempts`,
+      [c.id],
+    );
     if (claimed.rowCount !== 1) continue;
     try {
       const target = await repoTarget(db, c.repo_id);
-      if (!target) throw new Error('репозиторий проверки не привязан к установке');
+      if (!target) throw new TerminalSettleError('репозиторий проверки не привязан к установке (отвязан или удалён)');
       const out = await decide(deps, c, target);
       if (c.check_run_id !== null) {
         await github.updateCheckRun(target.installationId, target.fullName, Number(c.check_run_id), {
@@ -400,14 +480,17 @@ export async function settleGateChecks(deps: ServerDeps, onlyRunId?: string, log
       closed++;
     } catch (e) {
       const msg = e instanceof Error ? e.message.slice(0, 200) : 'ошибка';
-      if (e instanceof GitHubPermissionError) {
-        // права не обновлены: повтор не поможет, проверка остаётся как есть
-        log.warn(`гейт: проверка ${c.id} не обновлена, нет прав приложения (${msg})`);
+      const attempts = claimed.rows[0]!.attempts;
+      // повтор не поможет: нет прав / доступ отозван / коммит или проверка исчезли / репозиторий отвязан → окончательно
+      const terminal = e instanceof TerminalSettleError || e instanceof GitHubPermissionError || e instanceof GitHubAccessError || e instanceof GitHubRejectedError;
+      if (terminal || attempts >= MAX_SETTLE_ATTEMPTS) {
+        await db.query(`UPDATE gate_checks SET conclusion = 'unknown', updated_at = now() WHERE id = $1 AND state = 'done' AND conclusion IS NULL`, [c.id]);
+        log.warn(`гейт: проверка ${c.id} закрыта без обновления check run (${terminal ? 'окончательный сбой' : `${attempts} попыток`}): ${msg}`);
         continue;
       }
-      // остальные сбои (лимит, сеть) — вернуть в работу: следующий проход sweeper повторит
+      // остальные сбои (лимит, сеть) — вернуть в работу: следующий проход sweeper повторит, пока не исчерпан лимит попыток
       await db.query(`UPDATE gate_checks SET state = $2, updated_at = now() WHERE id = $1 AND state = 'done' AND conclusion IS NULL`, [c.id, c.state]);
-      log.warn(`гейт: не удалось закрыть проверку ${c.id}: ${msg}`);
+      log.warn(`гейт: не удалось закрыть проверку ${c.id} (попытка ${attempts} из ${MAX_SETTLE_ATTEMPTS}): ${msg}`);
     }
   }
   return closed;
@@ -441,4 +524,22 @@ async function decide(
     // публичный репозиторий: проверку видят все, а отчёт содержит пути запросов и вывод тестов — ссылки нет
     ...(c.private && publicUrl ? { detailsUrl: `${publicUrl.replace(/\/+$/, '')}/r/${c.run_id}/${c.share_token}` } : {}),
   };
+}
+
+const pendingSettles = new Set<Promise<unknown>>();
+
+/**
+ * Закрывает проверку прогона в фоне: ответ воркеру не ждёт последовательных вызовов GitHub (запрос воркера ограничен по
+ * времени). Сбой пишется в журнал; страховка — sweeper.
+ */
+export function settleInBackground(deps: ServerDeps, runId: string, log: Log): void {
+  const p: Promise<unknown> = settleGateChecks(deps, runId, log)
+    .catch((e: unknown) => log.warn(`гейт: settleGateChecks упал: ${e instanceof Error ? e.message.slice(0, 200) : 'ошибка'}`))
+    .finally(() => pendingSettles.delete(p));
+  pendingSettles.add(p);
+}
+
+/** Дожидается фоновых закрытий (остановка сервера, тесты). */
+export async function gateIdle(): Promise<void> {
+  while (pendingSettles.size > 0) await Promise.all([...pendingSettles]);
 }

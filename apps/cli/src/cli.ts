@@ -157,7 +157,10 @@ async function gitBase(dir: string, ref: string): Promise<{ changed: string[]; s
   };
 }
 
-/** Политика гейта в CLI: из базового коммита, иначе из head, иначе умолчания. */
+/**
+ * Политика гейта в CLI: из базового коммита; конфиг базы без блока gate — умолчания (PR не ослабляет и не включает гейт сам).
+ * Политика head — только когда базового коммита нет вовсе (`--target-files` без `--base-ref`).
+ */
 async function resolveGatePolicy(dir: string, base: { show(path: string, rel?: boolean): Promise<string | null> } | undefined, head: GatePolicy | undefined): Promise<GatePolicy> {
   if (base) {
     for (const f of ['greenproof.yml', 'vgate.yml']) {
@@ -171,6 +174,7 @@ async function resolveGatePolicy(dir: string, base: { show(path: string, rel?: b
       }
       break;
     }
+    return parseGatePolicy('gate: {}\n')!;
   }
   if (head) return head;
   return parseGatePolicy('gate: {}\n')!;

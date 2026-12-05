@@ -1,6 +1,7 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CHECK_RUN_NAME, GateTooLargeError, GitHubPermissionError, createGitHubClient } from '../../src/github/app.js';
+import { createServer } from 'node:http';
+import { CHECK_RUN_NAME, GateTooLargeError, GitHubPermissionError, GitHubRejectedError, createGitHubClient } from '../../src/github/app.js';
 import { startFakeGitHub, type FakeGitHub } from './fake-github.js';
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -47,6 +48,31 @@ describe('check runs', () => {
     const p = mk().createCheckRun(1, 'acme/web', { name: CHECK_RUN_NAME, headSha: 'abc', status: 'queued' });
     await expect(p).rejects.toBeInstanceOf(GitHubPermissionError);
     await expect(p).rejects.toMatchObject({ code: 'gate_permissions_missing' });
+  });
+
+  it('404 на создании проверки — тоже «нет прав» (GitHub скрывает репозиторий без права checks)', async () => {
+    fake.checksStatus = 404;
+    await expect(mk().createCheckRun(1, 'acme/web', { name: CHECK_RUN_NAME, headSha: 'abc', status: 'queued' })).rejects.toBeInstanceOf(GitHubPermissionError);
+  });
+
+  it('422 на создании проверки (коммита нет) — GitHubRejectedError, не повторяемая ошибка', async () => {
+    fake.checksStatus = 422;
+    const p = mk().createCheckRun(1, 'acme/web', { name: CHECK_RUN_NAME, headSha: 'gone', status: 'queued' });
+    await expect(p).rejects.toBeInstanceOf(GitHubRejectedError);
+    await expect(p).rejects.toMatchObject({ code: 'gate_check_rejected' });
+  });
+
+  it('зависший ответ GitHub обрывается по таймауту запроса', async () => {
+    const hang = createServer(() => undefined);
+    await new Promise<void>((r) => hang.listen(0, '127.0.0.1', r));
+    try {
+      const port = (hang.address() as { port: number }).port;
+      const c = createGitHubClient({ appId: '1', privateKeyPem: pem, apiUrl: `http://127.0.0.1:${port}`, now: () => NOW, timeoutMs: 100 });
+      await expect(c.createCheckRun(1, 'acme/web', { name: CHECK_RUN_NAME, headSha: 'abc', status: 'queued' })).rejects.toThrow();
+    } finally {
+      hang.closeAllConnections();
+      hang.close();
+    }
   });
 
   it('updateCheckRun шлёт PATCH с conclusion, output и details_url', async () => {

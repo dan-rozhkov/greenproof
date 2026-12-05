@@ -107,4 +107,13 @@ describe('stand_auth в прокси', () => {
     expect(up.seen[0]![H]).toBe(auth.value);
     expect(third.seen[0]![H]).toBeUndefined();
   });
+
+  it('strip_header на заголовок stand_auth не применяется: заголовок уходит, поломка не засчитана', async () => {
+    const up = await listen((_q, s) => { s.writeHead(200); s.end('ok'); });
+    proxy = await startProxy({ upstream: up.url, caDir: await caDir(), standAuth: auth });
+    proxy.setActive({ id: 'strip-bypass', match: { method: '*', path: '/a' }, action: { strip_header: H.toUpperCase() } } as never);
+    await (await fetch(`http://127.0.0.1:${proxy.port}/a`, { headers: { [H]: 'client-value' } })).text();
+    expect(up.seen[0]![H]).toBe(auth.value);
+    expect(proxy.takeLog()[0]!.corruptedBy).toBeUndefined();
+  });
 });

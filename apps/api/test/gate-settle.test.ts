@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { claim } from '../src/runs.js';
-import { settleGateChecks } from '../src/gate.js';
+import { MAX_SETTLE_ATTEMPTS, gateIdle, markInProgress, settleGateChecks } from '../src/gate.js';
+import { GitHubAccessError, GitHubPermissionError } from '../src/github/app.js';
 import { startSweeper } from '../src/sweeper.js';
 import { BASE_SHA, HEAD_SHA, REPO, mkReport, mkTest, prEvent, useGateEnv } from './gate-helpers.js';
 
@@ -24,8 +25,12 @@ describe('итог прогона → check run', () => {
     const c = (await claim(e.t.pool, { leaseSec: 60 }))!;
     return c;
   }
-  const finishWith = (c: { run: { id: string }; attempt: number }, body: Record<string, unknown>) =>
-    e.server().inject({ method: 'POST', url: `/v1/worker/runs/${c.run.id}/finish`, headers: { authorization: `Bearer ${TOKEN}` }, payload: { attempt: c.attempt, ...body } });
+  // закрытие проверки идёт в фоне (ответ воркеру его не ждёт): дожидаемся его перед проверкой check run
+  const finishWith = async (c: { run: { id: string }; attempt: number }, body: Record<string, unknown>) => {
+    const r = await e.server().inject({ method: 'POST', url: `/v1/worker/runs/${c.run.id}/finish`, headers: { authorization: `Bearer ${TOKEN}` }, payload: { attempt: c.attempt, ...body } });
+    await gateIdle();
+    return r;
+  };
   const cr = () => e.gh.checkRuns[0]!;
 
   it('новый catches_nothing → completed/failure, в summary тест и вердикт', async () => {
@@ -132,5 +137,72 @@ describe('итог прогона → check run', () => {
     fail = false;
     expect(await settleGateChecks({ db: e.t.pool, config: e.config, github: e.gh })).toBe(1);
     expect(cr().current.conclusion).toBe('success');
+  });
+
+  it('ответ воркеру не ждёт GitHub: finish отвечает, пока обновление check run ещё висит', async () => {
+    const c = await start();
+    const orig = e.gh.updateCheckRun.bind(e.gh);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    e.gh.updateCheckRun = async (...a) => { await gate; return orig(...a); };
+    const r = await e.server().inject({ method: 'POST', url: `/v1/worker/runs/${c.run.id}/finish`, headers: { authorization: `Bearer ${TOKEN}` }, payload: { attempt: c.attempt, report: mkReport([mkTest('a', 'strong', 1)]) } });
+    expect(r.statusCode).toBe(200);
+    expect(cr().current.status).toBe('in_progress');
+    release();
+    await gateIdle();
+    expect(cr().current).toMatchObject({ status: 'completed', conclusion: 'success' });
+  });
+
+  describe('окончательные сбои закрытия не повторяются бесконечно', () => {
+    const warns: string[] = [];
+    const log = { warn: (m: string) => void warns.push(m) };
+    const settle = () => settleGateChecks({ db: e.t.pool, config: e.config, github: e.gh }, undefined, log);
+
+    it('репозиторий отвязан от установки → state done, conclusion unknown, повтора нет', async () => {
+      const c = await start();
+      await e.t.pool.query('UPDATE repos SET installation_id = NULL');
+      await finishWith(c, { report: mkReport([mkTest('a', 'strong', 1)]) });
+      expect((await e.checks())[0]).toMatchObject({ state: 'done', conclusion: 'unknown' });
+      const n = cr().history.length;
+      expect(await settle()).toBe(0);
+      expect(cr().history).toHaveLength(n);
+    });
+
+    it('доступ отозван (GitHubAccessError) и нет прав (404 → GitHubPermissionError) — терминально', async () => {
+      for (const err of [GitHubAccessError.revoked('acme/web'), new GitHubPermissionError('обновления проверки')]) {
+        await e.t.pool.query('DELETE FROM gate_checks; DELETE FROM runs');
+        e.gh.checkRuns.length = 0;
+        const c = await start();
+        const orig = e.gh.updateCheckRun.bind(e.gh);
+        let calls = 0;
+        e.gh.updateCheckRun = async (...a) => { if (a[3].status === 'completed') { calls++; throw err; } return orig(...a); };
+        await finishWith(c, { report: mkReport([mkTest('a', 'strong', 1)]) });
+        expect((await e.checks())[0]).toMatchObject({ state: 'done', conclusion: 'unknown' });
+        await settle();
+        expect(calls).toBe(1);
+        e.gh.updateCheckRun = orig;
+      }
+    });
+
+    it(`прочие сбои — до ${MAX_SETTLE_ATTEMPTS} попыток, затем окончательно`, async () => {
+      const c = await start();
+      const orig = e.gh.updateCheckRun.bind(e.gh);
+      let calls = 0;
+      e.gh.updateCheckRun = async (...a) => { if (a[3].status === 'completed') { calls++; throw new Error('сеть'); } return orig(...a); };
+      await finishWith(c, { report: mkReport([mkTest('a', 'strong', 1)]) });
+      for (let i = 1; i < MAX_SETTLE_ATTEMPTS + 3; i++) await settle();
+      expect(calls).toBe(MAX_SETTLE_ATTEMPTS);
+      expect((await e.checks())[0]).toMatchObject({ state: 'done', conclusion: 'unknown', attempts: MAX_SETTLE_ATTEMPTS });
+    });
+  });
+
+  it('поздний in_progress не перетирает закрытую проверку', async () => {
+    const c = await start();
+    await finishWith(c, { report: mkReport([mkTest('a', 'strong', 1)]) });
+    expect(cr().current.status).toBe('completed');
+    const row = (await e.checks())[0] as never;
+    await markInProgress({ db: e.t.pool, config: e.config, github: e.gh }, row);
+    expect(cr().current).toMatchObject({ status: 'completed', conclusion: 'success' });
+    expect(cr().history.map((h) => h.status)).toEqual(['queued', 'in_progress', 'completed']);
   });
 });

@@ -144,7 +144,9 @@ export async function startProxy(opts: {
         result.headers = headers;
       }
 
-      const effective = rule && stripName && !stripped ? null : rule; // ничего не удалили: поломка не сработала
+      // ничего не удалили (или удалённый заголовок stand_auth тут же добавлен заново): поломка не сработала
+      const standAuthRestored = addStandAuth && stripName === opts.standAuth!.header.toLowerCase();
+      const effective = rule && stripName && (!stripped || standAuthRestored) ? null : rule;
       inflight.set(req.id, { method: req.method, entryHost, path, rule: effective, thirdParty });
 
       if (rule) {

@@ -91,6 +91,19 @@ describe('stand_auth без --gate (так запускает воркер)', ()
 });
 
 describe('greenproof run --gate', () => {
+  it('в базе конфиг без gate, PR добавляет gate в head: политика умолчаний, stand_auth из head не читается', { timeout: 300_000 }, async () => {
+    const dir = await repo(
+      async (d) => {
+        await writeFile(join(d, 'greenproof.yml'), CONFIG('gate:\n  stand_auth: { header: x-bypass, secret: bypass }\n'));
+        await writeFile(join(d, 'tests/new.test.mjs'), HEAD + STRONG('plan is pro'));
+      },
+      '',
+    );
+    const r = await gate(dir, [], { GREENPROOF_SECRET_BYPASS: '' });
+    expect(r.code, r.stderr).toBe(0);
+    expect(r.stderr).not.toContain('Не задан секрет');
+  });
+
   it('новый тест, который ничего не ловит → код 5, в stdout имя теста и «ничего не ловит»', { timeout: 300_000 }, async () => {
     const dir = await repo(async (d) => writeFile(join(d, 'tests/new.test.mjs'), HEAD + WEAK('url only')));
     const r = await gate(dir);

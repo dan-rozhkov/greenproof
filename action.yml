@@ -130,6 +130,9 @@ runs:
           args+=(--gate --base-ref "${ref}")
         fi
         # pipefail: код выхода CLI сохраняется, несмотря на tee. Ссылку печатает и сам CLI.
-        "${GP_NODE_BIN}/node" "${GITHUB_ACTION_PATH}/apps/cli/bin/greenproof.js" "${args[@]}" 2>&1 | tee "${log}"
+        # код выхода сохраняем (5 — гейт не пускает), но сначала пишем outputs: иначе set -e оборвёт шаг до report-url
+        rc=0
+        "${GP_NODE_BIN}/node" "${GITHUB_ACTION_PATH}/apps/cli/bin/greenproof.js" "${args[@]}" 2>&1 | tee "${log}" || rc=$?
         url="$(sed -n 's/^Ссылка на отчёт: //p' "${log}" | tail -n 1)"
         if [ -n "${url}" ]; then echo "report-url=${url}" >> "${GITHUB_OUTPUT}"; fi
+        exit "${rc}"

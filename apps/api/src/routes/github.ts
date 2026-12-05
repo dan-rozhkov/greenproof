@@ -49,11 +49,12 @@ interface Result { status: number; outcome: string }
 interface Log { warn(msg: string): void }
 const ok = (outcome: string, status = 200): Result => ({ status, outcome });
 
+/** Блок gate есть и валиден. Ошибка разбора — не «гейт включён»: push идёт обычным прогоном (PR создаст neutral с ошибкой). */
 function hasGatePolicy(config: string): boolean {
   try {
     return parseGatePolicy(config) !== null;
   } catch {
-    return true; // блок есть, но невалиден: гейт всё равно «включён», он создаст neutral
+    return false;
   }
 }
 
@@ -282,9 +283,17 @@ async function onPush(deps: ServerDeps, delivery: string, p: z.infer<typeof Push
     throw e; // лимит, настройка приложения, сеть: runDelivery запишет retry
   }
   if (config === null) return ok('no_config', 202);
-  // Гейт включён (блок gate в конфиге коммита): коммиты PR проверяет гейт, push-прогоны — только для ветки по умолчанию
-  if (p.repository.default_branch !== undefined && p.ref !== `refs/heads/${p.repository.default_branch}` && hasGatePolicy(config)) {
-    return ok('gate_pr_only');
+  // Гейт включён (блок gate в конфиге ветки по умолчанию): коммиты PR проверяет гейт, push-прогоны — только для ветки
+  // по умолчанию. Решение по ветке по умолчанию, не по пушнутому коммиту: ветка не может сама отключить гейт для себя.
+  if (p.repository.default_branch !== undefined && p.ref !== `refs/heads/${p.repository.default_branch}`) {
+    let defaultConfig: string | null;
+    try {
+      defaultConfig = await readConfig(deps, p.installation.id, p.repository.full_name, p.repository.default_branch);
+    } catch (e) {
+      if (e instanceof GitHubAccessError) return ok('access_revoked');
+      throw e;
+    }
+    if (defaultConfig !== null && hasGatePolicy(defaultConfig)) return ok('gate_pr_only');
   }
   const run = await enqueue(db, { tenantId: inst.tenant_id, repoId: repo.id, commitSha: p.after, ref: p.ref, deliveryId: delivery });
   return run ? ok('enqueued', 202) : ok('duplicate');

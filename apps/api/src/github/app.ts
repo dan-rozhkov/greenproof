@@ -30,6 +30,15 @@ export class GitHubPermissionError extends Error {
   }
 }
 
+/** GitHub отклонил запрос (422): например, коммит check run уже не существует. Повтор не поможет. */
+export class GitHubRejectedError extends Error {
+  code = 'gate_check_rejected' as const;
+  constructor(what: string) {
+    super(`GitHub отклонил запрос (${what}): коммит или проверка больше не существуют`);
+    this.name = 'GitHubRejectedError';
+  }
+}
+
 /** GitHub отдаёт не больше 3000 файлов PR и не сообщает о превышении. */
 export class GateTooLargeError extends Error {
   code = 'gate_too_large' as const;
@@ -90,6 +99,8 @@ export interface GitHubClientOptions {
   privateKeyPem: string;
   apiUrl: string;
   now?: () => number;
+  /** Таймаут одного запроса к GitHub, мс (по умолчанию 30 с): зависший сокет не должен держать webhook и sweeper. */
+  timeoutMs?: number;
 }
 
 const b64url = (v: string | Buffer) => Buffer.from(v).toString('base64url');
@@ -120,6 +131,7 @@ type Token = { token: string; expiresAt: string };
 
 export function createGitHubClient(opts: GitHubClientOptions): GitHubClient & { appJwt(): string } {
   const now = opts.now ?? Date.now;
+  const timeoutMs = opts.timeoutMs ?? 30_000;
   const pem = normalizePem(opts.privateKeyPem);
   const api = opts.apiUrl.replace(/\/+$/, '');
   const cache = new Map<number, Token>();
@@ -142,6 +154,7 @@ export function createGitHubClient(opts: GitHubClientOptions): GitHubClient & { 
         'user-agent': 'greenproof',
         'x-github-api-version': '2022-11-28',
       },
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const limited = await rateLimitOf(res);
     if (limited) throw limited;
@@ -193,6 +206,7 @@ export function createGitHubClient(opts: GitHubClientOptions): GitHubClient & { 
         ...(init.body !== undefined ? { 'content-type': 'application/json' } : {}),
       },
       ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const limited = await rateLimitOf(res);
     if (limited) throw limited;
@@ -208,11 +222,16 @@ export function createGitHubClient(opts: GitHubClientOptions): GitHubClient & { 
 
   const JSON_ACCEPT = 'application/vnd.github+json';
 
-  /** 403/404 «нет прав» на запись/чтение для гейта → GitHubPermissionError; прочие не-2xx — обычная ошибка. */
+  /**
+   * Для эндпоинтов гейта (файлы PR, деплои, check runs): 401/403/404 — «нет прав» → GitHubPermissionError
+   * (GitHub отдаёт 404 вместо 403, если у приложения нет нужного права на репозиторий); 422 → GitHubRejectedError
+   * (коммит исчез); прочие не-2xx — обычная (повторяемая) ошибка.
+   */
   async function checked(res: Response, what: string): Promise<Response> {
     if (res.ok) return res;
     await drain(res);
-    if (res.status === 403 || res.status === 401) throw new GitHubPermissionError(what);
+    if (res.status === 403 || res.status === 401 || res.status === 404) throw new GitHubPermissionError(what);
+    if (res.status === 422) throw new GitHubRejectedError(what);
     throw new Error(`GitHub: ${what} завершилось со статусом ${res.status}`);
   }
 

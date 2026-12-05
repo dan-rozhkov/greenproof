@@ -92,7 +92,7 @@ describe('шаг run: аргументы гейта', () => {
     script = action.runs.steps.find((s) => s.id === 'run')!.run!;
     tmp = await mkdtemp(join(tmpdir(), 'gp-action-args-'));
     await mkdir(join(tmp, 'apps/cli/bin'), { recursive: true });
-    await writeFile(join(tmp, 'apps/cli/bin/greenproof.js'), 'console.log(JSON.stringify(process.argv.slice(2)));\n');
+    await writeFile(join(tmp, 'apps/cli/bin/greenproof.js'), 'console.log(JSON.stringify(process.argv.slice(2)));\nif (process.env.FAKE_URL) console.log(`Ссылка на отчёт: ${process.env.FAKE_URL}`);\nprocess.exit(Number(process.env.FAKE_RC ?? 0));\n');
     await writeFile(join(tmp, 'out'), '');
   });
   afterAll(async () => { await rm(tmp, { recursive: true, force: true }); });
@@ -118,6 +118,13 @@ describe('шаг run: аргументы гейта', () => {
     const r = await exec({ gate: 'true' });
     expect(r.code).toBe(2);
     expect(r.stdout).toContain('::error::');
+  });
+
+  it('код 5 (гейт не пускает): report-url записан в GITHUB_OUTPUT, шаг завершается с кодом 5', async () => {
+    await writeFile(join(tmp, 'out'), '');
+    const r = await exec({ gate: 'true' }, { GITHUB_BASE_REF: 'main', FAKE_RC: '5', FAKE_URL: 'http://gp/r/1/tok' });
+    expect(r.code).toBe(5);
+    expect(await readFile(join(tmp, 'out'), 'utf8')).toContain('report-url=http://gp/r/1/tok');
   });
 
   it('gate: true и в run: нет интерполяции входов', () => {

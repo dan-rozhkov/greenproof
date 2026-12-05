@@ -55,4 +55,18 @@ describe('isNewTest', () => {
   it('нет файла в базе — новый', () => expect(isNewTest('f.spec.ts › t1', null)).toBe(true));
   it('заголовок есть в базе — старый', () => expect(isNewTest('f.spec.ts › t1', "test('t1', () => {})")).toBe(false));
   it('заголовка нет в базе — новый', () => expect(isNewTest('f.spec.ts › t2', "test('t1', () => {})")).toBe(true));
+  it('«renders» не совпадает с «renders header» (подстрока литерала)', () => {
+    expect(isNewTest('f.spec.ts › renders', "test('renders header', () => {})")).toBe(true);
+    expect(isNewTest('f.spec.ts › renders', 'test("renders", () => {})')).toBe(false);
+    expect(isNewTest('f.spec.ts › renders', 'it(`renders`, () => {})')).toBe(false);
+  });
+  it('экранированные кавычки в литерале', () => {
+    expect(isNewTest("f.spec.ts › it's ok", "test('it\\'s ok', () => {})")).toBe(false);
+    expect(isNewTest("f.spec.ts › it's ok", 'test("it\'s ok", () => {})')).toBe(false);
+    expect(isNewTest('f.spec.ts › say "hi"', "test('say \"hi\"', () => {})")).toBe(false);
+  });
+  it('функции pytest/Go — целое слово', () => {
+    expect(isNewTest('test_login', 'def test_login():\n  pass')).toBe(false);
+    expect(isNewTest('test_login', 'def test_login_admin():\n  pass')).toBe(true);
+  });
 });

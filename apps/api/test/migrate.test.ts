@@ -13,7 +13,7 @@ describe('migrate', () => {
     const second = await migrate(t.pool);
     expect(second).toEqual([]);
     const rec = await t.pool.query('SELECT name FROM schema_migrations');
-    expect(rec.rows.map((r) => r.name).sort()).toEqual(['001_init.sql', '002_gate.sql']);
+    expect(rec.rows.map((r) => r.name).sort()).toEqual(['001_init.sql', '002_gate.sql', '003_gate_attempts.sql']);
   });
 
   it('создаёт все таблицы схемы', async () => {
@@ -29,7 +29,7 @@ describe('migrate', () => {
     try {
       await Promise.all([migrate(t2.pool), migrate(t2.pool)]);
       const r = await t2.pool.query('SELECT count(*)::int AS n FROM schema_migrations');
-      expect(r.rows[0].n).toBe(2);
+      expect(r.rows[0].n).toBe(3);
     } finally { await t2.drop(); }
   });
 });
