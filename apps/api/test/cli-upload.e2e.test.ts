@@ -1,7 +1,8 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createServer as createHttp } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -62,7 +63,7 @@ describe('greenproof run --upload', () => {
       GREENPROOF_API_URL: apiUrl, GREENPROOF_TOKEN: token, GITHUB_REPOSITORY: 'Acme/Web', GITHUB_SHA: 'deadbeef', GITHUB_REF: 'refs/heads/main',
     });
     expect(r.code, r.stderr).toBe(0);
-    const m = /Отчёт: (http:\/\/\S+\/r\/\S+)/.exec(r.stdout);
+    const m = /Ссылка на отчёт: (http:\/\/\S+\/r\/\S+)/.exec(r.stdout);
     expect(m, r.stdout).not.toBeNull();
     const page = await fetch(m![1]!);
     expect(page.status).toBe(200);
@@ -88,5 +89,48 @@ describe('greenproof run --upload', () => {
     const r = await run(['run', suite, '--base-url', app.url, '--out', join(tmp, 'out-noenv'), '--upload'], { GREENPROOF_API_URL: '', GREENPROOF_TOKEN: '' });
     expect(r.code).toBe(2);
     expect(r.stderr).toContain('GREENPROOF_API_URL');
+  });
+
+  it('обрыв ответа после заголовков: код 3, а не внутренняя ошибка', { timeout: 300_000 }, async () => {
+    const srv = createHttp((_q, res) => {
+      res.writeHead(201, { 'content-type': 'application/json', 'content-length': '500' });
+      res.flushHeaders();
+      res.write('{"ur');
+      setTimeout(() => res.destroy(), 50);
+    });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      const r = await run(['run', suite, '--base-url', app.url, '--catalog', catalog, '--out', join(tmp, 'out-cut'), '--upload'], {
+        GREENPROOF_API_URL: `http://127.0.0.1:${(srv.address() as { port: number }).port}`, GREENPROOF_TOKEN: token,
+      });
+      expect(r.code, r.stderr).toBe(3);
+      expect(r.stderr).toContain('Не удалось загрузить отчёт');
+      expect(r.stderr).not.toContain('Внутренняя ошибка');
+    } finally {
+      srv.closeAllConnections();
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  it('SIGINT во время загрузки: код 130, ссылка не печатается', { timeout: 300_000 }, async () => {
+    let gotRequest!: () => void;
+    const seen = new Promise<void>((r) => { gotRequest = r; });
+    const srv = createHttp(() => gotRequest()); // не отвечает
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      const child = spawn('node', [cli, 'run', suite, '--base-url', app.url, '--catalog', catalog, '--out', join(tmp, 'out-int'), '--upload'], {
+        env: { ...process.env, GREENPROOF_API_URL: `http://127.0.0.1:${(srv.address() as { port: number }).port}`, GREENPROOF_TOKEN: token },
+      });
+      let stdout = '';
+      child.stdout.on('data', (d) => { stdout += d; });
+      const exit = new Promise<number | null>((r) => child.on('exit', (c) => r(c)));
+      await seen;
+      child.kill('SIGINT');
+      expect(await exit).toBe(130);
+      expect(stdout).not.toContain('Ссылка на отчёт');
+    } finally {
+      srv.closeAllConnections();
+      await new Promise((r) => srv.close(r));
+    }
   });
 });

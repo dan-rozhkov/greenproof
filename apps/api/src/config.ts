@@ -13,7 +13,8 @@ const Env = z.object({
   GITHUB_WEBHOOK_SECRET: z.string().optional(),
   GITHUB_API_URL: z.string().url().default('https://api.github.com'),
   GREENPROOF_RETENTION_DAYS: z.coerce.number().int().positive().default(30),
-});
+  NODE_ENV: z.string().optional(),
+}).refine((e) => e.NODE_ENV !== 'production' || e.PUBLIC_URL !== undefined, { path: ['PUBLIC_URL'], message: 'обязателен при NODE_ENV=production (ссылки на отчёты строятся от него)' });
 
 export interface ServiceConfig {
   databaseUrl: string;

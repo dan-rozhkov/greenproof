@@ -92,3 +92,11 @@ describe('правки по ревью Task 2', () => {
     expect((await del('k')).statusCode).toBe(404);
   });
 });
+
+describe('PUBLIC_URL в production', () => {
+  it('обязателен при NODE_ENV=production, иначе допускается без него', () => {
+    expect(() => loadConfig({ DATABASE_URL: 'x', NODE_ENV: 'production' })).toThrow(/PUBLIC_URL/);
+    expect(loadConfig({ DATABASE_URL: 'x', NODE_ENV: 'production', PUBLIC_URL: 'https://gp.example.com' }).publicUrl).toBe('https://gp.example.com');
+    expect(loadConfig({ DATABASE_URL: 'x' }).publicUrl).toBeUndefined();
+  });
+});

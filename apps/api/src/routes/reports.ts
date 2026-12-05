@@ -17,6 +17,18 @@ const Meta = z.object({
   ref: z.string().max(512).refine(noNul, 'нулевой символ недопустим').optional(),
 });
 
+/** jsonb не принимает U+0000 и одиночные суррогаты (22P05): заменяем на U+FFFD во всех строках и ключах. */
+export function sanitizeForJsonb<T>(value: T): T {
+  const str = (x: string) => x.replace(/\u0000|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+  const walk = (v: unknown): unknown => {
+    if (typeof v === 'string') return str(v);
+    if (Array.isArray(v)) return v.map(walk);
+    if (v !== null && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [str(k), walk(x)]));
+    return v;
+  };
+  return walk(value) as T;
+}
+
 const notFound = { error: 'not_found', message: 'Не найдено' };
 const issues = (e: z.ZodError, prefix = '') => e.issues.map((i) => `${prefix}${i.path.join('.') || '(root)'}: ${i.message}`);
 
@@ -60,7 +72,7 @@ export function registerReportRoutes(app: FastifyInstance, deps: ServerDeps): vo
     const ins = await db.query<{ id: string }>(
       `INSERT INTO runs (tenant_id, repo_id, repo_name, source, commit_sha, ref, status, share_token, report, finished_at)
        VALUES ($1, $2, $3, 'agent', $4, $5, 'done', $6, $7, now()) RETURNING id`,
-      [request.tenantId, repoId, repoName, meta.data.commitSha ?? null, meta.data.ref ?? null, shareToken, JSON.stringify(parsed.data)],
+      [request.tenantId, repoId, repoName, meta.data.commitSha ?? null, meta.data.ref ?? null, shareToken, JSON.stringify(sanitizeForJsonb(parsed.data))],
     );
     const runId = ins.rows[0]!.id;
     return reply.code(201).send({ runId, url: shareUrl(baseUrl(request, config.publicUrl), runId, shareToken) });
@@ -68,14 +80,14 @@ export function registerReportRoutes(app: FastifyInstance, deps: ServerDeps): vo
 
   interface RunInfo {
     id: string; status: string; source: string; repo_name: string | null; commit_sha: string | null; ref: string | null;
-    error_code: string | null; error_message: string | null; share_token: string; created_at: Date; finished_at: Date | null;
+    error_code: string | null; error_message: string | null; share_token: string; created_at: Date; finished_at: Date | null; has_report: boolean;
   }
 
   app.get<{ Params: { id: string } }>('/v1/runs/:id', { onRequest: app.requireToken }, async (request, reply) => {
     const { id } = request.params;
     if (!UUID.test(id)) return reply.code(404).send(notFound);
     const r = await db.query<RunInfo>(
-      `SELECT id, status, source, repo_name, commit_sha, ref, error_code, error_message, share_token, created_at, finished_at
+      `SELECT id, status, source, repo_name, commit_sha, ref, error_code, error_message, share_token, created_at, finished_at, report IS NOT NULL AS has_report
        FROM runs WHERE id = $1 AND tenant_id = $2`,
       [id, request.tenantId],
     );
@@ -92,7 +104,7 @@ export function registerReportRoutes(app: FastifyInstance, deps: ServerDeps): vo
       errorMessage: row.error_message,
       createdAt: row.created_at,
       finishedAt: row.finished_at,
-      url: shareUrl(baseUrl(request, config.publicUrl), row.id, row.share_token),
+      url: row.status === 'done' && row.has_report ? shareUrl(baseUrl(request, config.publicUrl), row.id, row.share_token) : null,
     };
   });
 

@@ -26,7 +26,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.setErrorHandler((err: Error & { statusCode?: number }, request, reply) => {
     // Postgres: 22P05 (непереводимый символ), 22021 (неверная кодировка) — ошибка входных данных, не сервиса.
     const pgCode = (err as { code?: string }).code;
-    if (pgCode === '22P05' || pgCode === '22021') return reply.code(400).send({ error: 'invalid_settings', message: 'Недопустимые символы во входных данных' });
+    if (pgCode === '22P05' || pgCode === '22021') return reply.code(400).send({ error: 'invalid_input', message: 'Недопустимые символы во входных данных' });
     const status = err.statusCode ?? 500;
     if (status === 413) return reply.code(413).send({ error: 'payload_too_large', message: 'Тело запроса больше 20 МБ' });
     if (status >= 500) {

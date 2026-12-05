@@ -122,4 +122,27 @@ describe('модель B: загрузка отчёта', () => {
     }
     expect((await s.inject({ method: 'GET', url: '/v1/runs/nope', headers: auth(tokA) })).statusCode).toBe(404);
   });
+
+  it('NUL и одиночные суррогаты в строках отчёта: 201, в БД U+FFFD', async () => {
+    const attempt = { testId: 't', corruptionId: 'c', status: 'caught', durationMs: 1, evidence: { requests: [], output: 'a\u0000b\ud800c' } };
+    const r = await server().inject({ method: 'POST', url: '/v1/reports', headers: { ...auth(tokA), 'content-type': 'application/json' }, payload: JSON.stringify({ report: { ...REPORT, attempts: [attempt] } }) });
+    expect(r.statusCode).toBe(201);
+    const out = (await t.pool.query(`SELECT report->'attempts'->0->'evidence'->>'output' AS o FROM runs WHERE id=$1`, [r.json().runId])).rows[0].o;
+    expect(out).toBe('a\ufffdb\ufffdc');
+  });
+
+  it('GET /v1/runs/:id: url только у завершённого прогона с отчётом', async () => {
+    const id = (await t.pool.query(`INSERT INTO runs (tenant_id, source, status, share_token) VALUES ($1, 'hosted', 'queued', 'tok') RETURNING id`, [tenantA])).rows[0].id;
+    const r = await server().inject({ method: 'GET', url: `/v1/runs/${id}`, headers: auth(tokA) });
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toMatchObject({ status: 'queued', url: null });
+  });
+
+  it('pg-ошибка кодировки: общий код invalid_input', async () => {
+    const s = server();
+    s.get('/boom', async () => { throw Object.assign(new Error('x'), { code: '22P05' }); });
+    const r = await s.inject({ method: 'GET', url: '/boom' });
+    expect(r.statusCode).toBe(400);
+    expect(r.json().error).toBe('invalid_input');
+  });
 });

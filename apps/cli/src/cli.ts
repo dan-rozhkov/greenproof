@@ -50,21 +50,23 @@ function uploadEnv(): UploadEnv {
   return env;
 }
 
-async function uploadReport(env: UploadEnv, report: Report): Promise<string> {
+async function uploadReport(env: UploadEnv, report: Report, signal: AbortSignal): Promise<string> {
   const { apiUrl, token, ...meta } = env;
   let res: Response;
+  let text: string;
   try {
     res = await fetch(`${apiUrl}/v1/reports`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
       body: JSON.stringify({ report, ...meta }),
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
     });
+    text = await res.text();
   } catch (e) {
+    if (signal.aborted) throw e;
     const cause = (e as { cause?: { code?: string; message?: string } }).cause;
     throw new UploadError(`Не удалось загрузить отчёт: ${apiUrl} недоступен (${cause?.code ?? cause?.message ?? (e as Error).message})`);
   }
-  const text = await res.text();
   let data: { url?: unknown; message?: unknown } = {};
   try { data = JSON.parse(text) as typeof data; } catch { /* не JSON */ }
   if (res.status !== 201 || typeof data.url !== 'string') {
@@ -228,9 +230,9 @@ program
       const out = await writeReport(resolve(o.out), report);
       console.log(o.json ? JSON.stringify(report, null, 2) : summary(report, out.html));
       if (upload && !killedBy) {
-        const url = await uploadReport(upload, report);
+        const url = await uploadReport(upload, report, ac.signal);
         // с --json stdout остаётся чистым JSON
-        (o.json ? console.error : console.log)(`Отчёт: ${url}`);
+        (o.json ? console.error : console.log)(`Ссылка на отчёт: ${url}`);
       }
     } catch (e) {
       if (!killedBy) throw e;
