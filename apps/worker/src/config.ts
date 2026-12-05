@@ -1,7 +1,9 @@
+import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { parseAllowPrivate } from './egress/config.js';
 
+/** GREENPROOF_WORKER_ID должен быть уникален на процесс: по нему cleanupOrphans убирает остатки. */
 export interface WorkerConfig {
   /** Адрес API (GREENPROOF_API_URL). */
   apiUrl: string;
@@ -48,7 +50,7 @@ export function loadWorkerConfig(env: Record<string, string | undefined> = proce
   const cfg: WorkerConfig = {
     apiUrl: apiUrl.replace(/\/+$/, ''),
     workerToken,
-    workerId: env.GREENPROOF_WORKER_ID?.trim() || hostname(),
+    workerId: env.GREENPROOF_WORKER_ID?.trim() || `${hostname()}-${process.pid}-${randomBytes(2).toString('hex')}`,
     runnerImage: env.GREENPROOF_RUNNER_IMAGE?.trim() || 'greenproof-runner:dev',
     egressImage: env.GREENPROOF_EGRESS_IMAGE?.trim() || 'greenproof-egress:dev',
     buildContext: env.GREENPROOF_BUILD_CONTEXT?.trim() || fileURLToPath(new URL('../../..', import.meta.url)),

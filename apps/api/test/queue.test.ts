@@ -215,6 +215,14 @@ describe('очередь прогонов', () => {
       expect((await q('SELECT status FROM runs WHERE id=$1', [r.id]))[0].status).toBe('done');
     });
 
+    it('finish с отчётом сохраняет log', async () => {
+      const app = server();
+      const r = await mk();
+      await post(app, '/v1/worker/claim', {});
+      expect((await post(app, `/v1/worker/runs/${r.id}/finish`, { attempt: 1, report: REPORT, log: 'строка журнала' })).statusCode).toBe(200);
+      expect((await q('SELECT status, log FROM runs WHERE id=$1', [r.id]))[0]).toEqual({ status: 'done', log: 'строка журнала' });
+    });
+
     it('heartbeat/finish без attempt — 400, с чужим attempt — 409', async () => {
       const app = server();
       const r = await mk();
@@ -252,6 +260,16 @@ describe('очередь прогонов', () => {
         await post(app, `/v1/worker/runs/${r.id}/finish`, { attempt: 1, report: REPORT });
         expect((await post(app, `/v1/worker/runs/${r.id}/token`, { attempt: 1 })).statusCode).toBe(409);
         expect(calls).toEqual([]);
+      });
+
+      it('репозиторий удалён — 422 repo_missing (не 409)', async () => {
+        const app = ghServer(okGh([]));
+        const r = await mk();
+        await post(app, '/v1/worker/claim', {});
+        await q('UPDATE repos SET installation_id = NULL WHERE id = $1', [repo]);
+        const res = await post(app, `/v1/worker/runs/${r.id}/token`, { attempt: 1 });
+        expect(res.statusCode).toBe(422);
+        expect(res.json().error).toBe('repo_missing');
       });
 
       it('GitHubAccessError — 403 с кодом github_access_revoked и текстом; без GitHub-клиента — 503', async () => {

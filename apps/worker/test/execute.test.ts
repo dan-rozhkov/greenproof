@@ -50,6 +50,15 @@ describe('executeRun (без docker)', () => {
     expect(JSON.stringify(f.finishes)).not.toContain('ghs_SECRETTOKEN');
   });
 
+  it('нет коммита и repo_missing от API — понятные коды', async () => {
+    const a = fakeApi();
+    await executeRun(claim({ commit_sha: null }), { api: a.api, config: cfg });
+    expect(a.finishes[0]).toMatchObject({ error: { code: 'commit_missing' } });
+    const b = fakeApi({ installationToken: async () => { throw new WorkerApiError(422, 'repo_missing', 'Репозиторий удалён'); } });
+    await executeRun(claim(), { api: b.api, config: cfg });
+    expect(b.finishes[0]).toMatchObject({ error: { code: 'repo_missing', message: 'Репозиторий удалён' } });
+  });
+
   it('недопустимое имя переменной и запрещённый egress.allow', async () => {
     const a = fakeApi();
     await executeRun(claim({ variables: { 'BAD NAME': '1' } }), { api: a.api, config: cfg });

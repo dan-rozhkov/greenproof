@@ -50,11 +50,17 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
   const mask = (t: string) => maskAll(t, maskList);
   const wlog = (line: string) => deps.log?.(mask(`[${runId}] ${line}`));
 
-  let runLog = '';
+  // Журнал копится сырым и маскируется целиком при выдаче: секрет, разорванный границей чанков stderr, не проскочит.
+  let rawLog = '';
   const append = (text: string) => {
-    runLog += mask(text);
-    if (runLog.length > LOG_LIMIT) runLog = `…(начало журнала обрезано)\n${runLog.slice(-LOG_LIMIT)}`;
+    rawLog += text;
+    if (rawLog.length > LOG_LIMIT * 2) rawLog = rawLog.slice(-LOG_LIMIT * 2);
   };
+  const currentLog = () => {
+    const m = mask(rawLog);
+    return m.length > LOG_LIMIT ? `…(начало журнала обрезано)\n${m.slice(-LOG_LIMIT)}` : m;
+  };
+  const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
   let lost = false;
   let runner: RunnerHandle | undefined;
@@ -65,7 +71,7 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
   const hb = setInterval(() => {
     api.heartbeat(runId, attempt, config.leaseSec).then(
       (ok) => { if (!ok) { wlog('аренда потеряна (409 на heartbeat), останавливаюсь'); onLost(); } },
-      (e: unknown) => wlog(`heartbeat не удался: ${(e as Error).message}`),
+      (e: unknown) => wlog(`heartbeat не удался: ${errText(e)}`),
     );
   }, config.heartbeatMs);
   const onAbort = () => { wlog('получена команда остановки, прерываю прогон'); lost = true; void runner?.kill(); };
@@ -78,6 +84,7 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
     const outcome = await (async (): Promise<{ report: unknown } | Fail | 'lost'> => {
       // 1. стенд: без base_url прогон не начинается (достижимость проверяет CLI раннера через egress)
       const baseUrl = claimed.base_url;
+      if (!claimed.commit_sha) return new Fail('commit_missing', 'У прогона не указан коммит (commit_sha): нечего клонировать. Запустите прогон заново из push или вручную.');
       let baseOk = false;
       try { baseOk = baseUrl !== null && ['http:', 'https:'].includes(new URL(baseUrl).protocol); } catch { /* не URL */ }
       if (!baseOk || baseUrl === null) return new Fail('stand_unavailable', STAND_MESSAGE);
@@ -105,6 +112,7 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
       } catch (e) {
         if (e instanceof WorkerApiError) {
           if (e.status === 409) return 'lost';
+          if (e.code === 'repo_missing') return new Fail(e.code, e.message);
           if (e.code === 'github_access_revoked' || e.code === 'submodule_access_denied') return new Fail(e.code, e.message);
         }
         throw e;
@@ -115,7 +123,7 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
       const src = join(parent, 'src');
       try {
         const r = await (deps.clone ?? cloneRepo)({
-          repo: claimed.repo.full_name, sha: claimed.commit_sha ?? '', token, dest: src,
+          repo: claimed.repo.full_name, sha: claimed.commit_sha, token, dest: src,
           ...(config.gitBaseUrl ? { gitBaseUrl: config.gitBaseUrl } : {}),
         });
         append(r.log);
@@ -131,17 +139,18 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
       }
 
       // 3. сеть, egress, раннер
-      await createNetwork(config, runId);
-      const proxy = await startEgress(config, runId, { allow, trusted: [apiAllowEntry(config.apiUrl)] });
+      await createNetwork(config, runId, attempt);
+      const proxy = await startEgress(config, runId, attempt, { allow, trusted: [apiAllowEntry(config.apiUrl)] });
       env.GREENPROOF_EGRESS_PROXY = proxy;
       envFile = writeEnvFile(env, config.tmpDir);
       if (lost) return 'lost';
       wlog('запускаю контейнер раннера');
-      runner = runRunner(config, runId, {
-        srcDir: src, envFile, baseUrl, network: names(runId).network, timeoutSec: config.runTimeoutSec,
+      runner = runRunner(config, runId, attempt, {
+        srcDir: src, envFile, baseUrl, network: names(runId, attempt).network, timeoutSec: config.runTimeoutSec,
         onStderr: (c) => append(c),
       });
       const res = await runner.done;
+      res.stderr = mask(res.stderr);
       envFile.dispose();
       if (lost) return 'lost';
 
@@ -154,6 +163,9 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
         if (!parsed.success) {
           return new Fail('report_invalid', `Отчёт раннера не соответствует схеме: ${parsed.error.issues.slice(0, 3).map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`);
         }
+        if (parsed.data.degraded.includes('no-junit') || (parsed.data.tests.length > 0 && parsed.data.tests.every((t) => t.baseline === 'failed'))) {
+          append('\nВНИМАНИЕ: отчёт выглядит подозрительно (нет junit или базовый прогон упал для всех тестов). Проверьте вывод набора выше: возможно, набор не запустился.\n');
+        }
         return { report: parsed.data };
       }
       if (res.code === 2 && /Стенд недоступен|Сертификат стенда/.test(res.stderr)) {
@@ -163,26 +175,26 @@ export async function executeRun(claimed: ClaimResponse, deps: ExecuteDeps): Pro
       return new Fail('runner_failed', `Раннер завершился с кодом ${res.code}: ${tail(res.stderr)}`);
     })().catch((e: unknown): Fail | 'lost' => {
       if (e instanceof WorkerApiError && e.status === 409) return 'lost';
-      const msg = (e as Error).message ?? String(e);
+      const msg = errText(e);
       wlog(`внутренняя ошибка: ${msg}`);
-      append(`\n${(e as Error).stack ?? msg}\n`);
+      append(`\n${e instanceof Error ? (e.stack ?? msg) : msg}\n`);
       return new Fail('internal_error', `Внутренняя ошибка воркера: ${tail(msg, 500)}`);
     });
 
     if (outcome === 'lost' || lost) { wlog('результат не публикуется: аренда потеряна или воркер остановлен'); return; }
     const input = outcome instanceof Fail
-      ? { error: { code: outcome.code, message: mask(outcome.message) }, log: runLog }
-      : { report: outcome.report };
+      ? { error: { code: outcome.code, message: mask(outcome.message) }, log: currentLog() }
+      : { report: outcome.report, log: currentLog() };
     try {
       const ok = await api.finish(runId, attempt, input);
       wlog(ok ? `завершён: ${'report' in input ? 'done' : `failed (${outcome instanceof Fail ? outcome.code : ''})`}` : 'finish отклонён (409): прогон перехвачен другим воркером');
     } catch (e) {
-      wlog(`finish не удался: ${(e as Error).message}`);
+      wlog(`finish не удался: ${errText(e)}`);
     }
   } finally {
     clearInterval(hb);
     deps.signal?.removeEventListener('abort', onAbort);
-    await cleanupRun(config, runId);
+    await cleanupRun(config, runId, attempt);
     envFile?.dispose();
     if (parent) rmSync(parent, { recursive: true, force: true });
   }

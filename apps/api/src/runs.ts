@@ -157,15 +157,15 @@ export async function heartbeat(db: Pool | PoolClient, runId: string, leaseSec: 
 }
 
 export type FinishInput =
-  | { report: unknown }
+  | { report: unknown; log?: string }
   | { error: { code: string; message: string }; log?: string };
 
 /** Завершает running-прогон своей попытки. false — не running, чужая (устаревшая) попытка или не найден. */
 export async function finish(db: Pool | PoolClient, runId: string, attempt: number, input: FinishInput): Promise<boolean> {
   const r = 'report' in input
     ? await db.query(
-        `UPDATE runs SET status = 'done', report = $2::jsonb, lease_until = NULL, finished_at = now() WHERE id = $1 AND status = 'running' AND attempts = $3`,
-        [runId, JSON.stringify(input.report), attempt],
+        `UPDATE runs SET status = 'done', report = $2::jsonb, log = $4, lease_until = NULL, finished_at = now() WHERE id = $1 AND status = 'running' AND attempts = $3`,
+        [runId, JSON.stringify(input.report), attempt, input.log ?? null],
       )
     : await db.query(
         `UPDATE runs SET status = 'failed', error_code = $2, error_message = $3, log = $4, lease_until = NULL, finished_at = now()

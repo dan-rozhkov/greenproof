@@ -71,10 +71,11 @@ export function registerWorkerRoutes(app: FastifyInstance, deps: ServerDeps): vo
     if (!body.success) return reply.code(400).send({ error: 'bad_request', message: 'Нужен attempt (целое >= 1) из ответа claim' });
     if (!deps.github) return reply.code(503).send({ error: 'github_disabled', message: 'GitHub App не настроен' });
     const row = (await db.query(
-      `SELECT r.installation_id FROM runs u JOIN repos r ON r.id = u.repo_id WHERE u.id = $1 AND u.status = 'running' AND u.attempts = $2`,
+      `SELECT r.installation_id FROM runs u LEFT JOIN repos r ON r.id = u.repo_id WHERE u.id = $1 AND u.status = 'running' AND u.attempts = $2`,
       [req.params.id, body.data.attempt],
     )).rows[0] as { installation_id: string | number | null } | undefined;
-    if (!row || row.installation_id === null) return reply.code(409).send(conflict);
+    if (!row) return reply.code(409).send(conflict);
+    if (row.installation_id === null) return reply.code(422).send({ error: 'repo_missing', message: 'Репозиторий прогона удалён или не привязан к установке приложения greenproof. Подключите репозиторий заново.' });
     try {
       const t = await deps.github.installationToken(Number(row.installation_id));
       reply.header('cache-control', 'no-store');
@@ -100,7 +101,9 @@ export function registerWorkerRoutes(app: FastifyInstance, deps: ServerDeps): vo
       if (!parsed.success) {
         return reply.code(400).send({ error: 'invalid_report', message: 'Отчёт не соответствует схеме', issues: parsed.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`) });
       }
-      input = { report: sanitizeForJsonb(parsed.data) };
+      const log = z.string().max(5 * 1024 * 1024).optional().safeParse(b.log);
+      if (!log.success) return reply.code(400).send({ error: 'bad_request', message: 'log: ожидается строка до 5 МБ' });
+      input = sanitizeForJsonb({ report: parsed.data, ...(log.data !== undefined ? { log: log.data } : {}) }) as FinishInput;
     } else {
       const e = ErrorBody.safeParse(b);
       if (!e.success) return reply.code(400).send({ error: 'bad_request', message: 'Нужен report или error { code, message }' });

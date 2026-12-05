@@ -42,19 +42,19 @@ export function ensureImages(cfg: Pick<WorkerConfig, 'dockerBin' | 'runnerImage'
   return Promise.all([one(cfg.runnerImage, 'runner.Dockerfile'), one(cfg.egressImage, 'egress.Dockerfile')]).then(() => undefined);
 }
 
-export const names = (runId: string) => ({ network: `gp-${runId}`, egress: `gp-egress-${runId}`, runner: `gp-run-${runId}` });
+export const names = (runId: string, attempt: number) => ({ network: `gp-${runId}-a${attempt}`, egress: `gp-egress-${runId}-a${attempt}`, runner: `gp-run-${runId}-a${attempt}` });
 
 const SECURITY = ['--cap-drop', 'ALL', '--security-opt', 'no-new-privileges'];
 
-export async function createNetwork(cfg: WorkerConfig, runId: string): Promise<void> {
-  await mustDocker(cfg, ['network', 'create', '--internal', '--label', `greenproof.worker=${cfg.workerId}`, names(runId).network], 'network create');
+export async function createNetwork(cfg: WorkerConfig, runId: string, attempt: number): Promise<void> {
+  await mustDocker(cfg, ['network', 'create', '--internal', '--label', `greenproof.worker=${cfg.workerId}`, names(runId, attempt).network], 'network create');
 }
 
 export interface EgressOptions { allow: string[]; trusted: string[] }
 
 /** Egress: во внутренней сети и в bridge; единственный выход раннера. Возвращает адрес прокси для раннера. */
-export async function startEgress(cfg: WorkerConfig, runId: string, o: EgressOptions): Promise<string> {
-  const n = names(runId);
+export async function startEgress(cfg: WorkerConfig, runId: string, attempt: number, o: EgressOptions): Promise<string> {
+  const n = names(runId, attempt);
   const args = [
     'run', '-d', '--name', n.egress, '--network', n.network, '--label', `greenproof.worker=${cfg.workerId}`, ...SECURITY,
     '--memory', '512m', '--pids-limit', '256', '--read-only',
@@ -106,8 +106,8 @@ export interface RunnerHandle {
 export const STDOUT_LIMIT = 24 * 1024 * 1024;
 const STDERR_KEEP = 1024 * 1024;
 
-export function runRunner(cfg: WorkerConfig, runId: string, o: RunnerOptions): RunnerHandle {
-  const n = names(runId);
+export function runRunner(cfg: WorkerConfig, runId: string, attempt: number, o: RunnerOptions): RunnerHandle {
+  const n = names(runId, attempt);
   const args = [
     'run', '--rm', '--name', n.runner, '--network', o.network, '--label', `greenproof.worker=${cfg.workerId}`,
     ...SECURITY, '--cpus', '2', '--memory', '4g', '--pids-limit', '1024',
@@ -115,8 +115,10 @@ export function runRunner(cfg: WorkerConfig, runId: string, o: RunnerOptions): R
     '-v', `${o.srcDir}:/work/src:ro`,
     '--env-file', o.envFile.path,
     ...Object.keys(o.envFile.passThrough).flatMap((k) => ['-e', k]),
-    cfg.runnerImage,
-    'run', '/work/src', '--out', '/work/out', '--json', '--base-url', o.baseUrl,
+    // набор копируется из ro-тома в tmpfs: раннеру нужна запись (mkdir reports и т.п.)
+    '--entrypoint', 'sh', cfg.runnerImage,
+    '-c', 'mkdir /tmp/suite && cp -R /work/src/. /tmp/suite/ && exec greenproof run /tmp/suite --out /tmp/out --json --base-url "$1"',
+    'sh', o.baseUrl,
   ];
   const child = spawn(cfg.dockerBin, args, { env: { ...process.env, ...o.envFile.passThrough }, stdio: ['ignore', 'pipe', 'pipe'] });
   let timedOut = false;
@@ -132,13 +134,21 @@ export function runRunner(cfg: WorkerConfig, runId: string, o: RunnerOptions): R
     o.onStderr?.(d);
     stderr = (stderr + d).slice(-STDERR_KEEP);
   });
-  const kill = async () => {
+  let closed = false;
+  let killing: Promise<void> | undefined;
+  // docker kill с повтором до закрытия клиента (контейнер мог ещё не успеть создаться), затем убиваем и сам клиент
+  const kill = (): Promise<void> => (killing ??= (async () => {
     killed = true;
-    await docker(cfg, ['kill', n.runner]);
-  };
-  const timer = setTimeout(() => { timedOut = true; void docker(cfg, ['kill', n.runner]); }, o.timeoutSec * 1000);
+    const deadline = Date.now() + 30_000;
+    while (!closed && Date.now() < deadline) {
+      await docker(cfg, ['kill', n.runner]);
+      for (let i = 0; i < 20 && !closed; i++) await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!closed) child.kill('SIGKILL');
+  })());
+  const timer = setTimeout(() => { timedOut = true; void kill(); }, o.timeoutSec * 1000);
   const done = new Promise<Awaited<RunnerHandle['done']>>((resolve) => {
-    const fin = (code: number) => { clearTimeout(timer); resolve({ code, stdout, stderr, timedOut, killed, stdoutTruncated }); };
+    const fin = (code: number) => { closed = true; clearTimeout(timer); resolve({ code, stdout, stderr, timedOut, killed, stdoutTruncated }); };
     child.on('error', (e) => { stderr += `\n${e.message}`; fin(1); });
     child.on('close', (code) => fin(code ?? 1));
   });
@@ -146,8 +156,8 @@ export function runRunner(cfg: WorkerConfig, runId: string, o: RunnerOptions): R
 }
 
 /** Снимает контейнеры и сеть прогона; ошибки игнорируются (повторный вызов безопасен). */
-export async function cleanupRun(cfg: Pick<WorkerConfig, 'dockerBin'>, runId: string): Promise<void> {
-  const n = names(runId);
+export async function cleanupRun(cfg: Pick<WorkerConfig, 'dockerBin'>, runId: string, attempt: number): Promise<void> {
+  const n = names(runId, attempt);
   await docker(cfg, ['rm', '-f', n.runner, n.egress]);
   await docker(cfg, ['network', 'rm', n.network]);
 }

@@ -137,7 +137,10 @@ describe.skipIf(!dockerAvailable)('hosted worker: прогон в контейн
     const row = (await q('SELECT status, error_code, error_message, report, log FROM runs WHERE id = $1', [c.run.id]))[0];
     expect(row.status, `${row.error_code}: ${row.error_message}\n${row.log}`).toBe('done');
     const report = ReportSchema.parse(row.report);
-    expect(report.tests.length).toBeGreaterThan(0);
+    // набор реально запустился: junit разобран, оба теста прошли базовый прогон (регресс L1: ro-том ломал `mkdir -p reports`)
+    expect(report.degraded).not.toContain('no-junit');
+    expect(report.tests.map((t) => t.baseline)).toEqual(['passed', 'passed']);
+    expect(String(row.log)).toContain('git clone');
     for (const hay of [String(row.log ?? ''), JSON.stringify(row.report), workerLog.join('\n')]) {
       expect(hay).not.toContain(INSTALL_TOKEN);
       expect(hay).not.toContain(SECRET_VALUE);
