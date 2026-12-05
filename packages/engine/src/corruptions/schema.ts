@@ -43,3 +43,20 @@ export const corruptionRuleSchema: z.ZodType<CorruptionRule> = z.object({
   match: z.object({ method: z.string().min(1), path: z.string().min(1) }),
   action: actionSchema,
 });
+
+export interface DefaultTemplate {
+  /** Имя шаблона; id правила = `<name>:<METHOD> <path>`. */
+  name: string;
+  action: Action;
+  /** Один раз на весь каталог, а не на каждый путь. */
+  global?: boolean;
+}
+
+export const DEFAULT_TEMPLATES: readonly DefaultTemplate[] = [
+  { name: 'api-500', action: { fail: 500 } },
+  { name: 'api-empty', action: { body: '{}' } },
+  { name: 'api-403', action: { fail: 403 } },
+  { name: 'api-slow', action: { delay_ms: 30000 } },
+  { name: 'drop-auth', action: { strip_header: 'authorization' }, global: true },
+  { name: 'redirect-wrong', action: { redirect: '/login' } },
+];
