@@ -1,4 +1,4 @@
-# verification-gate
+# greenproof
 
 **Статус: концепт (2026-12-05). Кода нет.**
 
