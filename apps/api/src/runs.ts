@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
+import { SecretDecryptError } from './secrets.js';
 
 export type RunStatus = 'queued' | 'running' | 'done' | 'failed' | 'expired';
 export type RunSource = 'hosted' | 'agent';
@@ -67,44 +68,90 @@ export async function enqueue(db: Pool | PoolClient, input: EnqueueInput): Promi
 
 export interface ClaimedRun {
   run: RunRow;
+  /** attempts после инкремента: воркер возвращает его в heartbeat/finish (fencing). */
+  attempt: number;
   repoFullName: string;
-  installationId: number | null;
+  installationId: number;
   baseUrl: string | null;
   variables: Record<string, string>;
   egressAllow: string[];
+  secrets: Record<string, string>;
 }
+
+const MAX_CLAIM_SKIPS = 10;
 
 /**
  * Берёт самый старый queued-прогон (FOR UPDATE SKIP LOCKED: параллельные claim не пересекаются),
  * ставит running, аренду на leaseSec и attempts+1. null — очередь пуста.
+ * Всё в одной транзакции: при непредвиденной ошибке откат, прогон остаётся queued с прежним attempts.
+ * Прогоны без репозитория/установки (repo_missing) и с нерасшифровываемыми секретами (secrets_unavailable)
+ * помечаются failed, и claim берёт следующий (не больше MAX_CLAIM_SKIPS за вызов).
+ * loadSecrets вызывается внутри транзакции.
  */
-export async function claim(db: Pool | PoolClient, opts: { leaseSec: number; workerId?: string }): Promise<ClaimedRun | null> {
-  const r = await db.query(
-    `UPDATE runs SET status = 'running', lease_until = now() + make_interval(secs => $1), attempts = attempts + 1, worker_id = $2
-     WHERE id = (SELECT id FROM runs WHERE status = 'queued' AND source = 'hosted' ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1)
-     RETURNING ${COLUMNS}`,
-    [opts.leaseSec, opts.workerId ?? null],
-  );
-  if (!r.rows[0]) return null;
-  const run = toRunRow(r.rows[0]);
-  const repo = run.repoId
-    ? (await db.query('SELECT full_name, installation_id, base_url, variables, egress_allow FROM repos WHERE id = $1', [run.repoId])).rows[0]
-    : undefined;
-  return {
-    run,
-    repoFullName: (repo?.full_name as string | undefined) ?? '',
-    installationId: repo?.installation_id === null || repo?.installation_id === undefined ? null : Number(repo.installation_id),
-    baseUrl: (repo?.base_url as string | null | undefined) ?? null,
-    variables: (repo?.variables as Record<string, string> | undefined) ?? {},
-    egressAllow: (repo?.egress_allow as string[] | undefined) ?? [],
-  };
+export async function claim(
+  db: Pool | PoolClient,
+  opts: { leaseSec: number; workerId?: string; loadSecrets?: (repoId: string) => Promise<Record<string, string>> },
+): Promise<ClaimedRun | null> {
+  const client = 'release' in db ? db : await db.connect();
+  const own = !('release' in db);
+  const fail = (id: string, code: string, message: string) =>
+    client.query(`UPDATE runs SET status = 'failed', error_code = $2, error_message = $3, lease_until = NULL, finished_at = now() WHERE id = $1`, [id, code, message]);
+  try {
+    for (let i = 0; i < MAX_CLAIM_SKIPS; i++) {
+      await client.query('BEGIN');
+      try {
+        const r = await client.query(
+          `UPDATE runs SET status = 'running', lease_until = now() + make_interval(secs => $1), attempts = attempts + 1, worker_id = $2
+           WHERE id = (SELECT id FROM runs WHERE status = 'queued' AND source = 'hosted' ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1)
+           RETURNING ${COLUMNS}`,
+          [opts.leaseSec, opts.workerId ?? null],
+        );
+        if (!r.rows[0]) { await client.query('COMMIT'); return null; }
+        const run = toRunRow(r.rows[0]);
+        const repo = run.repoId
+          ? (await client.query('SELECT full_name, installation_id, base_url, variables, egress_allow FROM repos WHERE id = $1', [run.repoId])).rows[0]
+          : undefined;
+        if (!repo || repo.installation_id === null) {
+          await fail(run.id, 'repo_missing', 'Репозиторий прогона удалён или не привязан к установке приложения greenproof. Подключите репозиторий заново.');
+          await client.query('COMMIT');
+          continue;
+        }
+        let secrets: Record<string, string> = {};
+        try {
+          if (opts.loadSecrets) secrets = await opts.loadSecrets(run.repoId!);
+        } catch (err) {
+          if (!(err instanceof SecretDecryptError)) throw err;
+          await fail(run.id, 'secrets_unavailable', `Не удалось расшифровать секреты репозитория (${err.secretName}). Задайте секрет заново.`);
+          await client.query('COMMIT');
+          continue;
+        }
+        await client.query('COMMIT');
+        return {
+          run,
+          attempt: run.attempts,
+          repoFullName: repo.full_name as string,
+          installationId: Number(repo.installation_id),
+          baseUrl: (repo.base_url as string | null) ?? null,
+          variables: (repo.variables as Record<string, string>) ?? {},
+          egressAllow: (repo.egress_allow as string[]) ?? [],
+          secrets,
+        };
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      }
+    }
+    return null;
+  } finally {
+    if (own) (client as PoolClient).release();
+  }
 }
 
-/** Продлевает аренду running-прогона. false — прогон уже не running (воркер должен остановиться). */
-export async function heartbeat(db: Pool | PoolClient, runId: string, leaseSec: number): Promise<boolean> {
+/** Продлевает аренду running-прогона. false — прогон не running или попытка устарела (воркер должен остановиться). */
+export async function heartbeat(db: Pool | PoolClient, runId: string, leaseSec: number, attempt: number): Promise<boolean> {
   const r = await db.query(
-    `UPDATE runs SET lease_until = now() + make_interval(secs => $2) WHERE id = $1 AND status = 'running'`,
-    [runId, leaseSec],
+    `UPDATE runs SET lease_until = now() + make_interval(secs => $2) WHERE id = $1 AND status = 'running' AND attempts = $3`,
+    [runId, leaseSec, attempt],
   );
   return r.rowCount === 1;
 }
@@ -113,17 +160,17 @@ export type FinishInput =
   | { report: unknown }
   | { error: { code: string; message: string }; log?: string };
 
-/** Завершает running-прогон. false — прогон не в running (уже завершён, возвращён в очередь или не найден). */
-export async function finish(db: Pool | PoolClient, runId: string, input: FinishInput): Promise<boolean> {
+/** Завершает running-прогон своей попытки. false — не running, чужая (устаревшая) попытка или не найден. */
+export async function finish(db: Pool | PoolClient, runId: string, attempt: number, input: FinishInput): Promise<boolean> {
   const r = 'report' in input
     ? await db.query(
-        `UPDATE runs SET status = 'done', report = $2::jsonb, lease_until = NULL, finished_at = now() WHERE id = $1 AND status = 'running'`,
-        [runId, JSON.stringify(input.report)],
+        `UPDATE runs SET status = 'done', report = $2::jsonb, lease_until = NULL, finished_at = now() WHERE id = $1 AND status = 'running' AND attempts = $3`,
+        [runId, JSON.stringify(input.report), attempt],
       )
     : await db.query(
         `UPDATE runs SET status = 'failed', error_code = $2, error_message = $3, log = $4, lease_until = NULL, finished_at = now()
-         WHERE id = $1 AND status = 'running'`,
-        [runId, input.error.code, input.error.message, input.log ?? null],
+         WHERE id = $1 AND status = 'running' AND attempts = $5`,
+        [runId, input.error.code, input.error.message, input.log ?? null, attempt],
       );
   return r.rowCount === 1;
 }

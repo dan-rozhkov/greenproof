@@ -17,7 +17,7 @@ const app = buildServer(deps);
 const sweeper = startSweeper(deps);
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.once(sig, () => {
-    void sweeper.stop().then(() => app.close()).then(() => process.exit(0));
+    sweeper.stop().then(() => app.close()).then(() => db.end()).then(() => process.exit(0), (err: unknown) => { console.error('ошибка остановки', err); process.exit(1); });
   });
 }
 await app.listen({ port: config.port, host: '0.0.0.0' });
