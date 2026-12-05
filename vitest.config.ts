@@ -1,5 +1,18 @@
 import { defineConfig } from 'vitest/config';
 
+// Проекты: Docker-Postgres (globalSetup) поднимается только для api/worker, engine и cli о нём не знают.
 export default defineConfig({
-  test: { include: ['packages/*/test/**/*.test.ts', 'apps/*/test/**/*.test.ts'] },
+  test: {
+    projects: [
+      { test: { name: 'unit', include: ['packages/*/test/**/*.test.ts', 'apps/cli/test/**/*.test.ts'] } },
+      {
+        test: {
+          name: 'service',
+          include: ['apps/api/test/**/*.test.ts', 'apps/worker/test/**/*.test.ts'],
+          globalSetup: ['apps/api/test/globalSetup.ts'],
+          hookTimeout: 120_000,
+        },
+      },
+    ],
+  },
 });

@@ -1,0 +1,10 @@
+# Postgres для разработки API: DATABASE_URL=postgres://greenproof:greenproof@127.0.0.1:5432/greenproof
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: greenproof
+      POSTGRES_PASSWORD: greenproof
+      POSTGRES_DB: greenproof
+    ports:
+      - "127.0.0.1:5432:5432"

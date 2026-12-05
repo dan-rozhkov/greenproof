@@ -1,1 +1,1 @@
-{ "files": [], "references": [{ "path": "packages/engine" }, { "path": "apps/cli" }] }
+{"files":[],"references":[{"path":"packages/engine"},{"path":"apps/cli"},{"path":"apps/api"}]}
