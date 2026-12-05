@@ -26,8 +26,9 @@ export default {
       const add = ADD[step.name];
       if (add && skus.indexOf(add) < 0) skus.push(add);
       const del = /^Удалить (.+)$/.exec(step.name);
-      if (del && NAMES[del[1]]) {
-        const at = skus.indexOf(NAMES[del[1]]);
+      const target = del ? NAMES[del[1]!] : undefined;
+      if (target) {
+        const at = skus.indexOf(target);
         if (at >= 0) skus.splice(at, 1);
       }
     }

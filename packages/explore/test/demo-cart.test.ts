@@ -22,7 +22,7 @@ describe('демо-корзина', () => {
     await post('apple');
     await post('apple');
     expect((await cart()).items).toHaveLength(2);
-    await fetch(`${app.url}/api/test/reset`, { method: 'POST' });
+    await fetch(`${app!.url}/api/test/reset`, { method: 'POST' });
     await post('apple');
     await sleep(1200);
     await post('apple');
@@ -42,7 +42,7 @@ describe('демо-корзина', () => {
     await post('pear');
     const before = await cart();
     expect(before.total).toBe(250 - before.discount);
-    const del = await fetch(`${app.url}/api/cart/items/${before.items[0]!.id}`, { method: 'DELETE' });
+    const del = await fetch(`${app!.url}/api/cart/items/${before.items[0]!.id}`, { method: 'DELETE' });
     expect(del.status).toBe(200);
     const after = await cart();
     expect(after.items).toHaveLength(1);
@@ -55,7 +55,7 @@ describe('демо-корзина', () => {
     app = await startDemoApp(0, { fixed: [] });
     await post('apple');
     expect((await post('nope')).status).toBe(400);
-    expect((await fetch(`${app.url}/api/test/reset`, { method: 'POST' })).status).toBe(200);
+    expect((await fetch(`${app!.url}/api/test/reset`, { method: 'POST' })).status).toBe(200);
     expect(await cart()).toMatchObject({ items: [], total: 0, count: 0 });
   });
 });
