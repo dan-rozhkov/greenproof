@@ -1,15 +1,32 @@
 const SENSITIVE_KEY = /pass|token|secret|auth|cookie|session|api[-_]?key/i;
 
-/** Глубокая копия: значения чувствительных ключей → `***`, вхождения секретов в строках → `***`. */
+/** Секрет, его URL-кодированная форма и base64. */
+function variants(secrets: string[]): string[] {
+  const out = new Set<string>();
+  for (const s of secrets) {
+    if (!s) continue;
+    out.add(s);
+    out.add(encodeURIComponent(s));
+    out.add(Buffer.from(s).toString('base64'));
+  }
+  return [...out].filter((s) => s.length > 0).sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Глубокая копия через JSON-круг (Date/Map/URL не теряются молча): значения чувствительных ключей → `***`,
+ * вхождения секретов (в значениях и ключах) → `***`.
+ */
 export function redact<T>(value: T, secrets: string[]): T {
-  const list = secrets.filter((s) => s.length > 0).sort((a, b) => b.length - a.length);
+  const list = variants(secrets);
+  const mask = (s: string): string => list.reduce((acc, sec) => acc.split(sec).join('***'), s);
   const walk = (v: unknown): unknown => {
-    if (typeof v === 'string') return list.reduce((s, sec) => s.split(sec).join('***'), v);
+    if (typeof v === 'string') return mask(v);
     if (Array.isArray(v)) return v.map(walk);
     if (v !== null && typeof v === 'object') {
-      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, SENSITIVE_KEY.test(k) ? '***' : walk(x)]));
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [mask(k), SENSITIVE_KEY.test(k) ? '***' : walk(x)]));
     }
     return v;
   };
-  return walk(value) as T;
+  const round: unknown = value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+  return walk(round) as T;
 }

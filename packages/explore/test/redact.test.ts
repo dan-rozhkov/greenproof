@@ -16,3 +16,17 @@ describe('redact', () => {
     expect(redact({ a: 'abc' }, [''])).toEqual({ a: 'abc' });
   });
 });
+
+describe('redact: расширения', () => {
+  it('маскирует ключи объектов, url- и base64-формы секрета', () => {
+    const sec = 'p@ss word';
+    const out = redact({ [`k_${sec}`]: 'v', a: encodeURIComponent(sec), b: Buffer.from(sec).toString('base64') }, [sec]);
+    expect(JSON.stringify(out)).not.toContain(encodeURIComponent(sec));
+    expect(JSON.stringify(out)).not.toContain(Buffer.from(sec).toString('base64'));
+    expect(Object.keys(out)).toContain('k_***');
+  });
+  it('JSON-круг: Date становится строкой, а не теряется', () => {
+    const out = redact({ d: new Date('2020-01-01T00:00:00Z') }, []);
+    expect(out).toEqual({ d: '2020-01-01T00:00:00.000Z' });
+  });
+});

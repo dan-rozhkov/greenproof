@@ -2,9 +2,10 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Anthropic from '@anthropic-ai/sdk';
 import { z } from 'zod';
 import {
-  createModelClient, ModelBudgetError, ModelOutputError, ModelRefusalError, type Transport,
+  createModelClient, createAnthropicTransport, ModelAuthError, ModelBudgetError, ModelOutputError, ModelRefusalError, type Transport,
 } from '../src/model.js';
 
 const schema = z.object({ answer: z.string() });
@@ -84,5 +85,74 @@ describe('createModelClient', () => {
     expect(await rep.generate({ purpose: 'q', system: 's', payload: { a: 1 }, schema })).toEqual({ answer: 'rec' });
     expect(warn).not.toHaveBeenCalled();
     warn.mockRestore();
+  });
+});
+
+describe('боевой транспорт (подменённый client)', () => {
+  const resp = (over: Record<string, unknown> = {}) => ({
+    content: [{ type: 'text', text: '{"answer":"x"}' }],
+    stop_reason: 'end_turn', stop_details: null, model: 'claude-opus-5-5',
+    usage: { input_tokens: 1000, output_tokens: 1000 }, ...over,
+  });
+  const mk = (fn: () => unknown) => {
+    const create = vi.fn(async () => fn());
+    const client = { beta: { messages: { create } } } as unknown as Parameters<typeof createAnthropicTransport>[0];
+    return { create, c: createModelClient({ model, budgetUsd: 5, secrets: [], transport: createAnthropicTransport(client) }) };
+  };
+  const gen = (c: ReturnType<typeof mk>['c']) => c.generate({ purpose: 'p', system: 's', payload: {}, schema });
+
+  it('create с betas/fallbacks и json_schema; разбор и учёт стоимости', async () => {
+    const { create, c } = mk(() => resp());
+    expect(await gen(c)).toEqual({ answer: 'x' });
+    const arg = (create.mock.calls[0] as unknown[])[0] as Record<string, any>;
+    expect(arg.betas).toEqual(['server-side-fallback-2026-07-01']);
+    expect(arg.fallbacks).toBe('default');
+    expect(arg.output_config.format.type).toBe('json_schema');
+    expect(arg.output_config.effort).toBe('high');
+    expect(c.spentUsd).toBeCloseTo(0.024, 6);
+  });
+  it('refusal учитывает стоимость и даёт категорию', async () => {
+    const { c } = mk(() => resp({ stop_reason: 'refusal', content: [], stop_details: { category: 'cyber' } }));
+    await expect(gen(c)).rejects.toThrow(/cyber/);
+    expect(c.spentUsd).toBeGreaterThan(0);
+  });
+  it('max_tokens -> обрезан; не JSON -> ModelOutputError', async () => {
+    await expect(gen(mk(() => resp({ stop_reason: 'max_tokens' })).c)).rejects.toThrow(/обрезан/);
+    await expect(gen(mk(() => resp({ content: [{ type: 'text', text: 'не json' }] })).c)).rejects.toBeInstanceOf(ModelOutputError);
+  });
+  it('цена по реально ответившей модели', async () => {
+    const { c } = mk(() => resp({ model: 'claude-sonnet-5-5' }));
+    await gen(c);
+    expect(c.spentUsd).toBeCloseTo(0.012, 6);
+  });
+  it('CredentialsError / 401 -> ModelAuthError с советом про вход, cause сохранён', async () => {
+    const e = new Anthropic.CredentialsError('no creds');
+    const err = await gen(mk(() => { throw e; }).c).catch((x) => x);
+    expect(err).toBeInstanceOf(ModelAuthError);
+    expect(err.message).toMatch(/ant auth login/);
+    expect(err.cause).toBe(e);
+  });
+  it('403 -> ModelAuthError без совета про вход, с сообщением API', async () => {
+    const e = new Anthropic.PermissionDeniedError(403, { error: { message: 'no model' } }, 'no model', new Headers());
+    const err = await gen(mk(() => { throw e; }).c).catch((x) => x);
+    expect(err).toBeInstanceOf(ModelAuthError);
+    expect(err.message).toMatch(/Нет доступа к модели claude-opus-5-5: /);
+    expect(err.message).not.toMatch(/ant auth login/);
+    expect(err.cause).toBe(e);
+  });
+});
+
+describe('кассета и режим', () => {
+  it('неизвестный GREENPROOF_MODEL_MODE -> ошибка без вызова', async () => {
+    process.env.GREENPROOF_MODEL_MODE = 'live';
+    const t = vi.fn<Transport>(() => ok({ answer: 'a' }));
+    await expect(createModelClient({ model, budgetUsd: 5, secrets: [], transport: t }).generate({ purpose: 'p', system: 's', payload: {}, schema })).rejects.toThrow(/GREENPROOF_MODEL_MODE/);
+    expect(t).not.toHaveBeenCalled();
+  });
+  it('повреждённая кассета -> ModelOutputError', async () => {
+    process.env.GREENPROOF_MODEL_MODE = 'replay';
+    process.env.GREENPROOF_MODEL_CASSETTE = dir;
+    await writeFile(join(dir, 'p.json'), JSON.stringify({ promptHash: 1 }));
+    await expect(createModelClient({ model, budgetUsd: 5, secrets: [], transport: () => ok({}) }).generate({ purpose: 'p', system: 's', payload: {}, schema })).rejects.toThrow(/кассета повреждена: .*p\.json/);
   });
 });
