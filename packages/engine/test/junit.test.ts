@@ -74,3 +74,10 @@ describe('normalizePath', () => {
     expect(normalizePath('/other/a.ts', '/repo')).toBe('/other/a.ts');
   });
 });
+
+it('testcase прямо внутри testsuites (node:test)', async () => {
+  const { parseJunit } = await import('../src/junit.js');
+  const xml = '<?xml version="1.0"?><testsuites><testcase name="a" time="0.1" classname="test" file="/r/t/a.mjs"/><testcase name="b" classname="test" file="/r/t/a.mjs"><failure message="x"/></testcase></testsuites>';
+  const t = parseJunit(xml, { root: '/r' });
+  expect(t.map((x) => [x.id, x.status])).toEqual([['t/a.mjs::a', 'passed'], ['t/a.mjs::b', 'failed']]);
+});

@@ -1,0 +1,64 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { loadConfig } from '../src/config.js';
+import type { CorruptionRule } from '../src/corruptions/schema.js';
+import { runSensitivity } from '../src/pipeline/run.js';
+import type { Report } from '../src/report/model.js';
+// @ts-expect-error plain ESM without types
+import { startDemoApp } from '../../../fixtures/demo-app/server.mjs';
+
+const fixtureDir = (n: string) => fileURLToPath(new URL(`../../../fixtures/${n}`, import.meta.url));
+
+let app: { url: string; stop(): Promise<void> };
+let work: string;
+beforeAll(async () => {
+  app = await startDemoApp(0);
+  work = await mkdtemp(join(tmpdir(), 'greenproof-e2e-'));
+});
+afterAll(async () => {
+  await app?.stop();
+  if (work) await rm(work, { recursive: true, force: true });
+});
+
+const rules: CorruptionRule[] = [
+  { id: 'api-500-plan', match: { method: 'GET', path: '/api/plan' }, action: { fail: 500 } },
+  { id: 'plan-downgraded', match: { method: 'GET', path: '/api/plan' }, action: { json_path: '$.plan', value: 'free' } },
+  { id: 'redirect-wrong', match: { method: 'GET', path: '/dashboard' }, action: { redirect: '/login' } },
+];
+
+const status = (r: Report, test: string, rule: string) =>
+  r.attempts.find((a) => a.testId.endsWith(`::${test}`) && a.corruptionId === rule)?.status;
+
+describe('pipeline e2e', () => {
+  it('Playwright: base_url', { timeout: 600_000 }, async () => {
+    process.env.BASE_URL = app.url;
+    const cfg = await loadConfig(fixtureDir('suite-playwright'));
+    cfg.corruptions = rules;
+    const r = await runSensitivity({ dir: fixtureDir('suite-playwright'), config: cfg, workDir: join(work, 'pw') });
+    console.log(JSON.stringify({ tests: r.tests, attempts: r.attempts.map((a) => ({ t: a.testId, c: a.corruptionId, s: a.status, reason: a.reason, msg: a.evidence.failureMessage?.slice(0, 300) })) }, null, 1));
+    expect(r.sensitivity.status).toBe('ok');
+    expect(r.tests.find((t) => t.name === 'expects broken page ok')?.verdict).toBe('harmful');
+    expect(r.attempts.some((a) => a.testId.includes('expects broken'))).toBe(false);
+    expect(status(r, 'shows pro plan', 'api-500-plan')).toBe('caught');
+    expect(status(r, 'shows pro plan', 'plan-downgraded')).toBe('caught');
+    // redirect-wrong ломает сам вход (waitForURL), поэтому его ловят все; `url only` ничего не ловит среди api-правил
+    const urlOnly = r.attempts.filter((a) => a.testId.endsWith('::url only') && a.corruptionId !== 'redirect-wrong');
+    expect(urlOnly.filter((a) => a.status === 'caught')).toHaveLength(0);
+    expect(urlOnly.length).toBeGreaterThan(0);
+    expect(status(r, 'waits for plan with short timeout', 'api-500-plan')).toBe('accidental');
+  });
+
+  it('node:test: system proxy', { timeout: 600_000 }, async () => {
+    process.env.APP_ORIGIN = app.url;
+    const cfg = await loadConfig(fixtureDir('suite-node'));
+    cfg.corruptions = rules;
+    const r = await runSensitivity({ dir: fixtureDir('suite-node'), config: cfg, workDir: join(work, 'node') });
+    console.log(JSON.stringify({ tests: r.tests, attempts: r.attempts.map((a) => ({ t: a.testId, c: a.corruptionId, s: a.status, reason: a.reason, msg: a.evidence.failureMessage?.slice(0, 300) })) }, null, 1));
+    expect(r.sensitivity.status).toBe('ok');
+    const caught = r.attempts.filter((a) => a.testId.endsWith('::plan is pro') && a.status === 'caught');
+    expect(caught.length).toBeGreaterThan(0);
+  });
+});

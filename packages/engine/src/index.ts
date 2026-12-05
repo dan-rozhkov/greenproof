@@ -6,3 +6,6 @@ export * from './corruptions/match.js';
 export * from './corruptions/apply.js';
 export * from './corruptions/derive.js';
 export * from './proxy/proxy.js';
+export * from './report/model.js';
+export * from './pipeline/attribution.js';
+export * from './pipeline/run.js';
