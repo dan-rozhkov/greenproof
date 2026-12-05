@@ -77,12 +77,11 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
         timeoutMs: cfg.run.timeout_minutes * 60_000,
         secrets: secretValues,
       });
-      budget.add(r.durationMs);
       if (r.timedOut || r.exitCode !== 0) return unavailable('install-failed');
     }
 
     const base = await runBaseline(ctx, proxy);
-    budget.add(base.outcome.durationMs);
+    budget.add(base.outcome.durationMs); // baseline — браузерное время; install в минуты не входит
     if (base.degraded) rep.degraded = [...(rep.degraded ?? []), base.degraded];
     rep.tests = base.tests
       .map((t): ReportTest => {

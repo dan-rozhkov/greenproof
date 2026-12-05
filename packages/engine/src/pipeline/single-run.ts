@@ -45,10 +45,10 @@ export async function runCommand(
       secrets: ctx.secretValues,
     });
   } finally {
+    // дожидаемся запросов, ещё идущих после завершения процесса, чтобы они не попали в следующий прогон
+    await proxy.idle(2000);
     proxy.setActive(null);
   }
-  // добираем хвост запросов убитого/завершённого процесса, чтобы они не попали в следующий прогон
-  await new Promise((r) => setTimeout(r, 200));
   const log = proxy.takeLog();
   let tests: TestCase[] | undefined;
   if (junit) {

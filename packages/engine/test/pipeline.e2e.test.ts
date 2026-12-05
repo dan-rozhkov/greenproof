@@ -61,5 +61,6 @@ describe('pipeline e2e', () => {
     expect(r.sensitivity.status).toBe('ok');
     const caught = r.attempts.filter((a) => a.testId.endsWith('::plan is pro') && a.status === 'caught');
     expect(caught.length).toBeGreaterThan(0);
+    expect(status(r, 'plan is pro', 'api-500-plan')).toBe('caught');
   });
 });

@@ -20,6 +20,8 @@ export interface GreenproofProxy {
   caCertPath: string;
   setActive(rule: CorruptionRule | null): void;
   takeLog(): RequestLogEntry[];
+  /** Резолвится, когда нет запросов в полёте, или по истечении timeoutMs. */
+  idle(timeoutMs?: number): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -209,6 +211,10 @@ export async function startProxy(opts: {
     caCertPath: ca.certPath,
     setActive(rule) {
       active = rule;
+    },
+    async idle(timeoutMs = 2000) {
+      const end = Date.now() + timeoutMs;
+      while (inflight.size > 0 && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
     },
     takeLog() {
       const out = log;

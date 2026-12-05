@@ -25,10 +25,10 @@ fetch('/api/plan', { credentials: 'same-origin' })
     document.getElementById('root').replaceChildren(h);
   })
   .catch(() => {
-    const p = document.createElement('p');
-    p.setAttribute('data-testid', 'plan-error');
-    p.textContent = 'Не удалось загрузить план';
-    document.getElementById('root').replaceChildren(p);
+    const h = document.createElement('h1');
+    h.setAttribute('data-testid', 'plan');
+    h.textContent = 'Не удалось загрузить план';
+    document.getElementById('root').replaceChildren(h);
   });
 </script>`);
 
