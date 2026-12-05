@@ -32,6 +32,74 @@ fetch('/api/plan', { credentials: 'same-origin' })
   });
 </script>`);
 
+
+const CATALOG = { apple: { name: 'Яблоко', price: 100 }, pear: { name: 'Груша', price: 150 } };
+const DISCOUNT = 10;
+
+const CART_PAGE = html(`<h1>Корзина</h1>
+<p><a href="/dashboard">Дашборд</a></p>
+<div><button type="button" data-sku="apple">Добавить яблоко</button> <button type="button" data-sku="pear">Добавить грушу</button></div>
+<ul id="items" aria-label="Позиции"></ul>
+<p id="total" role="status" aria-label="Итог"></p>
+<p id="count" role="status" aria-label="Позиций"></p>
+<script>
+var FIXED = __FIXED__;
+var itemsEl = document.getElementById('items');
+var totalEl = document.getElementById('total');
+var countEl = document.getElementById('count');
+function show(cart, localTotal) {
+  itemsEl.replaceChildren();
+  cart.items.forEach(function (it) {
+    var li = document.createElement('li');
+    li.appendChild(document.createTextNode(it.name + ' ' + it.price + ' '));
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = 'Удалить ' + it.name;
+    b.addEventListener('click', function () { removeItem(it.id); });
+    li.appendChild(b);
+    itemsEl.appendChild(li);
+  });
+  totalEl.textContent = String(localTotal === undefined ? cart.total : localTotal);
+}
+function setCount(n) { countEl.textContent = String(n); }
+function load() {
+  return fetch('/api/cart').then(function (r) { return r.json(); });
+}
+var lastCount = null;
+function render(cart, localTotal) {
+  show(cart, localTotal);
+  if (lastCount !== null && lastCount !== cart.count) sessionStorage.setItem('cartPrevCount', String(lastCount));
+  lastCount = cart.count;
+  setCount(cart.count);
+}
+function addItem(sku) {
+  fetch('/api/cart/items', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sku: sku }) })
+    .then(function () { return load(); })
+    .then(function (c) { render(c); });
+}
+function removeItem(id) {
+  fetch('/api/cart/items/' + id, { method: 'DELETE' })
+    .then(function () { return load(); })
+    .then(function (c) {
+      // баг 1: без исправления итог на экране считается как сумма позиций, скидка теряется
+      var local = FIXED.indexOf(1) >= 0 ? undefined : c.items.reduce(function (s, it) { return s + it.price; }, 0);
+      render(c, local);
+    });
+}
+document.querySelectorAll('button[data-sku]').forEach(function (b) {
+  b.addEventListener('click', function () { addItem(b.dataset.sku); });
+});
+var nav = performance.getEntriesByType('navigation')[0];
+load().then(function (c) {
+  show(c);
+  lastCount = c.count;
+  // баг 3: при возврате назад счётчик берётся из кэша со значением до последнего изменения
+  var cached = sessionStorage.getItem('cartPrevCount');
+  if (FIXED.indexOf(3) < 0 && nav && nav.type === 'back_forward' && cached !== null) setCount(cached);
+  else setCount(c.count);
+});
+</script>`);
+
 const hasSession = (req) => /(?:^|;\s*)session=demo(?:;|$)/.test(req.headers.cookie ?? '');
 const authorized = (req) => req.headers.authorization === 'Bearer demo' || hasSession(req);
 
@@ -41,27 +109,81 @@ function send(res, status, type, body, headers = {}) {
 }
 const json = (res, status, obj, headers) => send(res, status, 'application/json', JSON.stringify(obj), headers);
 
-function handler(req, res) {
-  const path = new URL(req.url, 'http://x').pathname;
-  const key = `${req.method} ${path}`;
-  switch (key) {
-    case 'GET /login': return send(res, 200, 'text/html; charset=utf-8', LOGIN_PAGE);
-    case 'POST /api/login': return json(res, 200, { ok: true }, { 'set-cookie': 'session=demo; Path=/; HttpOnly; SameSite=Lax' });
-    case 'GET /dashboard':
-      if (!hasSession(req)) return send(res, 302, 'text/plain', 'Found', { location: '/login' });
-      return send(res, 200, 'text/html; charset=utf-8', DASHBOARD_PAGE);
-    case 'GET /api/plan':
-      if (!authorized(req)) return json(res, 401, { error: 'unauthorized' });
-      return json(res, 200, { plan: 'pro', seats: 5 });
-    case 'GET /api/health': return json(res, 200, { ok: true });
-    case 'GET /broken': return send(res, 500, 'text/plain; charset=utf-8', 'Internal Server Error');
-    default: return send(res, 404, 'text/plain', 'Not Found');
-  }
+function parseFixed(v) {
+  return String(v ?? '').split(',').map((x) => Number(x.trim())).filter((n) => Number.isInteger(n));
 }
 
-export function startDemoApp(port = 0) {
+function readBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch { resolve({}); }
+    });
+  });
+}
+
+function createHandler(fixed) {
+  const cart = { items: [], nextId: 1, lastAdd: new Map() };
+  const view = () => {
+    const sum = cart.items.reduce((s, i) => s + i.price, 0);
+    const discount = cart.items.length > 0 ? DISCOUNT : 0;
+    return { items: cart.items, discount, total: Math.max(0, sum - discount), count: cart.items.length };
+  };
+  const page = CART_PAGE.replace('__FIXED__', JSON.stringify(fixed));
+
+  return async function handler(req, res) {
+    const path = new URL(req.url, 'http://x').pathname;
+    const key = `${req.method} ${path}`;
+    const del = /^\/api\/cart\/items\/(\d+)$/.exec(path);
+    if (req.method === 'DELETE' && del) {
+      const i = cart.items.findIndex((x) => x.id === Number(del[1]));
+      if (i < 0) return json(res, 404, { error: 'not_found' });
+      cart.items.splice(i, 1);
+      return json(res, 200, view());
+    }
+    switch (key) {
+      case 'GET /login': return send(res, 200, 'text/html; charset=utf-8', LOGIN_PAGE);
+      case 'POST /api/login': return json(res, 200, { ok: true }, { 'set-cookie': 'session=demo; Path=/; HttpOnly; SameSite=Lax' });
+      case 'GET /dashboard':
+        if (!hasSession(req)) return send(res, 302, 'text/plain', 'Found', { location: '/login' });
+        return send(res, 200, 'text/html; charset=utf-8', DASHBOARD_PAGE);
+      case 'GET /cart':
+        if (!hasSession(req)) return send(res, 302, 'text/plain', 'Found', { location: '/login' });
+        return send(res, 200, 'text/html; charset=utf-8', page);
+      case 'GET /api/cart': return json(res, 200, view());
+      case 'POST /api/cart/items': {
+        const { sku } = await readBody(req);
+        const product = Object.hasOwn(CATALOG, sku) ? CATALOG[sku] : null;
+        if (!product) return json(res, 400, { error: 'unknown_sku' });
+        const now = Date.now();
+        const exists = cart.items.some((x) => x.sku === sku);
+        // баг 2: повторное «добавить» в течение 300 мс обходит проверку «позиция уже есть»
+        const race = !fixed.includes(2) && now - (cart.lastAdd.get(sku) ?? 0) < 300;
+        cart.lastAdd.set(sku, now);
+        if (exists && !race) return json(res, 200, view());
+        cart.items.push({ id: cart.nextId++, sku, name: product.name, price: product.price });
+        return json(res, 201, view());
+      }
+      case 'POST /api/test/reset':
+        cart.items = [];
+        cart.nextId = 1;
+        cart.lastAdd.clear();
+        return json(res, 200, { ok: true });
+      case 'GET /api/plan':
+        if (!authorized(req)) return json(res, 401, { error: 'unauthorized' });
+        return json(res, 200, { plan: 'pro', seats: 5 });
+      case 'GET /api/health': return json(res, 200, { ok: true });
+      case 'GET /broken': return send(res, 500, 'text/plain; charset=utf-8', 'Internal Server Error');
+      default: return send(res, 404, 'text/plain', 'Not Found');
+    }
+  };
+}
+
+/** `fixed`: номера посеянных багов корзины, которые исправлены (по умолчанию из DEMO_FIXED=1,2,3). */
+export function startDemoApp(port = 0, { fixed } = {}) {
   return new Promise((resolve, reject) => {
-    const server = createServer(handler);
+    const server = createServer(createHandler(fixed ?? parseFixed(process.env.DEMO_FIXED)));
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => {
       const { port: p } = server.address();
