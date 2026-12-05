@@ -27,18 +27,44 @@ export function isClientAbortCall(args: unknown[]): boolean {
 
 export interface NoiseTracker {
   /**
-   * Вызывать, когда mockttp сообщил об обрыве downstream: событие rule-event
-   * `passthrough-abort` с downstreamAborted=true (приходит синхронно перед строкой
-   * в stderr, поэтому надёжнее общего `abort`) либо `abort` без ошибки.
+   * Вызывать, когда mockttp сообщил об обрыве downstream: rule-event `passthrough-abort`
+   * с downstreamAborted=true (приходит синхронно перед строкой в stderr, поэтому надёжнее
+   * общего `abort`) либо `abort` без ошибки. requestId убирает дубль: один запрос даёт
+   * обе нотификации. Каждый обрыв глушит не более одной строки.
    */
-  noteDownstreamAbort(): void;
+  noteDownstreamAbort(requestId: string): void;
   suppressed(): number;
   release(): void;
 }
 
-const trackers = new Set<{ aborts: number[]; count: number }>();
+interface Tracker {
+  aborts: Map<string, number>;
+  count: number;
+}
+interface Held {
+  timer: NodeJS.Timeout;
+  flush(): void;
+}
+const trackers = new Set<Tracker>();
+const held = new Set<Held>();
 let wrapper: typeof console.error | undefined;
 let original: typeof console.error | undefined;
+
+/** Съедает один подходящий по времени обрыв; true, если строку надо заглушить. */
+function consumeAbort(t0: number, now: number): Tracker | undefined {
+  for (const t of trackers) {
+    for (const [id, at] of t.aborts) {
+      if (now - at > WINDOW_MS + HOLD_MS) t.aborts.delete(id); // устарел
+    }
+    for (const [id, at] of t.aborts) {
+      if (at >= t0 - WINDOW_MS && at <= t0 + HOLD_MS + WINDOW_MS) {
+        t.aborts.delete(id);
+        return t;
+      }
+    }
+  }
+  return undefined;
+}
 
 function install(): void {
   if (wrapper) return;
@@ -48,11 +74,22 @@ function install(): void {
     if (wrapper !== w || !isClientAbortCall(args)) return orig.apply(this, args as []);
     const t0 = Date.now();
     const self = this;
-    setTimeout(() => {
-      const hit = [...trackers].find((t) => t.aborts.some((a) => a >= t0 - WINDOW_MS && a <= t0 + HOLD_MS + WINDOW_MS));
-      if (hit) hit.count++;
-      else orig.apply(self, args as []);
-    }, HOLD_MS);
+    const h: Held = {
+      timer: setTimeout(() => {
+        held.delete(h);
+        const hit = consumeAbort(t0, Date.now());
+        if (hit) hit.count++;
+        else orig.apply(self, args as []);
+      }, HOLD_MS),
+      // при снятии фильтра удержанная строка печатается сразу, без подавления
+      flush() {
+        clearTimeout(h.timer);
+        held.delete(h);
+        orig.apply(self, args as []);
+      },
+    };
+    h.timer.unref();
+    held.add(h);
   } as typeof console.error;
   wrapper = w;
   console.error = w;
@@ -60,12 +97,12 @@ function install(): void {
 
 export function installMockttpNoiseFilter(): NoiseTracker {
   install();
-  const t = { aborts: [] as number[], count: 0 };
+  const t: Tracker = { aborts: new Map(), count: 0 };
   trackers.add(t);
   let released = false;
   return {
-    noteDownstreamAbort() {
-      t.aborts.push(Date.now());
+    noteDownstreamAbort(requestId) {
+      if (!t.aborts.has(requestId)) t.aborts.set(requestId, Date.now());
     },
     suppressed: () => t.count,
     release() {
@@ -73,6 +110,7 @@ export function installMockttpNoiseFilter(): NoiseTracker {
       released = true;
       trackers.delete(t);
       if (trackers.size === 0 && wrapper) {
+        for (const h of [...held]) h.flush();
         // Если console.error успели заменить, чужую подмену не трогаем, а наш враппер делаем сквозным.
         if (console.error === wrapper) console.error = original!;
         wrapper = undefined;

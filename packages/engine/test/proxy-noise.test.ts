@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createServer, request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { startProxy, type GreenproofProxy } from '../src/proxy/proxy.js';
-import { isClientAbortCall } from '../src/proxy/mockttp-noise.js';
+import { installMockttpNoiseFilter, isClientAbortCall } from '../src/proxy/mockttp-noise.js';
 
 let servers: Server[] = [];
 let proxies: GreenproofProxy[] = [];
@@ -110,6 +110,35 @@ describe('mockttp noise filter', () => {
     console.error('x', 1);
     console.error('Failed to handle request:', 'socket hang up');
     expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it('каждый обрыв глушит одну строку: 2 обрыва + 3 строки -> печатается одна, счётчик 2', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const t = installMockttpNoiseFilter();
+    try {
+      t.noteDownstreamAbort('a');
+      t.noteDownstreamAbort('a'); // дубль того же запроса не считается
+      t.noteDownstreamAbort('b');
+      console.error('Failed to handle request:', 'socket hang up');
+      console.error('Failed to handle request:', 'socket hang up');
+      console.error('Failed to handle request:', 'read ECONNRESET'); // настоящий сбой upstream
+      await sleep(400);
+      expect(t.suppressed()).toBe(2);
+      expect(printed(spy)).toEqual(['Failed to handle request: read ECONNRESET']);
+    } finally {
+      t.release();
+    }
+  });
+
+  it('release снимает фильтр и сразу печатает удержанные строки', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const t = installMockttpNoiseFilter();
+    console.error('Failed to handle request:', 'socket hang up');
+    expect(spy).not.toHaveBeenCalled();
+    t.release();
+    expect(printed(spy)).toEqual(['Failed to handle request: socket hang up']);
+    await sleep(250);
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 
   it('isClientAbortCall: только точный префикс и набор обрывов', () => {

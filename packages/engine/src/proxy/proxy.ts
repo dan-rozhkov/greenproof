@@ -211,16 +211,16 @@ export async function startProxy(opts: {
   };
   await server.on('response', (res) => flushLeft(res.id, res.statusCode));
   const noise = installMockttpNoiseFilter();
-  await server.on('abort', (req) => {
-    if (!req.error) noise.noteDownstreamAbort();
-    flushLeft(req.id, 0);
-  });
-
-  await server.on('rule-event', (ev) => {
-    if (ev.eventType === 'passthrough-abort' && (ev.eventData as { downstreamAborted?: boolean }).downstreamAborted) noise.noteDownstreamAbort();
-  });
-
   try {
+    await server.on('abort', (req) => {
+      if (!req.error) noise.noteDownstreamAbort(req.id);
+      flushLeft(req.id, 0);
+    });
+    await server.on('rule-event', (ev) => {
+      if (ev.eventType === 'passthrough-abort' && (ev.eventData as { downstreamAborted?: boolean }).downstreamAborted) {
+        noise.noteDownstreamAbort(ev.requestId);
+      }
+    });
     await server.start(opts.port);
   } catch (e) {
     noise.release();
