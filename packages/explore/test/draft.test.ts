@@ -30,10 +30,25 @@ const fake = (laws: unknown): ModelClient => ({
 });
 
 describe('draftLaws', () => {
+  it('зовёт модель через новый клиент; промпт не упоминает конкретного вендора', async () => {
+    const seen: { system?: string; structured?: string; purpose?: string } = {};
+    const model = createModelClient({
+      model: { api_key_env: 'K', structured: 'prompt', base_url: 'https://x.example/v1', id: 'm' },
+      budgetUsd: 5,
+      secrets: [],
+      transport: async (b) => {
+        Object.assign(seen, { system: b.system, structured: b.structured, purpose: b.purpose });
+        return { text: '{"laws":[]}', inputTokens: 1, outputTokens: 1, stop: 'end_turn' };
+      },
+    });
+    await draftLaws(ctx, model, 'dashboard');
+    expect(seen).toMatchObject({ structured: 'prompt', purpose: 'laws-dashboard' });
+    expect(seen.system).not.toMatch(/claude|anthropic/i);
+  });
   it('кассета: два закона остаются, закон без наблюдений отброшен', async () => {
     process.env.GREENPROOF_MODEL_MODE = 'replay';
     process.env.GREENPROOF_MODEL_CASSETTE = cassetteDir;
-    const model = createModelClient({ model: { id: 'claude-opus-5-5', effort: 'high' }, budgetUsd: 5, secrets: [] });
+    const model = createModelClient({ model: { api_key_env: 'K', structured: 'json_schema' }, budgetUsd: 5, secrets: [] });
     const { drafts, dropped, droppedObserves } = await draftLaws(ctx, model, 'dashboard');
     expect(drafts).toHaveLength(2);
     expect(drafts[0]!.observes).toEqual([{ net: 'GET /api/plan', json: '$.plan' }, { screen: { role: 'heading', name: 'Pro' } }]);

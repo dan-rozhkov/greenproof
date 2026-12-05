@@ -10,8 +10,19 @@ export interface ExploreConfig {
   reset?: string;
   forbid: ForbidRule[];
   login?: ExploreLogin;
-  budget: { model_usd: number; browser_minutes: number; stories: number };
-  model: { id: string; effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
+  budget: { model_usd: number; model_tokens: number; browser_minutes: number; stories: number };
+  model: {
+    /** Адрес OpenAI-совместимого API; по умолчанию GREENPROOF_LLM_BASE_URL. */
+    base_url?: string;
+    /** Идентификатор модели; по умолчанию GREENPROOF_LLM_MODEL. */
+    id?: string;
+    api_key_env: string;
+    structured: 'json_schema' | 'json_object' | 'prompt';
+    reasoning_effort?: 'low' | 'medium' | 'high';
+    /** $ за 1M токенов. */
+    price?: { input: number; output: number };
+    headers?: Record<string, string>;
+  };
 }
 
 export const AREA_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -59,18 +70,29 @@ const schema = z
     budget: z
       .object({
         model_usd: z.number().positive().default(5),
+        model_tokens: z.number().int().positive().default(300000),
         browser_minutes: z.number().positive().default(30),
         stories: z.number().int().positive().default(120),
       })
       .strict()
-      .default({ model_usd: 5, browser_minutes: 30, stories: 120 }),
+      .default({ model_usd: 5, model_tokens: 300000, browser_minutes: 30, stories: 120 }),
     model: z
       .object({
-        id: z.string().min(1).default('claude-opus-5-5'),
-        effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).default('high'),
+        base_url: z.string().url().optional(),
+        id: z.string().min(1).optional(),
+        api_key_env: z.string().min(1).default('GREENPROOF_LLM_API_KEY'),
+        structured: z.enum(['json_schema', 'json_object', 'prompt']).default('json_schema'),
+        reasoning_effort: z.enum(['low', 'medium', 'high']).optional(),
+        price: z.object({ input: z.number().nonnegative(), output: z.number().nonnegative() }).strict().optional(),
+        headers: z.record(z.string(), z.string()).optional(),
       })
       .strict()
-      .default({ id: 'claude-opus-5-5', effort: 'high' }),
+      .transform((m) => ({
+        ...m,
+        base_url: m.base_url ?? (process.env.GREENPROOF_LLM_BASE_URL || undefined),
+        id: m.id ?? (process.env.GREENPROOF_LLM_MODEL || undefined),
+      }))
+      .prefault({}),
   })
   .strict();
 

@@ -9,8 +9,8 @@ describe('loadExploreConfig', () => {
   it('defaults', () => {
     const c = loadExploreConfig({ areas: { billing: { entry: '/billing' } } });
     expect(c.forbid).toEqual([]);
-    expect(c.budget).toEqual({ model_usd: 5, browser_minutes: 30, stories: 120 });
-    expect(c.model).toEqual({ id: 'claude-opus-5-5', effort: 'high' });
+    expect(c.budget).toEqual({ model_usd: 5, model_tokens: 300000, browser_minutes: 30, stories: 120 });
+    expect(c.model).toEqual({ api_key_env: 'GREENPROOF_LLM_API_KEY', structured: 'json_schema', base_url: undefined, id: undefined });
     expect(c.login).toBeUndefined();
   });
 
@@ -51,10 +51,25 @@ describe('loadExploreConfig', () => {
     const c = loadExploreConfig({
       areas: { a: { entry: '/a' } },
       budget: { model_usd: 1 },
-      model: { id: 'claude-sonnet-5-5', effort: 'low' },
+      model: { id: 'm1', base_url: 'https://openrouter.ai/api/v1', reasoning_effort: 'low', structured: 'json_object', price: { input: 1, output: 2 }, headers: { 'X-Title': 'gp' } },
     });
-    expect(c.budget).toEqual({ model_usd: 1, browser_minutes: 30, stories: 120 });
-    expect(c.model).toEqual({ id: 'claude-sonnet-5-5', effort: 'low' });
+    expect(c.budget).toEqual({ model_usd: 1, model_tokens: 300000, browser_minutes: 30, stories: 120 });
+    expect(c.model).toMatchObject({ id: 'm1', base_url: 'https://openrouter.ai/api/v1', reasoning_effort: 'low', structured: 'json_object', price: { input: 1, output: 2 }, headers: { 'X-Title': 'gp' } });
+  });
+
+  it('model: base_url и id по умолчанию из env; неизвестные ключи и effort xhigh отклоняются', () => {
+    const saved = { u: process.env.GREENPROOF_LLM_BASE_URL, m: process.env.GREENPROOF_LLM_MODEL };
+    process.env.GREENPROOF_LLM_BASE_URL = 'http://localhost:11434/v1';
+    process.env.GREENPROOF_LLM_MODEL = 'llama3';
+    try {
+      const c = loadExploreConfig({ areas: { a: { entry: '/a' } } });
+      expect(c.model).toMatchObject({ base_url: 'http://localhost:11434/v1', id: 'llama3' });
+      expect(loadExploreConfig({ areas: { a: { entry: '/a' } }, model: { id: 'x' } }).model.id).toBe('x');
+      expect(() => loadExploreConfig({ areas: { a: { entry: '/a' } }, model: { effort: 'high' } })).toThrow(/model/);
+      expect(() => loadExploreConfig({ areas: { a: { entry: '/a' } }, model: { reasoning_effort: 'xhigh' } })).toThrow(/model/);
+    } finally {
+      for (const [k, v] of [['GREENPROOF_LLM_BASE_URL', saved.u], ['GREENPROOF_LLM_MODEL', saved.m]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
   });
 
   it('undefined/не объект → понятная ошибка', () => {
