@@ -23,6 +23,8 @@ export interface GreenproofProxy {
   takeLog(): RequestLogEntry[];
   /** Резолвится, когда нет запросов в полёте, или по истечении timeoutMs. */
   idle(timeoutMs?: number): Promise<void>;
+  /** Сколько строк mockttp про обрыв клиента подавлено (подтверждено событием abort). */
+  suppressedAborts(): number;
   stop(): Promise<void>;
 }
 
@@ -208,13 +210,20 @@ export async function startProxy(opts: {
     });
   };
   await server.on('response', (res) => flushLeft(res.id, res.statusCode));
-  await server.on('abort', (req) => flushLeft(req.id, 0));
+  const noise = installMockttpNoiseFilter();
+  await server.on('abort', (req) => {
+    if (!req.error) noise.noteDownstreamAbort();
+    flushLeft(req.id, 0);
+  });
 
-  const removeNoiseFilter = installMockttpNoiseFilter();
+  await server.on('rule-event', (ev) => {
+    if (ev.eventType === 'passthrough-abort' && (ev.eventData as { downstreamAborted?: boolean }).downstreamAborted) noise.noteDownstreamAbort();
+  });
+
   try {
     await server.start(opts.port);
   } catch (e) {
-    removeNoiseFilter();
+    noise.release();
     throw e;
   }
 
@@ -228,6 +237,7 @@ export async function startProxy(opts: {
       const end = Date.now() + timeoutMs;
       while (inflight.size > 0 && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
     },
+    suppressedAborts: () => noise.suppressed(),
     takeLog() {
       const out = log;
       log = [];
@@ -240,7 +250,7 @@ export async function startProxy(opts: {
       try {
         await server.stop();
       } finally {
-        removeNoiseFilter();
+        noise.release();
       }
     },
   };

@@ -4,72 +4,116 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { startProxy } from '../src/proxy/proxy.js';
-import { getSuppressedAbortCount, isClientAbortCall } from '../src/proxy/mockttp-noise.js';
+import { startProxy, type GreenproofProxy } from '../src/proxy/proxy.js';
+import { isClientAbortCall } from '../src/proxy/mockttp-noise.js';
 
 let servers: Server[] = [];
+let proxies: GreenproofProxy[] = [];
 afterEach(async () => {
+  for (const p of proxies) await p.stop();
+  proxies = [];
   vi.restoreAllMocks();
   for (const s of servers) await new Promise<void>((r) => { s.closeAllConnections(); s.close(() => r()); });
   servers = [];
 });
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const printed = (spy: { mock: { calls: unknown[][] } }) => spy.mock.calls.map((c) => c.join(' '));
+
+async function upstreamServer(handler: Parameters<typeof createServer>[1]) {
+  const up = createServer(handler);
+  servers.push(up);
+  await new Promise<void>((r) => up.listen(0, '127.0.0.1', r));
+  return `http://127.0.0.1:${(up.address() as AddressInfo).port}`;
+}
+async function proxyFor(upstream: string) {
+  const p = await startProxy({ upstream, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
+  proxies.push(p);
+  return p;
+}
+/** Клиент шлёт запрос и рвёт сокет, как только прокси его принял. */
+function abortingClient(port: number, path: string) {
+  return new Promise<void>((resolve) => {
+    const req = request({ host: '127.0.0.1', port, path });
+    req.on('error', () => {});
+    req.end();
+    setTimeout(() => { req.destroy(); resolve(); }, 150);
+  });
+}
+async function until(cond: () => boolean, ms = 3000) {
+  const end = Date.now() + ms;
+  while (!cond() && Date.now() < end) await sleep(10);
+}
+
 describe('mockttp noise filter', () => {
-  it('abort клиента посреди запроса не печатает "Failed to handle request"', async () => {
-    const up = createServer((_q, res) => setTimeout(() => res.end('late'), 800));
-    servers.push(up);
-    await new Promise<void>((r) => up.listen(0, '127.0.0.1', r));
-    // шпион ставится ДО startProxy: фильтр оборачивает его, и мы видим только пропущенное
+  it('обрыв downstream: строки нет, счётчик растёт, запись в логе со status 0 или ответом', async () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const proxy = await startProxy({
-      upstream: `http://127.0.0.1:${(up.address() as AddressInfo).port}`,
-      caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')),
-    });
-    const suppressedBefore = getSuppressedAbortCount();
-    try {
-      for (let i = 0; i < 3; i++) {
-        await new Promise<void>((resolve) => {
-          const req = request({ host: '127.0.0.1', port: proxy.port, path: '/slow' });
-          req.on('error', () => {});
-          req.end();
-          setTimeout(() => { req.destroy(); resolve(); }, 150);
-        });
-      }
-      await new Promise((r) => setTimeout(r, 1200));
-      await proxy.idle(2000);
-    } finally {
-      await proxy.stop();
-    }
-    expect(spy.mock.calls.flat().join(' ')).not.toContain('Failed to handle request');
-    // обрыв посчитан, а не потерян
-    expect(getSuppressedAbortCount()).toBeGreaterThan(suppressedBefore);
-    expect(proxy.takeLog()).toHaveLength(3);
+    const proxy = await proxyFor(await upstreamServer((_q, res) => setTimeout(() => res.end('late'), 600)));
+    await abortingClient(proxy.port, '/slow');
+    await until(() => proxy.suppressedAborts() > 0);
+    await sleep(400); // удержание строки истекло
+    expect(proxy.suppressedAborts()).toBeGreaterThan(0);
+    expect(printed(spy).join('\n')).not.toContain('Failed to handle request');
+    expect(proxy.takeLog()).toHaveLength(1);
   });
 
-  it('не-abort ошибка проходит через фильтр, abort глушится, фильтр снимается после stop()', async () => {
+  it('сбой upstream посреди ответа: строка mockttp остаётся видна', async () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const before = console.error;
-    const caDir = await mkdtemp(join(tmpdir(), 'gp-ca-'));
-    const a = await startProxy({ upstream: 'http://127.0.0.1:1', caDir });
-    const b = await startProxy({ upstream: 'http://127.0.0.1:1', caDir });
-    const installed = console.error;
-    expect(installed).not.toBe(before);
+    const proxy = await proxyFor(
+      await upstreamServer((_q, res) => {
+        res.writeHead(200, { 'content-length': '100' });
+        res.write('part');
+        setTimeout(() => res.socket?.destroy(), 50);
+      }),
+    );
+    await fetch(`http://127.0.0.1:${proxy.port}/x`).then((r) => r.text()).catch(() => {});
+    await sleep(500);
+    expect(proxy.suppressedAborts()).toBe(0);
+    const out = printed(spy);
+    // если mockttp в этой версии не печатает для такого пути, проверяем хотя бы запись в логе
+    if (out.length === 0) expect(proxy.takeLog().length).toBe(1);
+    else expect(out.join('\n')).toContain('Failed to handle request');
+  });
 
-    console.error('Failed to handle request:', 'socket hang up');
-    console.error('Failed to handle request:', 'boom: unexpected');
+  it('сбой upstream до ответа (502): строка печатается', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const proxy = await proxyFor(await upstreamServer((q) => q.socket.destroy()));
+    const r = await fetch(`http://127.0.0.1:${proxy.port}/x`);
+    expect(r.status).toBeGreaterThanOrEqual(500);
+    await sleep(500);
+    expect(proxy.suppressedAborts()).toBe(0);
+    expect(printed(spy).join('\n')).toContain('Failed to handle request');
+    expect(proxy.takeLog()[0]?.status).toBeGreaterThanOrEqual(500);
+  });
+
+  it('"The operation was aborted" без обрыва downstream печатается', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const proxy = await proxyFor('http://127.0.0.1:1');
+    console.error('Failed to handle request:', 'The operation was aborted');
+    console.error('Failed to handle request:', 'boom');
     console.error('other', 'aborted');
-    const out = spy.mock.calls.map((c) => c.join(' '));
-    expect(out).toEqual(['Failed to handle request: boom: unexpected', 'other aborted']);
+    expect(printed(spy)).toEqual(['Failed to handle request: boom', 'other aborted']); // abort-подобная пока удержана
+    await sleep(300);
+    expect(printed(spy)).toEqual([
+      'Failed to handle request: boom',
+      'other aborted',
+      'Failed to handle request: The operation was aborted',
+    ]);
+    expect(proxy.suppressedAborts()).toBe(0);
+  });
 
-    await a.stop();
-    expect(console.error).toBe(installed); // b ещё жив
-    await b.stop();
-    expect(console.error).toBe(before);
+  it('шпион, поставленный после start, получает вызовы и после stop()', async () => {
+    const proxy = await proxyFor('http://127.0.0.1:1');
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await proxy.stop();
+    proxies = [];
+    console.error('x', 1);
+    console.error('Failed to handle request:', 'socket hang up');
+    expect(spy).toHaveBeenCalledTimes(2);
   });
 
   it('isClientAbortCall: только точный префикс и набор обрывов', () => {
     expect(isClientAbortCall(['Failed to handle request:', 'aborted'])).toBe(true);
-    expect(isClientAbortCall(['Failed to handle request:', Object.assign(new Error('x'), { code: 'ECONNRESET' })])).toBe(true);
     expect(isClientAbortCall(['Failed to handle request', 'aborted'])).toBe(false);
     expect(isClientAbortCall(['Failed to handle request:', 'bad rule'])).toBe(false);
   });

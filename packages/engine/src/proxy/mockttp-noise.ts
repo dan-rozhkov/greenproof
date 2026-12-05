@@ -1,15 +1,22 @@
 /**
  * mockttp печатает `console.error("Failed to handle request:", message)` на любую
- * ошибку обработчика, в том числе на обрыв клиента (таймаут теста, kill дерева процессов).
- * Опции для отключения нет, поэтому на время жизни прокси ставится узкий фильтр:
- * глушатся только вызовы с первым аргументом ровно "Failed to handle request:" и
- * сообщением из набора обрывов клиента. Всё остальное, включая прочие ошибки прокси,
- * идёт в stderr без изменений (решение: другие ошибки остаются видны в stderr).
- * Обрыв при этом не теряется: лог-запись получает status 0 (событие `abort`),
- * а число подавленных строк доступно через getSuppressedAbortCount().
+ * ошибку обработчика: и на обрыв клиента (таймаут теста, kill дерева процессов),
+ * и на настоящий сбой upstream (тот же "socket hang up", "ECONNRESET"). Опции для
+ * отключения нет, а по тексту их не различить, поэтому фильтр коррелирует строку с
+ * событием mockttp об обрыве downstream (rule-event `passthrough-abort` с downstreamAborted или `abort` без ошибки): совпадающая по тексту
+ * строка удерживается HOLD_MS и глушится, только если рядом по времени (±WINDOW_MS)
+ * было такое событие. Иначе она печатается без изменений (решение: прочие ошибки
+ * остаются видны в stderr). Подавленные обрывы считает прокси (suppressedAborts()),
+ * лог-запись обрыва получает status 0 из того же события.
+ *
+ * Фильтр действует на весь процесс, пока жив хотя бы один прокси (ссылки считаются),
+ * и трогает только вызовы с первым аргументом ровно "Failed to handle request:".
+ * Всё остальное проходит сквозь него синхронно и без изменений.
  */
 const PREFIX = 'Failed to handle request:';
 const CLIENT_ABORT = /socket hang up|\baborted\b|ECONNRESET|EPIPE|write after end|premature close/i;
+const HOLD_MS = 150;
+const WINDOW_MS = 300;
 
 export function isClientAbortCall(args: unknown[]): boolean {
   if (args[0] !== PREFIX) return false;
@@ -18,34 +25,59 @@ export function isClientAbortCall(args: unknown[]): boolean {
   return CLIENT_ABORT.test(msg);
 }
 
-let refs = 0;
-let original: typeof console.error | undefined;
-let suppressed = 0;
-
-export function getSuppressedAbortCount(): number {
-  return suppressed;
+export interface NoiseTracker {
+  /**
+   * Вызывать, когда mockttp сообщил об обрыве downstream: событие rule-event
+   * `passthrough-abort` с downstreamAborted=true (приходит синхронно перед строкой
+   * в stderr, поэтому надёжнее общего `abort`) либо `abort` без ошибки.
+   */
+  noteDownstreamAbort(): void;
+  suppressed(): number;
+  release(): void;
 }
 
-/** Ставит фильтр (с подсчётом ссылок); возвращает функцию снятия. */
-export function installMockttpNoiseFilter(): () => void {
-  if (refs++ === 0) {
-    const orig = console.error;
-    original = orig;
-    console.error = function (this: unknown, ...args: unknown[]) {
-      if (isClientAbortCall(args)) {
-        suppressed++;
-        return;
-      }
-      return orig.apply(this, args as []);
-    };
-  }
+const trackers = new Set<{ aborts: number[]; count: number }>();
+let wrapper: typeof console.error | undefined;
+let original: typeof console.error | undefined;
+
+function install(): void {
+  if (wrapper) return;
+  const orig = console.error;
+  original = orig;
+  const w = function (this: unknown, ...args: unknown[]) {
+    if (wrapper !== w || !isClientAbortCall(args)) return orig.apply(this, args as []);
+    const t0 = Date.now();
+    const self = this;
+    setTimeout(() => {
+      const hit = [...trackers].find((t) => t.aborts.some((a) => a >= t0 - WINDOW_MS && a <= t0 + HOLD_MS + WINDOW_MS));
+      if (hit) hit.count++;
+      else orig.apply(self, args as []);
+    }, HOLD_MS);
+  } as typeof console.error;
+  wrapper = w;
+  console.error = w;
+}
+
+export function installMockttpNoiseFilter(): NoiseTracker {
+  install();
+  const t = { aborts: [] as number[], count: 0 };
+  trackers.add(t);
   let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    if (--refs === 0 && original) {
-      console.error = original;
-      original = undefined;
-    }
+  return {
+    noteDownstreamAbort() {
+      t.aborts.push(Date.now());
+    },
+    suppressed: () => t.count,
+    release() {
+      if (released) return;
+      released = true;
+      trackers.delete(t);
+      if (trackers.size === 0 && wrapper) {
+        // Если console.error успели заменить, чужую подмену не трогаем, а наш враппер делаем сквозным.
+        if (console.error === wrapper) console.error = original!;
+        wrapper = undefined;
+        original = undefined;
+      }
+    },
   };
 }
