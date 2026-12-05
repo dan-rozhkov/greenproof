@@ -4,3 +4,4 @@ dist/
 *.tsbuildinfo
 reports/
 test-results/
+**/playwright/.auth/
