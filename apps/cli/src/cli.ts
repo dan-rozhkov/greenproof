@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { rmSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createInterface } from 'node:readline/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Command } from 'commander';
@@ -22,6 +23,28 @@ import {
   type Report,
   type StandCheck,
 } from '@greenproof/engine';
+import {
+  LoginError,
+  ModelAuthError,
+  ModelBudgetError,
+  ModelOutputError,
+  ModelRefusalError,
+  collectContext,
+  createModelClient,
+  draftLaws,
+  loadExploreConfig,
+  loadLaws,
+  lawsPath,
+  mergeDraft,
+  runLawMap,
+  saveLaws,
+  walkArea,
+  writeExploreReport,
+  type DroppedObserve,
+  type ExploreReport,
+  type LawMapRow,
+  type LawsFile,
+} from '@greenproof/explore';
 
 /** Ошибка конфигурации или стенда: код выхода 2. */
 class UserError extends Error {}
@@ -237,6 +260,265 @@ program
     if (killedBy) {
       console.error('Прервано');
       process.exit(killedBy === 'SIGINT' ? 130 : 143);
+    }
+  });
+
+const STATUS_LINE: Record<LawMapRow['status'], string> = {
+  caught: 'пойман',
+  caught_accidental: 'пойман случайно',
+  touched: 'тронут, не пойман',
+  touched_unverifiable: 'тронут, проверить нельзя без оракула',
+  hole: 'дыра',
+  unknown: 'неизвестно: чувствительность недоступна',
+  indeterminate: 'не определено: прогон неполный',
+};
+
+function exploreSummary(r: ExploreReport, htmlPath: string, laws: boolean): string {
+  const n = (s: string) => r.laws.filter((l) => l.status === s).length;
+  const lines = [pc.bold(`Законы области ${r.area}: ${n('accepted')} принято, ${n('draft')} черновиков, ${n('rejected')} отклонено`)];
+  if (r.sensitivity.status === 'unavailable') {
+    lines.push(pc.yellow(`Чувствительность недоступна: ${r.sensitivity.reason ?? 'причина не указана'}`));
+  }
+  for (const row of r.map ?? []) lines.push(`${row.lawId}: ${STATUS_LINE[row.status]}${row.tests.length ? ` (тесты: ${row.tests.length})` : ''}`);
+  if (r.degraded.includes('model-budget')) lines.push(pc.yellow('Бюджет модели исчерпан: отчёт частичный.'));
+  if (r.partial && !r.degraded.includes('model-budget')) lines.push(pc.yellow('Проверено частично: бюджет закончился раньше, чем проверены все пары.'));
+  if (laws) lines.push('Оракул и истории появятся в следующей версии — построена карта законов.');
+  lines.push(`Отчёт: ${htmlPath}`);
+  return lines.join('\n');
+}
+
+/** Ждёт Enter на TTY; Ctrl-C на паузе — как сигнал (код 130). */
+async function waitEnter(file: string): Promise<void> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const ac = new AbortController();
+  rl.on('SIGINT', () => ac.abort());
+  try {
+    await rl.question(`Проверьте файл: ${file}, поставьте status: accepted. Enter — продолжить, Ctrl-C — выйти\n`, { signal: ac.signal });
+  } catch (e) {
+    if (ac.signal.aborted) throw new ExploreInterrupted('SIGINT');
+    throw e;
+  } finally {
+    rl.close();
+  }
+}
+
+class ExploreInterrupted extends Error {
+  constructor(readonly signal: NodeJS.Signals) {
+    super('interrupted');
+  }
+}
+
+/** Законы человека → читаемая ошибка конфигурации (код 2). */
+async function readLaws(path: string, area: string): Promise<LawsFile | null> {
+  try {
+    return await loadLaws(path, area);
+  } catch (e) {
+    throw new UserError((e as Error).message);
+  }
+}
+
+program
+  .command('explore')
+  .argument('<area>', 'область из explore.areas в greenproof.yml')
+  .argument('[dir]', 'каталог набора с greenproof.yml', '.')
+  .option('--out <dir>', 'куда писать отчёт', 'greenproof-report')
+  .option('--base-url <url>', 'перекрывает app.base_url')
+  .option('--laws-only', 'остановиться после законов и построить карту законов')
+  .option('--insecure-tls', 'не проверять TLS-сертификат стенда (самоподписанный или внутренний CA)')
+  .option('--json', 'печатать JSON отчёта вместо сводки')
+  .action(async (area: string, dirArg: string, o: { out: string; baseUrl?: string; lawsOnly?: boolean; insecureTls?: boolean; json?: boolean }) => {
+    const egressProxy = egressProxyEnv();
+    const dir = resolve(dirArg);
+    let config;
+    try {
+      config = await loadConfig(dir, o.baseUrl !== undefined ? { base_url: o.baseUrl } : {});
+    } catch (e) {
+      throw new UserError((e as Error).message);
+    }
+    if (o.insecureTls) config.app.insecure_tls = true;
+    let cfg;
+    try {
+      cfg = loadExploreConfig(config.explore);
+    } catch (e) {
+      throw new UserError((e as Error).message);
+    }
+    const areaCfg = cfg.areas[area];
+    if (!areaCfg) throw new UserError(`Область "${area}" не найдена. Доступные области: ${Object.keys(cfg.areas).join(', ')}`);
+    let file: string;
+    try {
+      file = lawsPath(dir, area);
+    } catch (e) {
+      throw new UserError((e as Error).message);
+    }
+    let laws = await readLaws(file, area);
+
+    const url = config.app.base_url;
+    try {
+      parseStandTarget(url);
+    } catch {
+      throw new UserError('Некорректный base_url');
+    }
+    const probe = await probeStand(config, egressProxy);
+    if (!probe.ok) {
+      if (probe.code === 'stand_mismatch') throw new UserError(probe.message);
+      if (probe.tls !== undefined) throw new UserError(`Сертификат стенда не принят: ${probe.tls}. Если это тестовый стенд, добавьте --insecure-tls`);
+      throw new UserError(`Стенд недоступен: ${safeBaseUrl(url)}. Укажите доступный base_url или запустите агента в CI (модель B)`);
+    }
+    const proxyPort = parsePort(process.env.GREENPROOF_PROXY_PORT);
+    const secrets = Object.entries(process.env)
+      .filter(([k, v]) => k.startsWith('GREENPROOF_SECRET_') && v)
+      .map(([, v]) => v as string);
+
+    const startedAt = new Date();
+    const ac = new AbortController();
+    let killedBy: NodeJS.Signals | undefined;
+    let mapping = false;
+    let workDir: string | undefined;
+    const cleanup = () => {
+      if (workDir) rmSync(workDir, { recursive: true, force: true });
+    };
+    const onSignal = (sig: NodeJS.Signals) => {
+      // вне прогона карты прерывать нечего: выходим сразу; во время прогона — один раз мягко, второй раз жёстко
+      if (killedBy || !mapping) {
+        killAllActive();
+        cleanup();
+        process.exit(sig === 'SIGINT' ? 130 : 143);
+      }
+      killedBy = sig;
+      ac.abort();
+    };
+    const onInt = () => onSignal('SIGINT');
+    const onTerm = () => onSignal('SIGTERM');
+    process.on('SIGINT', onInt);
+    process.on('SIGTERM', onTerm);
+
+    let modelCalled = false;
+    let spentUsd = 0;
+    let dropped: ExploreReport['dropped'] = [];
+    let droppedObserves: DroppedObserve[] = [];
+    let truncated: string[] = [];
+    const degraded: ExploreReport['degraded'] = [];
+    let partialModel = false;
+    try {
+      const walk = await walkArea({
+        dir,
+        baseUrl: url,
+        entry: areaCfg.entry,
+        ...(cfg.login ? { login: cfg.login } : {}),
+        forbid: cfg.forbid,
+        secrets,
+        env: config.env,
+        insecureTls: config.app.insecure_tls,
+        timeoutMs: 60_000,
+        ...(egressProxy ? { egressProxy } : {}),
+      });
+
+      const hasLaws = (f: LawsFile | null) => !!f && f.laws.some((l) => l.status === 'accepted' || l.status === 'draft');
+      if (!hasLaws(laws)) {
+        const known = {
+          accepted: (laws?.laws ?? []).filter((l) => l.status === 'accepted').map((l) => l.text),
+          rejected: (laws?.laws ?? []).filter((l) => l.status === 'rejected').map((l) => l.text),
+        };
+        const model = createModelClient({ model: cfg.model, budgetUsd: cfg.budget.model_usd, secrets });
+        try {
+          const ctx = await collectContext({ dir, area, areaCfg, walk, ...(cfg.login ? { login: cfg.login } : {}) });
+          truncated = ctx.truncated;
+          modelCalled = true;
+          const res = await draftLaws(ctx, model, area, known);
+          dropped = res.dropped;
+          droppedObserves = res.droppedObserves;
+          const merged = mergeDraft(laws, area, res.drafts);
+          await saveLaws(file, merged);
+          laws = merged;
+          const n = merged.laws.filter((l) => l.status === 'draft').length;
+          console.error(`Законы: предлагаю ${n} → ${file}`);
+        } catch (e) {
+          if (e instanceof ModelAuthError) throw new UserError(e.message);
+          if (e instanceof ModelRefusalError || e instanceof ModelOutputError) throw new Error(`Модель: ${e.message}. Файл законов не менялся.`);
+          if (!(e instanceof ModelBudgetError)) throw e;
+          partialModel = true;
+          degraded.push('model-budget');
+          console.error(pc.yellow(e.message));
+        } finally {
+          spentUsd = model.spentUsd;
+        }
+      }
+
+      const accepted = () => (laws?.laws ?? []).filter((l) => l.status === 'accepted').length;
+      const drafts = () => (laws?.laws ?? []).filter((l) => l.status === 'draft').length;
+      if (!partialModel) {
+        if (drafts() > 0 && process.stdin.isTTY && process.stdout.isTTY) {
+          await waitEnter(file);
+          laws = await readLaws(file, area);
+        }
+        if (accepted() === 0) {
+          console.error(drafts() > 0 ? `Законы ждут проверки: ${file}` : `Нет законов для проверки: модель ничего не предложила (или все законы отклонены): ${file}`);
+          process.exitCode = 4;
+          return;
+        }
+        if (drafts() > 0) console.error(`Черновиков в файле: ${drafts()}; в карту идут только принятые законы.`);
+      }
+
+      let map: { report: Awaited<ReturnType<typeof runLawMap>>['report']; rows: LawMapRow[] } | null = null;
+      if (!partialModel && accepted() > 0) {
+        workDir = await mkdtemp(join(tmpdir(), 'greenproof-explore-'));
+        mapping = true;
+        try {
+          map = await runLawMap({
+            dir,
+            config,
+            laws: laws!.laws,
+            area,
+            walk,
+            workDir,
+            signal: ac.signal,
+            ...(proxyPort !== undefined ? { proxyPort } : {}),
+            ...(egressProxy ? { egressProxy } : {}),
+          });
+        } catch (e) {
+          if (!killedBy) throw e;
+        }
+      }
+      if (killedBy) {
+        console.error('Прервано');
+        process.exitCode = killedBy === 'SIGINT' ? 130 : 143;
+        return;
+      }
+
+      if (truncated.length > 0) degraded.push('context-truncated');
+      const finishedAt = new Date();
+      const report: ExploreReport = {
+        schemaVersion: 1,
+        kind: 'laws',
+        area,
+        startedAt: startedAt.toISOString(),
+        finishedAt: finishedAt.toISOString(),
+        durationMs: finishedAt.getTime() - startedAt.getTime(),
+        model: { id: cfg.model.id, spentUsd, budgetUsd: cfg.budget.model_usd, called: modelCalled },
+        partial: partialModel || (map?.report.partial ?? false),
+        degraded,
+        laws: laws?.laws ?? [],
+        dropped,
+        droppedObserves,
+        map: map ? map.rows : null,
+        sensitivity: map
+          ? { status: map.report.sensitivity.status as 'available' | 'unavailable', ...(map.report.sensitivity.reason !== undefined ? { reason: map.report.sensitivity.reason } : {}) }
+          : { status: 'unavailable', reason: 'карта не строилась' },
+        context: { truncated },
+      };
+      const out = await writeExploreReport(resolve(o.out), report);
+      console.log(o.json ? JSON.stringify(report, null, 2) : exploreSummary(report, out.html, !o.lawsOnly));
+    } catch (e) {
+      if (e instanceof LoginError) throw new UserError(e.message);
+      if (e instanceof ExploreInterrupted) {
+        process.exitCode = e.signal === 'SIGINT' ? 130 : 143;
+        return;
+      }
+      throw e;
+    } finally {
+      process.off('SIGINT', onInt);
+      process.off('SIGTERM', onTerm);
+      if (workDir) await rm(workDir, { recursive: true, force: true });
     }
   });
 
