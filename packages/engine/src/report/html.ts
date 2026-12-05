@@ -28,7 +28,7 @@ export const REASON_RU: Record<string, string> = {
   'no-tests-found': 'тесты не найдены',
   'no-single-command': 'не задана команда одиночного запуска',
 };
-const reasonRu = (r: string): string => {
+export const reasonRu = (r: string): string => {
   const known = REASON_RU[r];
   if (known !== undefined) return known;
   const head = r.split(':')[0]!;
@@ -61,7 +61,7 @@ const DEGRADED_RU: Record<Report['degraded'][number], string> = {
   'stand-suspect': 'нет подтверждения, что на стенде нужное приложение',
 };
 
-const CSS = `
+export const REPORT_CSS = `
 :root{--bg:#fff;--fg:#1d2330;--mut:#5b6475;--line:#d9dde5;--card:#f5f6f9;--c:#d6f2dd;--a:#fff0c2;--m:#ffd9d6;--n:#eceff3;--i:#e3dcf7;--b:#dbe8f8;--warn:#fff0c2}
 @media(prefers-color-scheme:dark){:root{--bg:#14171d;--fg:#e6e9ef;--mut:#9aa3b5;--line:#2c323f;--card:#1c2029;--c:#1f4a2c;--a:#5a4a14;--m:#5e2622;--n:#262b35;--i:#3a3162;--b:#223a5c;--warn:#5a4a14}}
 *{box-sizing:border-box}
@@ -194,7 +194,7 @@ export function renderHtml(r: Report): string {
 
   return `<!DOCTYPE html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>greenproof: отчёт</title><style>${CSS}</style></head><body>
+<title>greenproof: отчёт</title><style>${REPORT_CSS}</style></head><body>
 <header><h1>Ловят ли ваши тесты поломки?</h1>
 <div class="mut">${esc(r.config.base_url)} · режим прокси: ${esc(r.config.mode)} · каталог поломок ${esc(r.catalogVersion)} · ${esc(r.startedAt)}</div></header>
 <main>

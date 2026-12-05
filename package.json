@@ -9,9 +9,10 @@
   ],
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc -b && tsc -p packages/engine/tsconfig.test.json && tsc -p apps/cli/tsconfig.test.json && tsc -p apps/api/tsconfig.test.json && tsc -p apps/worker/tsconfig.test.json",
+    "typecheck": "tsc -b && tsc -p packages/engine/tsconfig.test.json && tsc -p packages/explore/tsconfig.test.json && tsc -p apps/cli/tsconfig.test.json && tsc -p apps/api/tsconfig.test.json && tsc -p apps/worker/tsconfig.test.json",
     "build": "tsc -b && npm run build -w @greenproof/api",
-    "greenproof": "node apps/cli/bin/greenproof.js"
+    "greenproof": "node apps/cli/bin/greenproof.js",
+    "accept:live": "node scripts/accept-live.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

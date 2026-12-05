@@ -37,16 +37,23 @@ describe('упаковка npm', () => {
     expect(paths.filter((p) => /^(test|src)\//.test(p))).toEqual([]);
   });
 
+  it('explore: dist внутри, тестов и исходников нет', { timeout: 60_000 }, async () => {
+    const paths = (await pack('@greenproof/explore')).files.map((f) => f.path);
+    expect(paths).toContain('dist/index.js');
+    expect(paths.filter((p) => /^(test|src)\//.test(p))).toEqual([]);
+  });
+
   // Требует сети: npm тянет зависимости из реестра. Без сети падение установки пропускает тест.
   it('установка из tarball-ов: greenproof --help работает', { timeout: 300_000 }, async (ctx) => {
     const e = await pack('@greenproof/engine', tmp);
+    const x = await pack('@greenproof/explore', tmp);
     const c = await pack('@greenproof/cli', tmp);
-    expect((await readdir(tmp)).sort()).toEqual([c.filename, e.filename].sort());
+    expect((await readdir(tmp)).sort()).toEqual([c.filename, e.filename, x.filename].sort());
     const proj = join(tmp, 'proj');
     await sh('mkdir', [proj]);
     await writeFile(join(proj, 'package.json'), '{"name":"t","private":true}');
     try {
-      await sh('npm', ['install', '--no-audit', '--no-fund', '--ignore-scripts', join(tmp, e.filename), join(tmp, c.filename)], { cwd: proj, timeout: 240_000 });
+      await sh('npm', ['install', '--no-audit', '--no-fund', '--ignore-scripts', join(tmp, e.filename), join(tmp, x.filename), join(tmp, c.filename)], { cwd: proj, timeout: 240_000 });
     } catch (err) {
       const msg = String((err as { stderr?: string }).stderr ?? err);
       if (/ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|network/i.test(msg)) ctx.skip('нет доступа к реестру npm');

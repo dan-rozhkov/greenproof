@@ -1,0 +1,30 @@
+{
+  "promptHash": "handwritten",
+  "value": {
+    "laws": [
+      {
+        "text": "На дашборде показан тарифный план из ответа /api/plan",
+        "endpoints": ["GET /api/plan"],
+        "observes": [
+          { "net": "GET /api/plan", "json": "$.plan" },
+          { "screen": { "role": "heading", "name": "Pro" } }
+        ],
+        "source": "tests/dashboard.spec.ts"
+      },
+      {
+        "text": "Число мест берётся из ответа /api/plan",
+        "endpoints": ["GET /api/plan"],
+        "observes": [{ "net": "GET /api/plan", "json": "$.seats" }],
+        "source": "walk:/dashboard"
+      },
+      {
+        "text": "Цена тарифа берётся из ответа /api/plan",
+        "endpoints": ["GET /api/plan"],
+        "observes": [{ "net": "GET /api/plan", "json": "$.price" }],
+        "source": "walk:/dashboard"
+      }
+    ]
+  },
+  "inputTokens": 1000,
+  "outputTokens": 500
+}

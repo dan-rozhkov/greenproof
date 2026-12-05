@@ -6,3 +6,10 @@ run:
   command: PLAYWRIGHT_JUNIT_OUTPUT_NAME=reports/junit.xml npx playwright test --reporter=junit
   junit: reports/junit.xml
   single: PLAYWRIGHT_JUNIT_OUTPUT_NAME=reports/junit.xml npx playwright test {file} -g {grep} --reporter=junit
+explore:
+  areas:
+    dashboard:
+      entry: /dashboard
+  login:
+    storage_state_command: node scripts/login-state.mjs
+    storage_state: playwright/.auth/user.json

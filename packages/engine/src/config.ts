@@ -14,6 +14,8 @@ export interface GreenproofConfig {
   budget: { max_corruptions_per_area: number; max_tests_per_corruption: number; browser_minutes: number; workers: number };
   proxy: { mode: 'base_url' | 'system' | 'both' };
   webhook?: string;
+  /** Сырой блок explore: схему и значения по умолчанию задаёт пакет @greenproof/explore. */
+  explore?: unknown;
 }
 
 const scalar = z.union([z.string(), z.number(), z.boolean()]).transform(String);
@@ -51,6 +53,7 @@ const schema = z.object({
     .default({ max_corruptions_per_area: 8, max_tests_per_corruption: 10, browser_minutes: 60, workers: 1 }),
   proxy: z.object({ mode: z.enum(['base_url', 'system', 'both']).default('both') }).strict().default({ mode: 'both' }),
   webhook: z.string().optional(),
+  explore: z.unknown().optional(),
 }).strict();
 
 function substituteUrl(field: string, template: string): string {

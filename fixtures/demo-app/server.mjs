@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 const html = (body) => `<!doctype html><html><head><meta charset="utf-8"><title>Demo</title></head><body>${body}</body></html>`;
 
 const LOGIN_PAGE = html(`<h1>Вход</h1>
-<form id="f"><input name="user" data-testid="user" value="demo"><button type="submit">Войти</button></form>
+<form id="f"><input name="user" data-testid="user" value="demo"><input type="password" name="password" data-testid="password"><button type="submit">Войти</button></form>
 <script>
 document.getElementById('f').addEventListener('submit', async (e) => {
   e.preventDefault();

@@ -1,0 +1,116 @@
+import { z } from 'zod';
+
+export type ForbidRule = { role: string; name: string } | { path: string; method?: string };
+export type ExploreLogin =
+  | { storage_state_command?: string; storage_state: string }
+  | { form: { url: string; user: string; password: string } };
+
+export interface ExploreConfig {
+  areas: Record<string, { entry: string; hints?: string; source?: string[] }>;
+  reset?: string;
+  forbid: ForbidRule[];
+  login?: ExploreLogin;
+  budget: { model_usd: number; model_tokens: number; browser_minutes: number; stories: number };
+  model: {
+    /** Адрес OpenAI-совместимого API; по умолчанию GREENPROOF_LLM_BASE_URL. */
+    base_url?: string;
+    /** Идентификатор модели; по умолчанию GREENPROOF_LLM_MODEL. */
+    id?: string;
+    api_key_env: string;
+    structured: 'json_schema' | 'json_object' | 'prompt';
+    reasoning_effort?: 'low' | 'medium' | 'high';
+    /** $ за 1M токенов. */
+    price?: { input: number; output: number };
+    headers?: Record<string, string>;
+    /** Доп. поля тела запроса; перекрывают умолчания для известных провайдеров (OpenRouter). */
+    extra_body?: Record<string, unknown>;
+    /** Имя поля лимита ответа; по умолчанию max_completion_tokens для api.openai.com, иначе max_tokens. */
+    max_tokens_param?: 'max_completion_tokens' | 'max_tokens';
+  };
+  /** `budget.model_usd` явно задан в конфиге (иначе действует умолчание). */
+  model_usd_explicit: boolean;
+}
+
+export const AREA_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+const area = z
+  .object({
+    entry: z.string().regex(/^\/(?!\/)[^\s#]*$/, 'должен быть путём вида /billing (начинается с /, без схемы и хоста)'),
+    hints: z.string().min(1).optional(),
+    source: z.array(z.string().min(1)).optional(),
+  })
+  .strict();
+
+const forbid = z.union([
+  z.object({ role: z.string().min(1), name: z.string().min(1) }).strict(),
+  z.object({ path: z.string().min(1), method: z.string().min(1).optional() }).strict(),
+]);
+
+const login = z.union([
+  z.object({ storage_state_command: z.string().min(1).optional(), storage_state: z.string().min(1) }).strict(),
+  z
+    .object({ form: z.object({ url: z.string().min(1), user: z.string().min(1), password: z.string().min(1) }).strict() })
+    .strict(),
+]);
+
+const schema = z
+  .object({
+    areas: z.record(z.string().regex(AREA_NAME_RE, 'имя области: латиница, цифры, _ и -, начинается с буквы или цифры'), area).refine((a) => Object.keys(a).length > 0, 'нужна хотя бы одна область'),
+    reset: z.string().min(1).optional(),
+    forbid: z
+      .array(forbid)
+      .superRefine((rules, ctx) => {
+        rules.forEach((r, i) => {
+          if (!('name' in r)) return;
+          const m = /^\/(.+)\/([a-z]*)$/.exec(r.name);
+          if (!m) return;
+          try {
+            new RegExp(m[1]!, m[2]);
+          } catch (e) {
+            ctx.addIssue({ code: 'custom', path: [i, 'name'], message: `некорректное регулярное выражение: ${(e as Error).message}` });
+          }
+        });
+      })
+      .default([]),
+    login: login.optional(),
+    budget: z
+      .object({
+        model_usd: z.number().positive().default(5),
+        model_tokens: z.number().int().positive().default(300000),
+        browser_minutes: z.number().positive().default(30),
+        stories: z.number().int().positive().default(120),
+      })
+      .strict()
+      .default({ model_usd: 5, model_tokens: 300000, browser_minutes: 30, stories: 120 }),
+    model: z
+      .object({
+        base_url: z.string().url().optional(),
+        id: z.string().min(1).optional(),
+        api_key_env: z.string().min(1).default('GREENPROOF_LLM_API_KEY'),
+        structured: z.enum(['json_schema', 'json_object', 'prompt']).default('json_schema'),
+        reasoning_effort: z.enum(['low', 'medium', 'high']).optional(),
+        price: z.object({ input: z.number().nonnegative(), output: z.number().nonnegative() }).strict().optional(),
+        headers: z.record(z.string(), z.string()).optional(),
+        extra_body: z.record(z.string(), z.unknown()).optional(),
+        max_tokens_param: z.enum(['max_completion_tokens', 'max_tokens']).optional(),
+      })
+      .strict()
+      .transform((m) => ({
+        ...m,
+        base_url: m.base_url ?? (process.env.GREENPROOF_LLM_BASE_URL || undefined),
+        id: m.id ?? (process.env.GREENPROOF_LLM_MODEL || undefined),
+      }))
+      .prefault({}),
+  })
+  .strict();
+
+/** Проверяет сырой блок `explore` из greenproof.yml (движок отдаёт его как есть). */
+export function loadExploreConfig(raw: unknown): ExploreConfig {
+  const res = schema.safeParse(raw);
+  if (!res.success) {
+    const msg = res.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ');
+    throw new Error(`Некорректный блок explore: ${msg}`);
+  }
+  const rawBudget = (raw as { budget?: { model_usd?: unknown } } | undefined)?.budget;
+  return { ...res.data, model_usd_explicit: rawBudget?.model_usd !== undefined } as ExploreConfig;
+}
