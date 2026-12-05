@@ -98,7 +98,8 @@ npm run greenproof -- run fixtures/suite-playwright --base-url http://127.0.0.1:
 Перерисовать HTML из JSON: `npm run greenproof -- report greenproof-report/report.json --out <dir>`.
 
 Коды выхода: `0` — отчёт создан (в том числе с «чувствительность недоступна»);
-`2` — ошибка конфигурации или стенд недоступен; `1` — внутренняя ошибка.
+`2` — ошибка конфигурации или стенд недоступен; `3` — отчёт построен, но не
+загружен (`--upload`); `1` — внутренняя ошибка.
 
 ## Запуск в CI клиента (GitHub Action)
 

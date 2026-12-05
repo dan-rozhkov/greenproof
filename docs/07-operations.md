@@ -224,24 +224,51 @@ jobs:
 ```
 
 Входы: `base-url`, `api-url`, `token` (обязательны), `catalog` (YAML со своим
-списком поломок), `working-directory` (каталог с `greenproof.yml`). Выход:
-`report-url`. Токен маскируется (`::add-mask::`) и передаётся CLI только через
-переменную окружения `GREENPROOF_TOKEN`.
+списком поломок), `working-directory` (каталог с `greenproof.yml`), `out`
+(каталог отчёта внутри рабочего каталога job, по умолчанию `greenproof-report`).
+Выходы: `report-url` и `report-dir`. Токен берите только из `secrets.*`; он
+маскируется (`::add-mask::`) и передаётся CLI только через переменную
+окружения `GREENPROOF_TOKEN`.
+
+Отчёт лежит в каталоге в рабочей копии, поэтому его можно сохранить как
+артефакт job:
+
+```yaml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: greenproof-report
+          path: ${{ steps.gp.outputs.report-dir }}
+```
+
+**Ссылка на отчёт.** Любой, у кого есть ссылка `/r/<runId>/<shareToken>`,
+видит отчёт без входа. Ссылку печатает сам CLI («Ссылка на отчёт: ...») и
+отдаёт выход `report-url`, поэтому в публичном репозитории она видна всем в
+логах job. Для приватных отчётов запускайте action только в приватных
+репозиториях.
+
+**Node.** Action не меняет Node клиента и не пишет в `PATH` и `GITHUB_PATH`.
+Если в `PATH` есть Node 24 или новее, используется он; иначе action
+скачивает Node 24 (с проверкой SHA-256) в `$RUNNER_TEMP/greenproof-node` и
+вызывает его по абсолютному пути. Автоустановка есть для Linux и macOS
+(x64, arm64).
 
 Пакет `@greenproof/cli` не опубликован, а репозиторий приватный, поэтому
-action собирает CLI из своего каталога (`npm ci` и `tsc -b` в
-`$GITHUB_ACTION_PATH`) и запускает `greenproof run --upload`. Это добавляет к
-job около минуты. После публикации пакета шаг сборки заменяется на
-`npx --yes @greenproof/cli@<версия>`.
+action собирает CLI из своего каталога (`npm ci` для воркспейсов engine и
+cli и `tsc -b` в `$GITHUB_ACTION_PATH`) и запускает `greenproof run
+--upload`. Это добавляет к job около минуты. После публикации пакета шаг
+сборки заменяется на `npx --yes @greenproof/cli@<версия>`.
 
 `report-url` берётся из строки CLI «Ссылка на отчёт: <url>». Код выхода CLI
 сохраняется: `3` означает, что отчёт построен, но не загружен (он остаётся в
-`$RUNNER_TEMP/greenproof-report`).
+`report-dir`).
 
-Упаковка: `@greenproof/cli` и `@greenproof/engine` публикуются с полем
-`files` (`bin`, `dist` и `dist`). Тест `apps/cli/test/packaging.test.ts`
-проверяет, что в tarball-ах нет `test/` и `src/`, а установка из них даёт
-рабочий `greenproof --help` (без доступа к реестру npm этот шаг пропускается).
+Упаковка: оба пакета (`@greenproof/cli`, `@greenproof/engine`) собираются в
+`dist` и имеют поле `files` (`bin` и `dist` у cli, `dist` у engine), но пока
+помечены `"private": true`, и `npm publish` заблокирован. Перед публикацией
+уберите `private`. Тест `apps/cli/test/packaging.test.ts` проверяет, что в
+tarball-ах нет `test/` и `src/`, а установка из них даёт рабочий
+`greenproof --help` (без доступа к реестру npm этот шаг пропускается).
 
 ## Модель угроз: как реализовано
 
@@ -297,6 +324,17 @@ Playwright (`cdn.playwright.dev`, `playwright.download.prss.microsoft.com`) и
 отдаётся с `Content-Security-Policy: default-src 'none'; style-src
 'unsafe-inline'`; `shareToken` это 32 байта base64url.
 
+**Проверка стенда.** Если на порту `base_url` отвечает чужая программа,
+отчёт получился бы правдоподобным, но ложным. В `greenproof.yml` можно задать
+`app.expect: { path: /api/health, status: 200, contains: "ok" }`. Общая
+функция `checkStand` в движке вызывается и CLI, и воркером (через CLI в
+контейнере): несовпадение даёт код `stand_mismatch` с описанием того, что
+ответил стенд, и прогон не начинается. Без `app.expect` проверяется только
+достижимость; если после baseline у всех тестов пустой `visited` по хосту
+стенда или все тесты красные, отчёт получает пометку
+`degraded: stand-suspect` («Похоже, на <url> отвечает не то приложение»), а
+лог прогона предупреждение.
+
 **Потеря воркера.** Прогон берётся в аренду (`lease_until`); просроченный
 возвращается в очередь, захватывается не больше двух раз, затем получает
 `failed` с кодом `worker_lost`.
@@ -306,8 +344,8 @@ Playwright (`cdn.playwright.dev`, `playwright.download.prss.microsoft.com`) и
 логином и паролем виден в `ps` внутри контейнера. Клон монтируется вместе с
 каталогом `.git` (токена там нет, но есть URL remote). Права каталога клона
 для не-root пользователя контейнера на Linux не прогонялись (проверено на
-Docker Desktop, macOS). Стенд, который отвечает не тем приложением, пока
-отличается от нужного только эвристикой (см. блок `app.expect` в плане).
+Docker Desktop, macOS). Проверка «на стенде нужное приложение» описана ниже и зависит от того, что
+клиент задаст `app.expect`; без него остаётся только эвристика.
 
 ## Временные решения и как их поменять
 
