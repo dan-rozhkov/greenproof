@@ -1,12 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import { z } from 'zod';
-import { GitHubAccessError, GitHubRateLimitError } from '../github/app.js';
+import { GitHubAccessError } from '../github/app.js';
 import { verifyWebhook } from '../github/webhook.js';
-import { upsertInstallationRepo } from '../installations.js';
+import { attachRepoToTenant, RepoConflictError, upsertInstallationRepo } from '../installations.js';
 import { enqueue } from '../runs.js';
 import type { ServerDeps } from '../server.js';
 import { normalizeRepoName } from './repos.js';
+import { sanitizeForJsonb } from './reports.js';
 
 /** Потолок GitHub для тела webhook — 25 МБ. */
 const WEBHOOK_BODY_LIMIT = 25 * 1024 * 1024;
@@ -31,13 +32,16 @@ const PushEvent = z.object({
   installation: z.object({ id: z.number().int() }).optional(),
 });
 
-interface Result { status: number; outcome: string; retryAfterSec?: number }
+interface Result { status: number; outcome: string }
+interface Log { warn(msg: string): void }
 const ok = (outcome: string, status = 200): Result => ({ status, outcome });
 
 export function registerGithubRoutes(app: FastifyInstance, deps: ServerDeps): void {
   // Отдельный контекст: сырой Buffer для подписи нужен только здесь, остальные маршруты парсят JSON как раньше.
   void app.register(async (scope) => {
-    scope.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
+    for (const type of ['application/json', 'application/x-www-form-urlencoded']) {
+      scope.addContentTypeParser(type, { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
+    }
     scope.post('/github/webhook', { bodyLimit: WEBHOOK_BODY_LIMIT }, async (req, reply) => {
       const secret = deps.config.githubWebhookSecret;
       const github = deps.github;
@@ -54,59 +58,107 @@ export function registerGithubRoutes(app: FastifyInstance, deps: ServerDeps): vo
       }
       let payload: unknown;
       try {
-        payload = JSON.parse(raw.toString('utf8'));
+        // Подпись считается по сырому телу; для формы JSON лежит в поле payload.
+        const text = (req.headers['content-type'] ?? '').startsWith('application/x-www-form-urlencoded')
+          ? (new URLSearchParams(raw.toString('utf8')).get('payload') ?? '')
+          : raw.toString('utf8');
+        payload = JSON.parse(text);
       } catch {
         return reply.code(400).send({ error: 'invalid_json', message: 'Тело webhook не JSON' });
       }
 
-      const claimed = await claimDelivery(deps.db, delivery, event);
-      if (!claimed) return reply.code(200).send({ outcome: 'duplicate' });
-
-      let result: Result;
-      try {
-        result = await handle(deps, event, delivery, payload);
-      } catch (e) {
-        // Необработанный сбой (БД и т. п.): доставку можно повторить.
-        await finishDelivery(deps.db, delivery, 'retry');
-        throw e;
-      }
-      await finishDelivery(deps.db, delivery, result.outcome);
-      if (result.retryAfterSec !== undefined) reply.header('retry-after', String(result.retryAfterSec));
-      return reply.code(result.status).send(result.status >= 400 ? { error: result.outcome, message: 'Временная ошибка GitHub, повторите доставку' } : { outcome: result.outcome });
+      if (!(await claimDelivery(deps.db, delivery, event, payload))) return reply.code(200).send({ outcome: 'duplicate' });
+      // GitHub доставки сам не повторяет: сбой обработки пишем как retry, повтор делает reprocessPendingDeliveries.
+      const result = await runDelivery(deps, req.log, delivery, event, payload);
+      return reply.code(result.status).send({ outcome: result.outcome });
     });
   });
 }
 
 /**
- * Атомарно занимает доставку. false — это дубль (исход уже записан).
- * Повторно обрабатываются доставки с исходом `retry` (мы ответили 503) и оборванные (исхода нет дольше STALE_MINUTES).
+ * Атомарно занимает доставку и сохраняет payload. false — дубль (исход уже записан или обработка идёт).
+ * Ручной повтор доставки из GitHub обрабатывается заново, если исход `retry` или обработка оборвалась (исхода нет дольше STALE_MINUTES).
  */
-async function claimDelivery(db: Pool, id: string, event: string): Promise<boolean> {
-  const ins = await db.query('INSERT INTO webhook_deliveries (id, event) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING', [id, event]);
+async function claimDelivery(db: Pool, id: string, event: string, payload: unknown): Promise<boolean> {
+  const json = JSON.stringify(sanitizeForJsonb(payload));
+  const ins = await db.query(
+    'INSERT INTO webhook_deliveries (id, event, payload, attempts) VALUES ($1, $2, $3, 1) ON CONFLICT (id) DO NOTHING',
+    [id, event, json],
+  );
   if (ins.rowCount === 1) return true;
   const re = await db.query(
-    `UPDATE webhook_deliveries SET outcome = NULL, received_at = now()
-     WHERE id = $1 AND (outcome = 'retry' OR (outcome IS NULL AND received_at < now() - make_interval(mins => $2)))`,
-    [id, STALE_MINUTES],
+    `UPDATE webhook_deliveries SET outcome = NULL, updated_at = now(), attempts = attempts + 1, payload = $3
+     WHERE id = $1 AND (outcome = 'retry' OR (outcome IS NULL AND updated_at < now() - make_interval(mins => $2)))`,
+    [id, STALE_MINUTES, json],
   );
   return re.rowCount === 1;
 }
 
-async function finishDelivery(db: Pool, id: string, outcome: string): Promise<void> {
-  await db.query('UPDATE webhook_deliveries SET outcome = $2 WHERE id = $1', [id, outcome]);
+/** Маскирует токены и обрезает: текст ошибки попадает в БД. */
+function safeError(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  return msg.replace(/(gh[pousr]_\w+|Bearer\s+\S+|eyJ[\w-]+\.[\w-]+\.[\w-]+|x-access-token:[^@\s]+)/g, '***').slice(0, 500);
 }
 
-async function handle(deps: ServerDeps, event: string, delivery: string, payload: unknown): Promise<Result> {
+/** Обрабатывает занятую доставку и записывает исход. Любой сбой обработчика — outcome `retry` + 202. */
+async function runDelivery(deps: ServerDeps, log: Log, id: string, event: string, payload: unknown): Promise<Result> {
+  let result: Result;
+  try {
+    result = await handle(deps, log, event, id, payload);
+  } catch (e) {
+    try {
+      await deps.db.query("UPDATE webhook_deliveries SET outcome = 'retry', last_error = $2, updated_at = now() WHERE id = $1", [id, safeError(e)]);
+    } catch (inner) {
+      // Исходная ошибка важнее: не даём сбою записи её заслонить.
+      log.warn(`не удалось записать retry для доставки ${id}: ${safeError(inner)}`);
+    }
+    return { status: 202, outcome: 'retry' };
+  }
+  await deps.db.query('UPDATE webhook_deliveries SET outcome = $2, last_error = NULL, updated_at = now() WHERE id = $1', [id, result.outcome]);
+  return result;
+}
+
+/**
+ * Повторяет доставки с outcome `retry` (старше olderThanSec с последней попытки) и оборванные (outcome NULL старше
+ * STALE_MINUTES), по сохранённому payload. Каждая попытка увеличивает attempts; исчерпавшие maxAttempts получают
+ * outcome `failed` с последней ошибкой. Возвращает число повторно обработанных доставок.
+ * Строки занимаются через FOR UPDATE SKIP LOCKED, параллельные вызовы не пересекаются.
+ */
+export async function reprocessPendingDeliveries(
+  deps: ServerDeps & { log?: Log },
+  opts: { olderThanSec?: number; maxAttempts?: number } = {},
+): Promise<number> {
+  const olderThanSec = opts.olderThanSec ?? 60;
+  const maxAttempts = opts.maxAttempts ?? 5;
+  const log: Log = deps.log ?? console;
+  const pending = `(outcome = 'retry' AND updated_at < now() - make_interval(secs => $1))
+     OR (outcome IS NULL AND updated_at < now() - make_interval(mins => ${STALE_MINUTES}))`;
+  await deps.db.query(
+    `UPDATE webhook_deliveries SET outcome = 'failed', last_error = COALESCE(last_error, 'обработка оборвалась'), updated_at = now()
+     WHERE id IN (SELECT id FROM webhook_deliveries WHERE attempts >= $2 AND (${pending}) FOR UPDATE SKIP LOCKED)`,
+    [olderThanSec, maxAttempts],
+  );
+  const claimed = await deps.db.query<{ id: string; event: string; payload: unknown }>(
+    `UPDATE webhook_deliveries SET outcome = NULL, updated_at = now(), attempts = attempts + 1
+     WHERE id IN (SELECT id FROM webhook_deliveries WHERE attempts < $2 AND payload IS NOT NULL AND (${pending}) ORDER BY updated_at FOR UPDATE SKIP LOCKED LIMIT 100)
+     RETURNING id, event, payload`,
+    [olderThanSec, maxAttempts],
+  );
+  for (const d of claimed.rows) await runDelivery(deps, log, d.id, d.event, d.payload);
+  return claimed.rows.length;
+}
+
+async function handle(deps: ServerDeps, log: Log, event: string, delivery: string, payload: unknown): Promise<Result> {
   switch (event) {
     case 'ping':
       return ok('ping');
     case 'installation': {
       const p = InstallationEvent.safeParse(payload);
-      return p.success ? onInstallation(deps.db, p.data) : ok('invalid_payload');
+      return p.success ? onInstallation(deps.db, log, p.data) : ok('invalid_payload');
     }
     case 'installation_repositories': {
       const p = ReposEvent.safeParse(payload);
-      return p.success ? onInstallationRepos(deps.db, p.data) : ok('invalid_payload');
+      return p.success ? onInstallationRepos(deps.db, log, p.data) : ok('invalid_payload');
     }
     case 'push': {
       const p = PushEvent.safeParse(payload);
@@ -128,13 +180,19 @@ async function ensureInstallation(db: Pool, inst: z.infer<typeof Inst>): Promise
   return r.rows[0]!.tenant_id;
 }
 
-async function onInstallation(db: Pool, p: z.infer<typeof InstallationEvent>): Promise<Result> {
+async function addRepo(db: Pool, log: Log, installationId: number, tenantId: string | null, fullName: string): Promise<void> {
+  if (!(await upsertInstallationRepo(db, installationId, tenantId, fullName))) {
+    log.warn(`репозиторий ${fullName} уже закреплён за другой установкой, установка ${installationId} его не перехватывает`);
+  }
+}
+
+async function onInstallation(db: Pool, log: Log, p: z.infer<typeof InstallationEvent>): Promise<Result> {
   const tenantId = await ensureInstallation(db, p.installation);
   const id = p.installation.id;
   switch (p.action) {
     case 'created': {
       await db.query('UPDATE installations SET deleted_at = NULL, suspended_at = NULL WHERE id = $1', [id]);
-      for (const r of p.repositories ?? []) await upsertInstallationRepo(db, id, tenantId, r.full_name);
+      for (const r of p.repositories ?? []) await addRepo(db, log, id, tenantId, r.full_name);
       // Без арендатора прогоны не создаются, пока админ не выполнит link-installation.
       return ok(tenantId === null ? 'unlinked' : 'installation_created');
     }
@@ -152,11 +210,11 @@ async function onInstallation(db: Pool, p: z.infer<typeof InstallationEvent>): P
   }
 }
 
-async function onInstallationRepos(db: Pool, p: z.infer<typeof ReposEvent>): Promise<Result> {
+async function onInstallationRepos(db: Pool, log: Log, p: z.infer<typeof ReposEvent>): Promise<Result> {
   const tenantId = await ensureInstallation(db, p.installation);
   const id = p.installation.id;
   if (p.action === 'added') {
-    for (const r of p.repositories_added ?? []) await upsertInstallationRepo(db, id, tenantId, r.full_name);
+    for (const r of p.repositories_added ?? []) await addRepo(db, log, id, tenantId, r.full_name);
     return ok('repositories_added');
   }
   if (p.action === 'removed') {
@@ -186,13 +244,25 @@ async function onPush(deps: ServerDeps, delivery: string, p: z.infer<typeof Push
   if (inst.deleted_at || inst.suspended_at) return ok('installation_inactive');
   if (inst.tenant_id === null) return ok('unlinked');
   // Только (installation_id, full_name): чужие ручные строки с тем же именем не затрагиваются.
-  const repo = (
-    await db.query<{ id: string; tenant_id: string }>('SELECT id, tenant_id FROM repos WHERE installation_id = $1 AND full_name = $2', [
+  let repo = (
+    await db.query<{ id: string; tenant_id: string | null; full_name: string }>('SELECT id, tenant_id, full_name FROM repos WHERE installation_id = $1 AND full_name = $2', [
       p.installation.id,
       normalizeRepoName(p.repository.full_name),
     ])
   ).rows[0];
-  if (!repo || repo.tenant_id !== inst.tenant_id) return ok('unknown_repo');
+  if (!repo) return ok('unknown_repo');
+  if (repo.tenant_id === null) {
+    // Гонка link-installation и webhook: строка репозитория ещё без арендатора, а установка уже привязана.
+    try {
+      const attached = await attachInTx(db, repo, p.installation.id, inst.tenant_id);
+      repo = { id: attached.id, tenant_id: inst.tenant_id, full_name: repo.full_name };
+    } catch (e) {
+      if (e instanceof RepoConflictError) return ok('repo_conflict');
+      throw e;
+    }
+  } else if (repo.tenant_id !== inst.tenant_id) {
+    return ok('unknown_repo');
+  }
 
   let found = false;
   try {
@@ -205,11 +275,24 @@ async function onPush(deps: ServerDeps, delivery: string, p: z.infer<typeof Push
     }
   } catch (e) {
     if (e instanceof GitHubAccessError) return ok('access_revoked');
-    // Лимит, неверная настройка приложения или сбой сети: 503, GitHub повторит доставку.
-    const retryAfterSec = e instanceof GitHubRateLimitError && e.retryAfterSec !== null ? e.retryAfterSec : undefined;
-    return { status: 503, outcome: 'retry', ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
+    throw e; // лимит, настройка приложения, сеть: runDelivery запишет retry
   }
   if (!found) return ok('no_config', 202);
   const run = await enqueue(db, { tenantId: inst.tenant_id, repoId: repo.id, commitSha: p.after, ref: p.ref, deliveryId: delivery });
-  return run ? ok('queued', 202) : ok('duplicate');
+  return run ? ok('enqueued', 202) : ok('duplicate');
+}
+
+async function attachInTx(db: Pool, repo: { id: string; full_name: string }, installationId: number, tenantId: string): Promise<{ id: string }> {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const r = await attachRepoToTenant(client, repo, installationId, tenantId);
+    await client.query('COMMIT');
+    return r;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
 }

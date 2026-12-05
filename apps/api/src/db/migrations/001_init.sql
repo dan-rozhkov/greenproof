@@ -70,5 +70,11 @@ CREATE TABLE webhook_deliveries (
   id text PRIMARY KEY,
   event text NOT NULL,
   received_at timestamptz NOT NULL DEFAULT now(),
-  outcome text
+  -- время последней попытки обработки (для повторов reprocessPendingDeliveries)
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  outcome text,
+  -- сырой payload: GitHub сам не повторяет доставки, повтор делаем мы
+  payload jsonb,
+  attempts int NOT NULL DEFAULT 0,
+  last_error text
 );

@@ -5,6 +5,7 @@ import { migrate } from '../src/db/migrate.js';
 import { buildServer } from '../src/server.js';
 import { GitHubAccessError, GitHubConfigError, GitHubRateLimitError, type GitHubClient } from '../src/github/app.js';
 import { linkInstallation } from '../src/installations.js';
+import { reprocessPendingDeliveries } from '../src/routes/github.js';
 import { createTestDb, type TestDb } from './helpers.js';
 
 const SECRET = 'whsec';
@@ -114,7 +115,7 @@ describe('webhook GitHub App', () => {
       const b = await send('push', push(11, 'Acme/Api', { after: 'b'.repeat(40), ref: 'refs/heads/dev' }));
       expect(a.res.statusCode).toBe(202);
       expect(b.res.statusCode).toBe(202);
-      expect(await outcome(a.delivery)).toBe('queued');
+      expect(await outcome(a.delivery)).toBe('enqueued');
       const rows = await runs();
       expect(rows).toHaveLength(2);
       const byRepo = Object.fromEntries((await t.pool.query('SELECT id, full_name FROM repos')).rows.map((x) => [x.id, x.full_name]));
@@ -133,7 +134,7 @@ describe('webhook GitHub App', () => {
       gh.calls.length = 0;
       gh.files.delete(`Acme/Web@${SHA}:greenproof.yml`);
       const r = await send('push', push(11, 'Acme/Web'));
-      expect(await outcome(r.delivery)).toBe('queued');
+      expect(await outcome(r.delivery)).toBe('enqueued');
       expect(gh.calls.map((c) => c.split(':').pop())).toEqual(['greenproof.yml', 'vgate.yml']);
     });
 
@@ -151,7 +152,7 @@ describe('webhook GitHub App', () => {
       const again = await send('push', push(11, 'Acme/Web'), { delivery: first.delivery });
       expect(again.res.statusCode).toBe(200);
       expect(again.body.outcome).toBe('duplicate');
-      expect(await outcome(first.delivery)).toBe('queued');
+      expect(await outcome(first.delivery)).toBe('enqueued');
       expect(await runs()).toHaveLength(1);
       expect(gh.calls).toHaveLength(calls);
     });
@@ -192,24 +193,130 @@ describe('webhook GitHub App', () => {
       expect(rows[0].tenant_id).toBe(tenant);
     });
 
-    it('лимит и неверная настройка GitHub — 503, повторная доставка обрабатывается заново', async () => {
+    it('лимит/сбой GitHub — 202 retry (повтор за нами), прогона нет; ошибка записана', async () => {
       gh.files.set(`Acme/Web@${SHA}:greenproof.yml`, 'x');
       gh.failWith = new GitHubRateLimitError(7);
       const a = await send('push', push(11, 'Acme/Web'));
-      expect(a.res.statusCode).toBe(503);
-      expect(a.res.headers['retry-after']).toBe('7');
+      expect(a.res.statusCode).toBe(202);
       expect(await outcome(a.delivery)).toBe('retry');
+      const row = (await t.pool.query('SELECT attempts, last_error, payload, event FROM webhook_deliveries WHERE id=$1', [a.delivery])).rows[0];
+      expect(row.attempts).toBe(1);
+      expect(row.last_error).toMatch(/лимит/i);
+      expect(row.event).toBe('push');
+      expect(row.payload.after).toBe(SHA);
       gh.failWith = new GitHubConfigError();
-      expect((await send('push', push(11, 'Acme/Web'), { delivery: a.delivery })).res.statusCode).toBe(503);
-      gh.failWith = new Error('сеть');
-      expect((await send('push', push(11, 'Acme/Web'), { delivery: a.delivery })).res.statusCode).toBe(503);
+      expect((await send('push', push(11, 'Acme/Web'), { delivery: 'x1' })).res.statusCode).toBe(202);
+      gh.failWith = new Error('сеть Bearer ghs_SECRET123');
+      const c = await send('push', push(11, 'Acme/Web'), { delivery: 'x2' });
+      expect(c.res.statusCode).toBe(202);
+      const err = (await t.pool.query('SELECT last_error FROM webhook_deliveries WHERE id=$1', ['x2'])).rows[0].last_error as string;
+      expect(err).not.toContain('ghs_SECRET123');
       expect(await runs()).toHaveLength(0);
+    });
+
+    it('reprocessPendingDeliveries: retry-доставка создаёт прогон, повторный вызов не дублирует', async () => {
+      gh.files.set(`Acme/Web@${SHA}:greenproof.yml`, 'x');
+      gh.failWith = new GitHubRateLimitError(7);
+      const a = await send('push', push(11, 'Acme/Web'));
+      const deps = { db: t.pool, config: cfg, github: gh };
+      expect(await reprocessPendingDeliveries(deps, { olderThanSec: 3600 })).toBe(0);
       gh.failWith = undefined;
-      const ok = await send('push', push(11, 'Acme/Web'), { delivery: a.delivery });
-      expect(ok.res.statusCode).toBe(202);
-      expect(await outcome(a.delivery)).toBe('queued');
+      expect(await reprocessPendingDeliveries(deps, { olderThanSec: 0 })).toBe(1);
+      expect(await outcome(a.delivery)).toBe('enqueued');
+      expect((await t.pool.query('SELECT attempts FROM webhook_deliveries WHERE id=$1', [a.delivery])).rows[0].attempts).toBe(2);
       expect(await runs()).toHaveLength(1);
-      expect((await send('push', push(11, 'Acme/Web'), { delivery: a.delivery })).body.outcome).toBe('duplicate');
+      expect(await reprocessPendingDeliveries(deps, { olderThanSec: 0 })).toBe(0);
+      expect(await runs()).toHaveLength(1);
+    });
+
+    it('оборванная обработка (outcome NULL) повторяется после порога, свежая — нет', async () => {
+      gh.files.set(`Acme/Web@${SHA}:greenproof.yml`, 'x');
+      const ins = (id: string, age: string) => t.pool.query(
+        `INSERT INTO webhook_deliveries (id, event, payload, attempts, updated_at) VALUES ($1, 'push', $2, 1, now() - $3::interval)`,
+        [id, JSON.stringify(push(11, 'Acme/Web')), age]);
+      await ins('fresh', '1 minute');
+      const deps = { db: t.pool, config: cfg, github: gh };
+      expect(await reprocessPendingDeliveries(deps, { olderThanSec: 0 })).toBe(0);
+      await ins('stale', '10 minutes');
+      expect(await reprocessPendingDeliveries(deps, { olderThanSec: 0 })).toBe(1);
+      expect(await outcome('stale')).toBe('enqueued');
+      expect(await outcome('fresh')).toBeNull();
+      expect(await runs()).toHaveLength(1);
+    });
+
+    it('потолок попыток: после maxAttempts outcome failed с последней ошибкой', async () => {
+      gh.files.set(`Acme/Web@${SHA}:greenproof.yml`, 'x');
+      gh.failWith = new Error('GitHub лежит');
+      const a = await send('push', push(11, 'Acme/Web'));
+      const deps = { db: t.pool, config: cfg, github: gh };
+      for (let i = 0; i < 4; i++) expect(await reprocessPendingDeliveries(deps, { olderThanSec: 0, maxAttempts: 5 })).toBe(1);
+      expect(await outcome(a.delivery)).toBe('retry');
+      expect(await reprocessPendingDeliveries(deps, { olderThanSec: 0, maxAttempts: 5 })).toBe(0);
+      const row = (await t.pool.query('SELECT outcome, attempts, last_error FROM webhook_deliveries WHERE id=$1', [a.delivery])).rows[0];
+      expect(row).toMatchObject({ outcome: 'failed', attempts: 5 });
+      expect(row.last_error).toContain('GitHub лежит');
+      gh.failWith = undefined;
+      expect(await reprocessPendingDeliveries(deps, { olderThanSec: 0 })).toBe(0);
+      expect(await runs()).toHaveLength(0);
+    });
+
+    it('форма x-www-form-urlencoded: подпись по сырому телу, payload декодируется', async () => {
+      gh.files.set(`Acme/Web@${SHA}:greenproof.yml`, 'x');
+      const raw = `payload=${encodeURIComponent(JSON.stringify(push(11, 'Acme/Web')))}`;
+      const sign = (r: string) => `sha256=${createHmac('sha256', SECRET).update(r).digest('hex')}`;
+      const post = (body: string, sig: string, d: string) => server().inject({
+        method: 'POST', url: '/github/webhook', payload: body,
+        headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-github-event': 'push', 'x-github-delivery': d, 'x-hub-signature-256': sig },
+      });
+      expect((await post(raw, 'sha256=' + '0'.repeat(64), 'f0')).statusCode).toBe(401);
+      const ok = await post(raw, sign(raw), 'f1');
+      expect(ok.statusCode).toBe(202);
+      expect(await outcome('f1')).toBe('enqueued');
+      expect(await runs()).toHaveLength(1);
+    });
+
+    it('гонка link/webhook: безарендная строка репозитория привязанной установки привязывается при push', async () => {
+      await t.pool.query(`INSERT INTO repos (tenant_id, installation_id, full_name) VALUES (NULL, 11, 'acme/late')`);
+      gh.files.set(`Acme/Late@${SHA}:greenproof.yml`, 'x');
+      const r = await send('push', push(11, 'Acme/Late'));
+      expect(await outcome(r.delivery)).toBe('enqueued');
+      const rows = (await t.pool.query(`SELECT tenant_id FROM repos WHERE full_name='acme/late'`)).rows;
+      expect(rows).toEqual([{ tenant_id: tenant }]);
+      expect((await runs())[0].tenant_id).toBe(tenant);
+    });
+
+    it('гонка с ручной строкой арендатора: сливается, настройки целы', async () => {
+      await t.pool.query(`INSERT INTO repos (tenant_id, installation_id, full_name) VALUES (NULL, 11, 'acme/late')`);
+      const manual = (await t.pool.query(`INSERT INTO repos (tenant_id, full_name, base_url) VALUES ($1, 'acme/late', 'https://s.test') RETURNING id`, [tenant])).rows[0].id;
+      gh.files.set(`Acme/Late@${SHA}:greenproof.yml`, 'x');
+      await send('push', push(11, 'Acme/Late'));
+      const rows = (await t.pool.query(`SELECT id, base_url, installation_id FROM repos WHERE full_name='acme/late'`)).rows;
+      expect(rows).toEqual([{ id: manual, base_url: 'https://s.test', installation_id: '11' }]);
+      expect((await runs())[0].repo_id).toBe(manual);
+    });
+
+    it('ручная строка арендатора, привязанная к другой установке, не перехватывается: outcome repo_conflict', async () => {
+      await send('installation', install(12, []));
+      await t.pool.query(`INSERT INTO repos (tenant_id, installation_id, full_name) VALUES (NULL, 11, 'acme/late')`);
+      await t.pool.query(`INSERT INTO repos (tenant_id, installation_id, full_name) VALUES ($1, 12, 'acme/late')`, [tenant]);
+      gh.files.set(`Acme/Late@${SHA}:greenproof.yml`, 'x');
+      const r = await send('push', push(11, 'Acme/Late'));
+      expect(await outcome(r.delivery)).toBe('repo_conflict');
+      expect(await runs()).toHaveLength(0);
+      expect((await t.pool.query(`SELECT installation_id FROM repos WHERE tenant_id=$1 AND full_name='acme/late'`, [tenant])).rows[0].installation_id).toBe('12');
+    });
+
+    it('installation created/added не перехватывает репозиторий, уже закреплённый за другой установкой', async () => {
+      // безарендная строка установки 31 (unlinked) и новая установка 32 с тем же репозиторием
+      await send('installation', install(31, ['Acme/Dup']));
+      await send('installation', install(32, ['Acme/Dup']));
+      expect((await t.pool.query(`SELECT installation_id FROM repos WHERE full_name='acme/dup'`)).rows).toEqual([{ installation_id: '31' }]);
+      // строка арендатора, закреплённая за установкой 11, не уходит в added установки 33
+      await t.pool.query(`INSERT INTO repos (tenant_id, installation_id, full_name) VALUES ($1, 11, 'acme/mine')`, [tenant]);
+      await send('installation', install(33, []));
+      await linkInstallation(t.pool, 33, tenant);
+      await send('installation_repositories', { action: 'added', installation: { id: 33, account: { login: 'Acme' } }, repositories_added: [{ full_name: 'Acme/Mine' }] });
+      expect((await t.pool.query(`SELECT installation_id FROM repos WHERE full_name='acme/mine'`)).rows).toEqual([{ installation_id: '11' }]);
     });
 
     it('отозванный доступ — 200 access_revoked, без повторов', async () => {
@@ -269,6 +376,26 @@ describe('webhook GitHub App', () => {
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({ id: manual, base_url: 'https://s.test', installation_id: '21', tenant_id: tenant });
       expect((await t.pool.query('SELECT count(*)::int n FROM repo_secrets WHERE repo_id=$1', [manual])).rows[0].n).toBe(1);
+    });
+
+    it('слияние с ручной строкой, привязанной к другой установке, — ошибка с именем репозитория', async () => {
+      await send('installation', install(21, ['Acme/Web']));
+      await send('installation', install(99, []));
+      await t.pool.query(`INSERT INTO repos (tenant_id, installation_id, full_name) VALUES ($1, 99, 'acme/web')`, [tenant]);
+      await expect(linkInstallation(t.pool, 21, tenant)).rejects.toThrow(/acme\/web.*99/);
+      expect((await t.pool.query('SELECT tenant_id FROM installations WHERE id=21')).rows[0].tenant_id).toBeNull();
+    });
+
+    it('снятая или приостановленная установка не привязывается; счётчики linked/merged', async () => {
+      await send('installation', install(21, ['Acme/A', 'Acme/B']));
+      await t.pool.query(`INSERT INTO repos (tenant_id, full_name) VALUES ($1, 'acme/a')`, [tenant]);
+      expect(await linkInstallation(t.pool, 21, tenant)).toEqual({ linked: 1, merged: 1 });
+      await send('installation', install(22, []));
+      await send('installation', { action: 'suspend', installation: { id: 22, account: { login: 'Acme' } } });
+      await expect(linkInstallation(t.pool, 22, tenant)).rejects.toThrow(/приостановлена/);
+      await send('installation', install(23, []));
+      await send('installation', { action: 'deleted', installation: { id: 23, account: { login: 'Acme' } } });
+      await expect(linkInstallation(t.pool, 23, tenant)).rejects.toThrow(/удалена/);
     });
 
     it('неизвестная установка/арендатор и чужая привязка отклоняются; повтор идемпотентен', async () => {

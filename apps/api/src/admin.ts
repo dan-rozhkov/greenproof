@@ -6,8 +6,9 @@ import { createPool } from './db/pool.js';
 import { linkInstallation } from './installations.js';
 
 const [cmd, a, b] = process.argv.slice(2);
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const USAGE = 'Использование: admin create-tenant <name> | admin link-installation <installationId> <tenantId>';
-const valid = (cmd === 'create-tenant' && a) || (cmd === 'link-installation' && a && b && /^\d+$/.test(a));
+const valid = (cmd === 'create-tenant' && a) || (cmd === 'link-installation' && a && b && /^\d+$/.test(a) && UUID.test(b));
 if (!valid) {
   console.error(USAGE);
   process.exit(2);
@@ -18,7 +19,7 @@ try {
   if (cmd === 'link-installation') {
     try {
       const r = await linkInstallation(db, Number(a), b!);
-      console.log(`Установка ${a} привязана к арендатору ${b}, репозиториев привязано: ${r.repos}`);
+      console.log(`Установка ${a} привязана к арендатору ${b}, репозиториев привязано: ${r.linked}, слито с ручными строками: ${r.merged}`);
     } catch (e) {
       console.error((e as Error).message);
       process.exitCode = 1;

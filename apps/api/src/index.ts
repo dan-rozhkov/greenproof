@@ -9,3 +9,4 @@ export { createSecretStore, SecretDecryptError, type SecretStore } from './secre
 export { normalizeRepoName } from './routes/repos.js';
 export { enqueue, type RunRow, type RunStatus, type RunSource, type EnqueueInput } from './runs.js';
 export { linkInstallation } from './installations.js';
+export { reprocessPendingDeliveries } from './routes/github.js';
