@@ -33,11 +33,24 @@ const run = (args, env) =>
 const RACE_WINDOW_MS = 1000; // как в fixtures/demo-app/server.mjs: два добавления в окне гонки дублируют позицию
 const isClick = (s, prefix) => s.kind === 'click' && typeof s.name === 'string' && s.name.startsWith(prefix);
 
-/** Подходит ли находка под посеянный баг: массив номеров багов (пусто — кандидат в ложные). */
+const DISCOUNT = 10; // как в fixtures/demo-app/server.mjs: скидка на непустую корзину (цены: Яблоко 100, Груша 150)
+
+/** Число из значения факта: число, массив (длина), строка вида '2', 'длина 2', '2 поз.'; иначе null. */
+function toNum(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (Array.isArray(v)) return v.length;
+  if (typeof v === 'string') {
+    const m = /-?\d+(?:[.,]\d+)?/.exec(v);
+    return m ? Number(m[0].replace(',', '.')) : null;
+  }
+  return null;
+}
+
+/** Подходит ли находка под посеянный баг по значениям фактов и шагам: массив номеров багов (пусто — кандидат в ложные). */
 function classify(finding, steps) {
   const prefix = steps.slice(0, finding.step + 1);
   const facts = finding.facts ?? [];
-  const screen = (name) => facts.some((x) => x.kind === 'screen' && x.name === name);
+  const screens = (name) => facts.filter((x) => x.kind === 'screen' && x.name === name);
   const removed = prefix.some((s) => isClick(s, 'Удалить'));
   const doubleAdd = prefix.some((s, i) => {
     if (!isClick(s, 'Добавить')) return false;
@@ -48,10 +61,14 @@ function classify(finding, steps) {
     }
     return false;
   });
+  const backAfterAction = prefix.some((s, i) => s.kind === 'back' && prefix.slice(0, i).some((t) => isClick(t, 'Добавить') || isClick(t, 'Удалить')));
   const out = [];
-  if (screen('Итог') && removed) out.push(1);
-  if ((facts.some((x) => x.kind === 'net' && String(x.json).startsWith('$.items')) || screen('Позиций')) && doubleAdd && !removed) out.push(2);
-  if (screen('Позиций') && prefix.some((s) => s.kind === 'back')) out.push(3);
+  // баг 1: итог на экране на скидку больше ожидаемого после удаления
+  if (removed && screens('Итог').some((x) => { const e = toNum(x.expected); const a = toNum(x.actual); return e !== null && a !== null && a - e === DISCOUNT; })) out.push(1);
+  // баг 2: в сети позиций больше ожидаемого на 1 и более после двойного добавления без удаления
+  if (doubleAdd && !removed && facts.some((x) => { const e = toNum(x.expected); const a = toNum(x.actual); return x.kind === 'net' && String(x.json).startsWith('$.items') && e !== null && a !== null && a - e >= 1; })) out.push(2);
+  // баг 3: счётчик на экране разошёлся после «назад», которое было после добавления или удаления
+  if (backAfterAction && screens('Позиций').some((x) => String(x.actual).trim() !== String(x.expected).trim())) out.push(3);
   return out;
 }
 const BUG_NAMES = { 1: 'баг 1 (итог без скидки)', 2: 'баг 2 (двойное добавление)', 3: 'баг 3 (старый счётчик после назад)' };
@@ -105,7 +122,10 @@ async function cartRun(n, baseEnv) {
       }
     }
     const classified = [];
-    for (const f of findings) classified.push({ f, bugs: classify(f, await loadSteps(suite, f)), steps: await loadSteps(suite, f) });
+    for (const f of findings) {
+      const steps = await loadSteps(suite, f);
+      classified.push({ f, bugs: classify(f, steps), steps });
+    }
     const found = [1, 2, 3].map((k) => [BUG_NAMES[k], classified.some((x) => x.bugs.includes(k))]);
     const extra = classified.filter((x) => x.bugs.length === 0);
     const seconds = Math.round((Date.now() - t0) / 1000);

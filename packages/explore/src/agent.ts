@@ -79,6 +79,8 @@ export async function writeOracle(
     screens?: Screen[];
     /** Префикс purpose (по умолчанию `oracle`); для обновления перед вторым раундом — `oracle2`. */
     purposePrefix?: string;
+    /** Дополнительные записи (проигранные истории первого раунда): оракул, падающий на любой из них, — неудачная попытка. */
+    validate?: { steps: Step[]; observations: Observation[] }[];
   },
 ): Promise<{ source: string; attempts: number; built: boolean }> {
   const accepted = laws.filter((l) => l.status === 'accepted');
@@ -119,6 +121,11 @@ export async function writeOracle(
       const oracle = await compileOracle(source);
       // расхождение на обходе (violations) причиной правки не служит: важен только сбой самого оракула
       error = checkStory(oracle, steps, recorded).error;
+      for (const [i, v] of (extra?.validate ?? []).entries()) {
+        if (error !== undefined) break;
+        const e = checkStory(oracle, v.steps, v.observations).error;
+        if (e !== undefined) error = `на записи истории №${i + 1} оракул падает: ${oneLine(e)}`;
+      }
     } catch (e) {
       error = oneLine(e);
     }

@@ -67,6 +67,27 @@ describe('writeOracle', () => {
   });
 });
 
+describe('writeOracle: проверка на записях историй', () => {
+  const applyThrows = "export default { initial() { return {}; }, apply(s, step) { if (step.kind === 'click') throw new Error('нет модели клика'); return s; }, check() { return []; } };";
+  const clickRec = { steps: [{ kind: 'goto', path: '/cart' }, { kind: 'click', role: 'button', name: 'Удалить Яблоко' }] as Step[], observations: [obs(0), obs(0)] };
+  it('оракул, падающий на клике из записи истории, — неудачная попытка; ошибка идёт в следующий запрос', async () => {
+    const { spy, model: m } = client([{ source: applyThrows }, { source: honest }]);
+    const r = await writeOracle(ctx, laws, [obs(0)], m, 'cart', { validate: [clickRec] });
+    expect(r).toMatchObject({ attempts: 2, built: true, source: honest });
+    const second = JSON.parse(spy.mock.calls[1]![0].user);
+    expect(second.previous.error).toContain('№1');
+    expect(second.previous.error).toContain('нет модели клика');
+  });
+  it('без validate тот же оракул принимается (обход только goto)', async () => {
+    const { model: m } = client([{ source: applyThrows }]);
+    expect(await writeOracle(ctx, laws, [obs(0)], m, 'cart')).toMatchObject({ attempts: 1, built: true });
+  });
+  it('падает на всех трёх попытках: built false', async () => {
+    const { model: m } = client([{ source: applyThrows }]);
+    expect(await writeOracle(ctx, laws, [obs(0)], m, 'cart', { validate: [clickRec] })).toMatchObject({ attempts: 3, built: false });
+  });
+});
+
 describe('writeOracle: негодный ответ модели', () => {
   it('обрезанный ответ — неудачная попытка: следующая получает previous с ошибкой и строит оракул', async () => {
     let i = 0;

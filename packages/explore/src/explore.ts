@@ -17,7 +17,7 @@ import {
   type FindingsFile,
 } from './findings.js';
 import type { Law } from './laws.js';
-import { ModelBudgetError, ModelOutputError, ModelRefusalError, type ModelClient } from './model.js';
+import { ModelAuthError, ModelBudgetError, ModelConfigError, type ModelClient } from './model.js';
 import type { NetEntry, Observation, Step } from './observe.js';
 import { OracleError, checkStory, compileOracle, oraclePath, type CompiledOracle, type Violation } from './oracle.js';
 import { OracleReportSchema, type OracleReport, type ReportFinding } from './oracle-report.js';
@@ -300,6 +300,16 @@ const sortFindings = (a: { law: string; id: string }, b: { law: string; id: stri
 // ---- отпечаток оракула -----------------------------------------------------
 
 const FINGERPRINT_PREFIX = '// greenproof-fingerprint: ';
+const SCREENS_PREFIX = '// greenproof-screens: ';
+
+/** Хеш экранов, по которым оракул обновлён: отсортированные aria, склеенные переводом строки. */
+export function screensHash(screens: { aria: string }[]): string {
+  return createHash('sha256').update(screens.map((x) => x.aria).sort(cmp).join('\n')).digest('hex');
+}
+
+/** Фатальны только ошибки доступа (ключ, права); ModelConfigError (400/422, длина контекста) — подкласс, но фатальной не считается. */
+export const isFatalModelError = (e: unknown): boolean => e instanceof ModelAuthError && !(e instanceof ModelConfigError);
+const firstLine = (e: unknown): string => String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 300);
 
 /** Отпечаток входа, из которого построен оракул: принятые законы (текст и observes) и ложные тревоги с причинами. */
 export function oracleFingerprint(laws: Law[], falseAlarms: { law: string; expected: string; actual: string; reason?: string }[]): string {
@@ -311,11 +321,19 @@ export function oracleFingerprint(laws: Law[], falseAlarms: { law: string; expec
 }
 
 /** Файл оракула → отпечаток из первой строки и исходник без неё (модель видит только исходник). */
-function splitFingerprint(file: string): { fingerprint?: string; source: string } {
+function splitFingerprint(file: string): { fingerprint?: string; screens?: string; source: string } {
   const nl = file.indexOf('\n');
   const first = nl < 0 ? file : file.slice(0, nl);
   if (!first.startsWith(FINGERPRINT_PREFIX)) return { source: file };
-  return { fingerprint: first.slice(FINGERPRINT_PREFIX.length).trim(), source: nl < 0 ? '' : file.slice(nl + 1) };
+  const fingerprint = first.slice(FINGERPRINT_PREFIX.length).trim();
+  let rest = nl < 0 ? '' : file.slice(nl + 1);
+  let screens: string | undefined;
+  if (rest.startsWith(SCREENS_PREFIX)) {
+    const n2 = rest.indexOf('\n');
+    screens = rest.slice(SCREENS_PREFIX.length, n2 < 0 ? undefined : n2).trim();
+    rest = n2 < 0 ? '' : rest.slice(n2 + 1);
+  }
+  return { fingerprint, ...(screens ? { screens } : {}), source: rest };
 }
 
 // ---- runExplore ------------------------------------------------------------
@@ -342,8 +360,9 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     const oracleFile = oraclePath(o.dir, o.area);
     let currentSource: string | undefined;
     let currentFingerprint: string | undefined;
+    let currentScreens: string | undefined;
     try {
-      ({ source: currentSource, fingerprint: currentFingerprint } = splitFingerprint(await readFile(oracleFile, 'utf8')));
+      ({ source: currentSource, fingerprint: currentFingerprint, screens: currentScreens } = splitFingerprint(await readFile(oracleFile, 'utf8')));
     } catch {
       currentSource = undefined;
     }
@@ -422,10 +441,11 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
         blindLaws: laws.map((l) => ({ lawId: l.id, reason: 'oracle-error' })),
       });
     }
-    const saveOracle = async (src: string): Promise<void> => {
+    const saveOracle = async (src: string, screensHex?: string): Promise<void> => {
       await mkdir(dirname(oracleFile), { recursive: true });
       const body = splitFingerprint(src).source;
-      await writeFile(oracleFile, `${FINGERPRINT_PREFIX}${fingerprint}\n${body.endsWith('\n') ? body : `${body}\n`}`);
+      const head = `${FINGERPRINT_PREFIX}${fingerprint}\n${screensHex ? `${SCREENS_PREFIX}${screensHex}\n` : ''}`;
+      await writeFile(oracleFile, `${head}${body.endsWith('\n') ? body : `${body}\n`}`);
     };
     if (!reused) await saveOracle(source);
     const oracle = await compileOracle(source);
@@ -545,35 +565,49 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
         } else {
           // оракул писался до того, как эти экраны появились: перед вторым раундом он дополняется моделью действий на них
           let refreshedOk = false;
-          try {
-            progress(`Оракул, раунд 2: обновление по новым экранам (${screens.length})`);
-            const res = await writeOracle(context, laws, recorded.observations, model, o.area, {
-              current: source,
-              screens,
-              purposePrefix: 'oracle2',
-              ...(falseAlarms.length ? { falseAlarms } : {}),
-            });
-            if (res.built) {
-              source = res.source;
-              await saveOracle(source);
-              adoptOracle(await compileOracle(source));
-              sightedLaws = laws.filter((l) => sighted.has(l.id));
-              refreshed = true;
-              refreshedOk = true;
-            } else {
-              c.degraded.add('oracle-round2');
-              progress('Предупреждение: оракул не обновлён (не собрался за 3 попытки); второй раунд историй пропущен, оракул первого раунда');
-            }
-          } catch (e) {
-            if (c.signal?.aborted) throw e;
-            if (e instanceof ModelBudgetError) {
-              c.degraded.add('model-budget');
-            } else if (e instanceof ModelOutputError || e instanceof ModelRefusalError) {
-              c.degraded.add('oracle-round2');
-              const msg = String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 300);
-              progress(`Предупреждение: оракул не обновлён (${msg}); второй раунд историй пропущен, оракул первого раунда`);
-            } else {
-              throw e;
+          const hash = screensHash(screens);
+          if (reused && currentScreens === hash) {
+            // файл оракула уже обновлён по этим же экранам: правка не нужна, истории раунда 2 идут с текущим оракулом
+            progress('Оракул, раунд 2: уже учитывает эти экраны, обновление пропущено');
+            refreshedOk = true;
+          } else {
+            try {
+              progress(`Оракул, раунд 2: обновление по новым экранам (${screens.length})`);
+              const res = await writeOracle(context, laws, recorded.observations, model, o.area, {
+                current: source,
+                screens,
+                purposePrefix: 'oracle2',
+                validate: played.map((p) => ({ steps: p.res.recorded.steps, observations: p.res.recorded.observations })),
+                ...(falseAlarms.length ? { falseAlarms } : {}),
+              });
+              if (!res.built) {
+                c.degraded.add('oracle-round2');
+                progress('Предупреждение: оракул не обновлён (не собрался за 3 попытки); второй раунд историй пропущен, оракул первого раунда');
+              } else {
+                const next = await compileOracle(res.source);
+                const nextSighted = selfCheck(next, laws, recorded).filter((x) => x.sighted).length;
+                const prevSighted = rows.filter((x) => x.sighted).length;
+                if (nextSighted < prevSighted) {
+                  c.degraded.add('oracle-round2');
+                  progress(`Предупреждение: обновлённый оракул отвергнут (зрячих законов на обходе ${nextSighted} вместо ${prevSighted}); второй раунд историй пропущен, оракул первого раунда`);
+                } else {
+                  source = res.source;
+                  await saveOracle(source, hash);
+                  adoptOracle(next);
+                  sightedLaws = laws.filter((l) => sighted.has(l.id));
+                  refreshed = true;
+                  reused = false;
+                  refreshedOk = true;
+                }
+              }
+            } catch (e) {
+              if (c.signal?.aborted || isFatalModelError(e)) throw e;
+              if (e instanceof ModelBudgetError) {
+                c.degraded.add('model-budget');
+              } else {
+                c.degraded.add('oracle-round2');
+                progress(`Предупреждение: оракул не обновлён (${firstLine(e)}); второй раунд историй пропущен, оракул первого раунда`);
+              }
             }
           }
           if (refreshedOk && sighted.size > 0) {
@@ -582,13 +616,12 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
               progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
               proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2 });
             } catch (e) {
-              if (c.signal?.aborted) throw e;
+              if (c.signal?.aborted || isFatalModelError(e)) throw e;
               if (e instanceof ModelBudgetError) {
                 c.degraded.add('model-budget');
               } else {
                 c.degraded.add('stories-round2');
-                const msg = String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 300);
-                progress(`Предупреждение: второй раунд историй пропущен (${msg}); отчёт по историям первого раунда`);
+                progress(`Предупреждение: второй раунд историй пропущен (${firstLine(e)}); отчёт по историям первого раунда`);
               }
             }
             if (proposed2.length > remaining) {
