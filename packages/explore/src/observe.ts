@@ -22,9 +22,13 @@ export const TRUNCATED_MARK = '…[обрезано]';
 export const SKIPPED_TYPES = new Set(['image', 'font', 'stylesheet', 'script', 'media']);
 /** Потоки, которые не заканчиваются: тишину сети не ждут. */
 const STREAM_TYPES = new Set(['eventsource', 'websocket']);
-/** Запросы данных: их ждём до таймаута, кроме потока событий (ответ `text/event-stream`). */
-const DATA_TYPES = new Set(['fetch', 'xhr']);
-/** Прочий запрос (скрипт shared worker, документ) в полёте дольше этого тишину сети не держит. */
+/**
+ * Only a script request may be dropped from the wait after LONG_REQUEST_MS: Playwright reports a SharedWorker
+ * script (Forgejo's notification channel) with a `request` event and never a response or `requestfinished`.
+ * Everything else (documents, fetch/xhr, styles, images) is awaited up to the step timeout, as before:
+ * cutting those made observations flaky under CI load.
+ */
+const MAY_HANG_TYPES = new Set(['script']);
 export const LONG_REQUEST_MS = 5000;
 
 /** Снимок экрана не длиннее лимита; обрезка помечается маркером. */
@@ -42,9 +46,9 @@ export interface Collector {
   settle(): Promise<void>;
   /**
    * Ждёт, пока нет запросов в полёте и новых запросов не было `quietMs`; не дольше `timeoutMs`.
-   * Не считаются: потоки (eventsource, websocket, fetch с ответом `text/event-stream`) и запросы не fetch/xhr
-   * старше `LONG_REQUEST_MS`; иначе приложение с уведомлениями по SSE держит каждый шаг до таймаута.
-   * Медленный fetch/xhr ждём до `timeoutMs`: его ответ нужен наблюдению.
+   * Not counted: streams (eventsource, websocket, fetch with a `text/event-stream` response) and script
+   * requests older than `LONG_REQUEST_MS` (a SharedWorker script never finishes in Playwright). Everything else,
+   * including slow fetch/xhr and documents, is awaited up to `timeoutMs`.
    */
   idle(quietMs: number, timeoutMs: number): Promise<void>;
   since(mark: number): Sample[];
@@ -65,12 +69,12 @@ export function attachCollector(context: BrowserContext, origin: string, app: Ap
   const samples: Sample[] = [];
   const byReq = new Map<Request, Sample>();
   const pending: Promise<void>[] = [];
-  /** Запрос в полёте → время начала; `long` — может висеть вечно (не fetch/xhr). */
+  /** In-flight request -> start time; `long`: may never finish in Playwright (script). */
   const inflight = new Map<Request, { started: number; long: boolean }>();
   let lastActivity = Date.now();
   context.on('request', (req) => {
     const type = req.resourceType();
-    if (!STREAM_TYPES.has(type)) inflight.set(req, { started: Date.now(), long: !DATA_TYPES.has(type) });
+    if (!STREAM_TYPES.has(type)) inflight.set(req, { started: Date.now(), long: MAY_HANG_TYPES.has(type) });
     lastActivity = Date.now();
     const url = new URL(req.url());
     if (!isAppRequest(url, origin, app) || SKIPPED_TYPES.has(req.resourceType())) return;

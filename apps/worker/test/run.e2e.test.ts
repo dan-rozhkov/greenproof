@@ -87,7 +87,7 @@ describe.skipIf(!dockerAvailable)('hosted worker: прогон в контейн
     makeRepo('app', (d) => { cpSync(join(root, 'fixtures/suite-node'), d, { recursive: true, filter: (s) => !s.includes('/reports') }); });
     makeRepo('slow', (d) => writeFileSync(join(d, 'greenproof.yml'), suiteYaml('sleep 600')));
     gitSrv = await startGitServer(gitRoot, { '/acme/': INSTALL_TOKEN });
-    stand = await startDemoApp(0);
+    stand = await startDemoApp(0, { host: '0.0.0.0' }); // контейнер на Linux ходит через мост Docker
 
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
     const github = createGitHubClient({ appId: '1', privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(), apiUrl: gh.url });

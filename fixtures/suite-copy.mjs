@@ -13,9 +13,11 @@ const fixtures = fileURLToPath(new URL('.', import.meta.url));
  */
 export async function copySuite(name) {
   const dir = await mkdtemp(join(fixtures, `.tmp-${name}-`));
-  await cp(join(fixtures, name), dir, {
+  const from = join(fixtures, name);
+  // Путь относительно источника: в CI репозиторий лежит в .../greenproof/greenproof/, полный путь совпал бы с шаблоном.
+  await cp(from, dir, {
     recursive: true,
-    filter: (src) => !/[\\/](greenproof|reports|test-results|\.auth)([\\/]|$)/.test(src),
+    filter: (src) => !/[\\/](greenproof|reports|test-results|\.auth)([\\/]|$)/.test(src.slice(from.length)),
   });
   return { dir, remove: () => rm(dir, { recursive: true, force: true }) };
 }

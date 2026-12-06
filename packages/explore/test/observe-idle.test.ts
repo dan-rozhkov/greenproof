@@ -49,6 +49,17 @@ describe('collector.idle: долгие запросы', () => {
         res.end(`<!doctype html><title>h</title><script>onload = () => { const s = document.createElement('script'); s.src = '/hang'; document.head.append(s); };</script>`);
         return;
       }
+      if (req.url === '/w.js') {
+        // SharedWorker holding an EventSource, like Forgejo's notifications.
+        res.writeHead(200, { 'content-type': 'text/javascript' });
+        res.end("onconnect = () => { new EventSource('/events'); };");
+        return;
+      }
+      if (req.url === '/shared-worker-page') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end(`<!doctype html><title>w</title><script>new SharedWorker('/w.js').port.start();</script>`);
+        return;
+      }
       if (req.url === '/very-slow-page') {
         res.writeHead(200, { 'content-type': 'text/html' });
         res.end(`<!doctype html><title>v</title><script>fetch('/api/very-slow')</script>`);
@@ -92,6 +103,17 @@ describe('collector.idle: долгие запросы', () => {
     await collector.idle(300, 30_000);
     await collector.settle();
     expect(collector.samples.find((s) => s.path === '/api/very-slow')?.json).toEqual({ ok: 'дождались' });
+    await context.close();
+  });
+
+  it('SharedWorker script (never finishes in Playwright) does not hold the wait past the limit', { timeout: 60_000 }, async () => {
+    const context = await browser.newContext();
+    const collector = attachCollector(context, base);
+    const page = await context.newPage();
+    await page.goto(base + '/shared-worker-page');
+    const t0 = Date.now();
+    await collector.idle(300, 30_000);
+    expect(Date.now() - t0).toBeLessThan(15_000);
     await context.close();
   });
 

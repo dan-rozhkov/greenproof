@@ -148,7 +148,7 @@ describe('greenproof explore: оракул, --replay, --fail-on', () => {
 
   beforeAll(async () => {
     copy = await mkdtemp(join(root, 'fixtures', '.tmp-cli-'));
-    await cp(suite, copy, { recursive: true, filter: (src) => !/[\\/](greenproof|reports|test-results|\.auth)([\\/]|$)/.test(src) });
+    await cp(suite, copy, { recursive: true, filter: (src) => !/[\\/](greenproof|reports|test-results|\.auth)([\\/]|$)/.test(src.slice(suite.length)) });
     out = join(tmp, 'oracle-out');
     await mkdir(join(copy, 'greenproof/laws'), { recursive: true });
     await writeFile(join(copy, 'greenproof/laws/cart.yml'), stringifyYaml(cartLaws));
@@ -254,7 +254,7 @@ describe('greenproof explore: оракул, --replay, --fail-on', () => {
   it('нет принятых законов и задан --fail-on: код 4 с пояснением, а не тихий 0', { timeout: 300_000 }, async () => {
     const other = await mkdtemp(join(root, 'fixtures', '.tmp-cli9-'));
     try {
-      await cp(suite, other, { recursive: true, filter: (src) => !/[\\/](greenproof|reports|test-results|\.auth)([\\/]|$)/.test(src) });
+      await cp(suite, other, { recursive: true, filter: (src) => !/[\\/](greenproof|reports|test-results|\.auth)([\\/]|$)/.test(src.slice(suite.length)) });
       const r = await run(['explore', 'dashboard', other, '--base-url', app.url, '--out', join(tmp, 'o9'), '--fail-on', 'new'], {
         GREENPROOF_MODEL_MODE: 'replay',
         GREENPROOF_MODEL_CASSETTE: cassette,
