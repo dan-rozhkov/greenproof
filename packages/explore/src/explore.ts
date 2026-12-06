@@ -253,12 +253,22 @@ async function ensureWalk(o: ExploreRunOptions): Promise<WalkResult> {
 
 const acceptedLaws = (laws: Law[]): Law[] => laws.filter((l) => l.status === 'accepted');
 
-/** Самопроверка на записи обхода и на исполненных частях историй: закон зрячий, если оракул заметил согласованную порчу хотя бы на одной записи. */
-function finalSelfCheck(oracle: CompiledOracle, laws: Law[], walkRows: SelfCheckRow[], recordings: { steps: Step[]; observations: Observation[] }[]): SelfCheckRow[] {
+/**
+ * Самопроверка на записи обхода и на исполненных частях историй: закон зрячий, если оракул заметил согласованную порчу хотя бы на одной записи.
+ * Зрячим может стать только закон из `eligible` (тех, чьи находки собирались при проигрывании): иначе отчёт назвал бы закон зрячим,
+ * хотя его нарушения были отброшены.
+ */
+export function finalSelfCheck(
+  oracle: CompiledOracle,
+  laws: Law[],
+  walkRows: SelfCheckRow[],
+  recordings: { steps: Step[]; observations: Observation[] }[],
+  eligible: Set<string>,
+): SelfCheckRow[] {
   const rows = new Map(walkRows.map((r) => [r.lawId, r]));
   for (const rec of recordings) {
     if (rec.observations.length === 0) continue;
-    const pending = laws.filter((l) => !rows.get(l.id)?.sighted && rows.get(l.id)?.reason !== 'no-observes');
+    const pending = laws.filter((l) => eligible.has(l.id) && !rows.get(l.id)?.sighted);
     if (pending.length === 0) break;
     for (const r of selfCheck(oracle, pending, rec)) if (r.sighted) rows.set(r.lawId, r);
   }
@@ -665,7 +675,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     }
 
     // окончательная зрячесть: по обходу и по исполненным историям; слепые законы находок не дают
-    const finalRows = finalSelfCheck(c.oracle, laws, rows, played.map((p) => p.res.recorded));
+    const finalRows = finalSelfCheck(c.oracle, laws, rows, played.map((p) => p.res.recorded), c.sighted);
     const finalSighted = new Set(finalRows.filter((r) => r.sighted).map((r) => r.lawId));
     const blindLaws = blindFrom(finalRows);
 
@@ -790,7 +800,7 @@ export async function runReplay(opts: ExploreRunOptions): Promise<OracleReport> 
       }
     }
 
-    const finalRows = finalSelfCheck(oracle, laws, rows, replayRecordings);
+    const finalRows = finalSelfCheck(oracle, laws, rows, replayRecordings, sighted);
     const finalSighted = new Set(finalRows.filter((r) => r.sighted).map((r) => r.lawId));
     const blindLaws = blindFrom(finalRows);
 
