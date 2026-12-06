@@ -19,10 +19,21 @@ const law = z.object({
   source: z.string(),
 });
 
-const step = z.union([
+const locator = z.union([
+  z.object({ kind: z.literal('testid'), value: z.string() }).strict(),
+  z.object({ kind: z.literal('attr'), name: z.enum(['data-test', 'data-qa']), value: z.string() }).strict(),
+  z.object({ kind: z.literal('role'), role: z.string(), name: z.string().optional() }).strict(),
+  z.object({ kind: z.enum(['placeholder', 'label', 'alt', 'text', 'title', 'css']), value: z.string() }).strict(),
+]);
+
+export const stepSchema = z.union([
   z.object({ kind: z.literal('goto'), path: z.string() }),
   z.object({ kind: z.literal('click'), role: z.string(), name: z.string() }),
+  z.object({ kind: z.literal('click'), locator }),
   z.object({ kind: z.literal('fill'), role: z.string(), name: z.string(), value: z.string() }),
+  z.object({ kind: z.literal('fill'), locator, value: z.string() }),
+  z.object({ kind: z.literal('select'), locator, value: z.string() }),
+  z.object({ kind: z.literal('press'), key: z.string(), locator: locator.optional() }),
   z.object({ kind: z.literal('back') }),
   z.object({ kind: z.literal('reload') }),
   z.object({ kind: z.literal('wait'), ms: z.number() }),
@@ -46,7 +57,7 @@ const finding = z.object({
   status: z.enum(['new', 'confirmed', 'false_alarm', 'fixed']),
   reason: z.string().optional(),
   /** Шаги истории: баг = история, ожидание, факт. */
-  steps: z.array(step),
+  steps: z.array(stepSchema),
   repeat: z.enum(['confirmed', 'doubtful']),
   /** Только у подтверждённых повтором: сомнительные набор не проверяют. */
   suite: suiteVerdictSchema.optional(),
@@ -132,11 +143,19 @@ export function suiteText(s: ReportFinding['suite']): string {
   return `проверить нельзя: ${SUITE_REASON_RU[s.reason] ?? s.reason}`;
 }
 
+function locatorText(l: z.infer<typeof locator>): string {
+  if (l.kind === 'role') return l.name !== undefined ? `${l.role} «${l.name}»` : l.role;
+  if (l.kind === 'attr') return `[${l.name}] «${l.value}»`;
+  return `${l.kind} «${l.value}»`;
+}
+
 export function stepText(s: ReportFinding['steps'][number]): string {
   switch (s.kind) {
     case 'goto': return `перейти на ${s.path}`;
-    case 'click': return `нажать ${s.role} «${s.name}»`;
-    case 'fill': return `ввести «${s.value}» в ${s.role} «${s.name}»`;
+    case 'click': return `нажать ${'locator' in s ? locatorText(s.locator) : `${s.role} «${s.name}»`}`;
+    case 'fill': return `ввести «${s.value}» в ${'locator' in s ? locatorText(s.locator) : `${s.role} «${s.name}»`}`;
+    case 'select': return `выбрать «${s.value}» в ${locatorText(s.locator)}`;
+    case 'press': return s.locator ? `нажать клавишу ${s.key} в ${locatorText(s.locator)}` : `нажать клавишу ${s.key}`;
     case 'back': return 'назад';
     case 'reload': return 'перезагрузить страницу';
     case 'wait': return `подождать ${s.ms} мс`;

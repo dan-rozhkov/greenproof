@@ -200,7 +200,7 @@ export function newScreens(
 export const MIN_ACTION_STORIES = 3;
 const WEAK_PROBLEM = `мало историй с действиями: нужно не меньше ${MIN_ACTION_STORIES} историй с click/fill`;
 
-const hasAction = (s: Story): boolean => s.steps.some((x) => x.kind === 'click' || x.kind === 'fill');
+const hasAction = (s: Story): boolean => s.steps.some((x) => x.kind === 'click' || x.kind === 'fill' || x.kind === 'select');
 
 /**
  * Просит у модели истории (шаг 5); невалидные и пустые отбрасываются, id `S1…` по порядку. Раунд 2 получает ещё `screens`.

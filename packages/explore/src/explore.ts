@@ -21,7 +21,7 @@ import type { Law } from './laws.js';
 import { ModelAuthError, ModelBudgetError, ModelConfigError, type ModelClient } from './model.js';
 import type { NetEntry, Observation, Step } from './observe.js';
 import { OracleError, checkStory, compileOracle, oraclePath, type CompiledOracle, type Violation } from './oracle.js';
-import { OracleReportSchema, type OracleReport, type ReportFinding } from './oracle-report.js';
+import { OracleReportSchema, stepSchema, type OracleReport, type ReportFinding } from './oracle-report.js';
 import { playStory, type PlayResult, type Story } from './player.js';
 import { selfCheck, type SelfCheckRow } from './selfcheck.js';
 import { checkSuite, type SuiteVerdict } from './suitecheck.js';
@@ -67,10 +67,9 @@ export function storiesDir(dir: string, area: string): string {
   return join(dir, 'greenproof', 'stories', area);
 }
 
-const STEP_KINDS = new Set(['goto', 'click', 'fill', 'back', 'reload', 'wait']);
 function validStory(x: unknown, file: string): Story {
   const s = x as Story;
-  if (!s || typeof s.id !== 'string' || !AREA_NAME_RE.test(s.id) || !Array.isArray(s.laws) || !Array.isArray(s.steps) || !s.steps.every((st) => st && STEP_KINDS.has((st as Step).kind))) {
+  if (!s || typeof s.id !== 'string' || !AREA_NAME_RE.test(s.id) || !Array.isArray(s.laws) || !Array.isArray(s.steps) || !s.steps.every((st) => stepSchema.safeParse(st).success)) {
     throw new Error(`Некорректная история ${file}`);
   }
   return s;

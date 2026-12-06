@@ -66,7 +66,7 @@ describe('explore: обновление оракула перед вторым �
     expect(marked.length).toBeGreaterThan(0);
     // маркер только на истории, где после удаления корзина пуста (история раунда 2): одна находка, один повтор
     // маркер сработал на историях с удалением, а не на обходе
-    expect(marked.every((f) => f.steps.some((s) => s.kind === 'click' && s.name.startsWith('Удалить')))).toBe(true);
+    expect(marked.every((f) => f.steps.some((s) => s.kind === 'click' && 'name' in s && s.name.startsWith('Удалить')))).toBe(true);
   });
 
   it('находка первого раунда, которую обновлённый оракул уже не видит, исчезает', { timeout: 900_000 }, async () => {

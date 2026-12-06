@@ -1,16 +1,16 @@
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium, type Browser, type Page } from 'playwright';
+import { chromium, type Browser, type Locator as PwLocator, type Page } from 'playwright';
 import { execCommand, matchGlob, proxyAppOptions, startProxy, type GreenproofProxy, type RequestLogEntry } from '@greenproof/engine';
 import type { ExploreConfig, ForbidRule } from './config.js';
-import { attachCollector, observe, type Observation, type Step } from './observe.js';
+import { attachCollector, observe, type Locator, type Observation, type Step } from './observe.js';
 import { maskSecretValues } from './redact.js';
 import { LoginError, doLogin, nameMatches, resolveStorageState } from './walk.js';
 
 export interface Story { id: string; laws: string[]; steps: Step[]; finding?: string }
 
-export type SkipReason = 'forbid' | 'locator-not-found' | 'timeout';
+export type SkipReason = 'forbid' | 'locator-not-found' | 'locator-ambiguous' | 'timeout';
 export interface PlayOptions {
   story: Story;
   baseUrl: string;
@@ -61,11 +61,11 @@ export function pathForbidden(rules: ForbidRule[], method: string, pathname: str
 }
 
 /** Имя элемента, как его видит браузер: первая строка `ariaSnapshot` локатора (`- button "Удалить Яблоко"`). */
-async function accessibleName(loc: ReturnType<Page['getByRole']>): Promise<string | undefined> {
+async function accessibleName(loc: PwLocator): Promise<{ role?: string; name?: string } | undefined> {
   try {
     const snap = await loc.ariaSnapshot({ timeout: 1000 });
-    const m = /^\s*-\s+\w+\s+"((?:[^"\\]|\\.)*)"/.exec(snap);
-    return m ? m[1]!.replace(/\\(.)/g, '$1') : undefined;
+    const m = /^\s*-\s+(\w+)(?:\s+"((?:[^"\\]|\\.)*)")?/.exec(snap);
+    return m ? { role: m[1]!, ...(m[2] !== undefined ? { name: m[2].replace(/\\(.)/g, '$1') } : {}) } : undefined;
   } catch {
     return undefined;
   }
@@ -194,32 +194,89 @@ async function runStep(
       await page.waitForTimeout(Math.min(Math.max(step.ms, 0), 1000));
       return true;
     case 'click':
-    case 'fill': {
+    case 'fill':
+    case 'select':
+    case 'press': {
+      const legacy = 'role' in step && 'name' in step ? { role: step.role, name: step.name } : undefined;
+      const spec: Locator | undefined = legacy ? { kind: 'role', role: legacy.role, name: legacy.name } : 'locator' in step ? step.locator : undefined;
+      // press без locator жмёт клавишу на странице
+      if (!spec) {
+        try {
+          await page.keyboard.press((step as { key: string }).key);
+        } catch {
+          skip('timeout');
+          return false;
+        }
+        return true;
+      }
       // заведомо запрещённое имя не ищем в странице вовсе
-      if (nameForbidden(o.forbid, step.role, [step.name])) {
+      if (spec.kind === 'role' && spec.name !== undefined && nameForbidden(o.forbid, spec.role, [spec.name])) {
         skip('forbid');
         return false;
       }
-      const loc = page.getByRole(step.role as Parameters<Page['getByRole']>[0], { name: step.name }).first();
-      try {
-        await loc.waitFor({ state: 'visible', timeout: locatorWait });
-      } catch {
+      const found = await resolveLocator(page, spec, legacy !== undefined, step.kind === 'click', locatorWait);
+      if (found === 'none') {
         skip('locator-not-found');
         return false;
       }
-      const actual = await accessibleName(loc);
-      if (actual !== undefined && nameForbidden(o.forbid, step.role, [actual])) {
+      if (found === 'ambiguous') {
+        skip('locator-ambiguous');
+        return false;
+      }
+      const actual = await accessibleName(found);
+      if (actual?.name !== undefined && nameForbidden(o.forbid, spec.kind === 'role' ? spec.role : (actual.role ?? ''), [actual.name])) {
         skip('forbid');
         return false;
       }
       try {
-        if (step.kind === 'click') await loc.click({ timeout: o.timeoutMs });
-        else await loc.fill(step.value, { timeout: o.timeoutMs });
+        if (step.kind === 'click') await found.click({ timeout: o.timeoutMs });
+        else if (step.kind === 'fill') await found.fill(step.value, { timeout: o.timeoutMs });
+        else if (step.kind === 'select') await found.selectOption(step.value, { timeout: o.timeoutMs });
+        else await found.press(step.key, { timeout: o.timeoutMs });
       } catch {
         skip('timeout');
         return false;
       }
       return true;
     }
+  }
+}
+
+/** Playwright-локатор по описанию из истории. */
+export function playwrightLocator(page: Page, l: Locator): PwLocator {
+  switch (l.kind) {
+    case 'testid': return page.getByTestId(l.value);
+    case 'attr': return page.locator(`[${l.name}=${JSON.stringify(l.value)}]`);
+    case 'role': return page.getByRole(l.role as Parameters<Page['getByRole']>[0], l.name !== undefined ? { name: l.name, exact: true } : {});
+    case 'placeholder': return page.getByPlaceholder(l.value, { exact: true });
+    case 'label': return page.getByLabel(l.value, { exact: true });
+    case 'alt': return page.getByAltText(l.value, { exact: true });
+    case 'text': return page.getByText(l.value, { exact: true });
+    case 'title': return page.getByTitle(l.value, { exact: true });
+    case 'css': return page.locator(l.value);
+  }
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Ждёт до `wait` мс появления видимого элемента. Старый вид (`role`/`name`) берёт первый подходящий,
+ * локатор требует ровно один. Для `option` без роли в странице (самописный список) есть запасной поиск по тексту.
+ */
+async function resolveLocator(page: Page, spec: Locator, legacy: boolean, click: boolean, wait: number): Promise<PwLocator | 'none' | 'ambiguous'> {
+  const primary = (legacy ? page.getByRole(spec.kind === 'role' ? (spec.role as Parameters<Page['getByRole']>[0]) : 'button', { name: spec.kind === 'role' ? spec.name : undefined }) : playwrightLocator(page, spec)).filter({ visible: true });
+  const fallback =
+    click && spec.kind === 'role' && spec.role === 'option' && spec.name !== undefined
+      ? page.locator('[role=listbox], [role=menu], .ts-dropdown, [aria-expanded=true] ~ *').getByText(spec.name, { exact: true }).filter({ visible: true })
+      : undefined;
+  const deadline = Date.now() + wait;
+  for (;;) {
+    for (const cand of fallback ? [primary, fallback] : [primary]) {
+      const n = await cand.count();
+      if (n === 1 || (n > 1 && legacy)) return legacy ? cand.first() : cand;
+      if (n > 1) return 'ambiguous';
+    }
+    if (Date.now() >= deadline) return 'none';
+    await sleep(100);
   }
 }

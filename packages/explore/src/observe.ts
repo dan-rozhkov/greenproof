@@ -5,10 +5,20 @@ import { hostKey, isLoopbackHost, type proxyAppOptions } from '@greenproof/engin
 export type AppOptions = ReturnType<typeof proxyAppOptions>;
 
 /** Шаг истории. `ms` у `wait` не больше 1000: «дважды подряд» — два `click` с `wait` 0 или 300. */
+export type Locator =
+  | { kind: 'testid'; value: string }
+  | { kind: 'attr'; name: 'data-test' | 'data-qa'; value: string }
+  | { kind: 'role'; role: string; name?: string }
+  | { kind: 'placeholder' | 'label' | 'alt' | 'text' | 'title' | 'css'; value: string };
+
 export type Step =
   | { kind: 'goto'; path: string }
   | { kind: 'click'; role: string; name: string }
+  | { kind: 'click'; locator: Locator }
   | { kind: 'fill'; role: string; name: string; value: string }
+  | { kind: 'fill'; locator: Locator; value: string }
+  | { kind: 'select'; locator: Locator; value: string }
+  | { kind: 'press'; key: string; locator?: Locator }
   | { kind: 'back' }
   | { kind: 'reload' }
   | { kind: 'wait'; ms: number };
