@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { chromium, type BrowserContext, type Page } from 'playwright';
 import { execCommand, matchGlob, secretEnvName } from '@greenproof/engine';
 import type { ExploreConfig, ForbidRule } from './config.js';
-import { attachCollector, type Sample } from './observe.js';
+import { attachCollector, type AppOptions, type Sample } from './observe.js';
 
 export interface WalkPage { path: string; aria: string }
 export interface WalkResponse { method: string; path: string; status: number; contentType: string; json?: unknown }
@@ -23,6 +23,8 @@ export interface WalkOptions {
   insecureTls: boolean;
   /** Локальный режим: storage_state_command видит окружение процесса. */
   inheritEnv?: boolean;
+  /** Адреса API помимо фронта (`proxyAppOptions(app.origins)`): их ответы тоже попадают в наблюдения. */
+  app?: AppOptions;
   timeoutMs: number;
   egressProxy?: string;
 }
@@ -176,7 +178,7 @@ export async function walkArea(o: WalkOptions): Promise<WalkResult> {
     }
 
     // Трафик входа в результат не попадает: слушатели ставятся после него.
-    const collector = attachCollector(context, origin);
+    const collector = attachCollector(context, origin, o.app);
 
     const entryUrl = new URL(o.entry, origin);
     await page.goto(entryUrl.href, { timeout: o.timeoutMs });

@@ -127,7 +127,7 @@ export async function playStory(o: PlayOptions): Promise<PlayResult> {
       if (current >= 0 && !skipped.some((s) => s.index === current && s.reason === 'forbid')) skipped.push({ index: current, reason: 'forbid' });
       return route.abort('blockedbyclient');
     });
-    const collector = attachCollector(context, origin);
+    const collector = attachCollector(context, origin, proxyAppOptions(o.appOrigins));
 
     const entryUrl = new URL(o.entry, origin);
     await page.goto(entryUrl.href, { timeout: o.timeoutMs });
