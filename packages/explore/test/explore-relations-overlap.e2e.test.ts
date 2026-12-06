@@ -30,6 +30,8 @@ interface Setup {
   lines: string[];
   /** Relations calls with the number of stories they saw. */
   relCalls: { purpose: string; stories: number }[];
+  /** The fake relations call returned (or failed). */
+  relSettled?: boolean;
 }
 
 /** Model of the area: the relations answer waits until `gate` opens (after the last goal was recorded) unless `fail` is set. */
@@ -44,6 +46,7 @@ function fakeModel(s: Setup, gate: Promise<void>, goals: number, opt: { fail?: b
     if (purpose.startsWith('relations')) {
       s.relCalls.push({ purpose, stories: payload.stories.length });
       await gate;
+      s.relSettled = true;
       if (opt.fail) throw new ModelOutputError('bad json');
       const story = payload.stories.find((x: any) => x.fills.some((f: any) => f.value === '3:24'));
       const fill = story.fills.find((f: any) => f.value === '3:24');
@@ -141,5 +144,29 @@ describe('explore: relations are drafted while the agent records the rest', () =
     const rel = s.lines.indexOf('Отношения: модель предлагает');
     expect(rel, msg).toBeGreaterThan(s.lines.findIndex((l) => /^История S3: \d+ шагов$/.test(l)));
     expect(s.relCalls, msg).toHaveLength(1);
+  });
+
+  it('abort after the call started: runExplore leaves only once the relations call has settled', { timeout: 900_000 }, async () => {
+    const s: Setup = { lines: [], relCalls: [] };
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const ac = new AbortController();
+    const e = await hoursEnv(await suiteCopy(), await start([1, 2, 3]), 'agent');
+    const progress = (l: string): void => {
+      s.lines.push(l);
+      // baseline stories are about to play: the abort fires after the relations call started, the call is released later
+      if (l.startsWith('Базовые истории')) {
+        ac.abort();
+        setTimeout(open, 1500);
+      }
+    };
+    let settledAtExit: boolean | undefined;
+    await expect(
+      runExplore(opts(e, { area: 'hours', areaCfg: e.cfg.areas.hours!, laws: [FACT], model: fakeModel(s, gate, 1), agentModel: scripted(turnsFor('#hours', '3:24')), onProgress: progress, signal: ac.signal })).finally(() => {
+        settledAtExit = s.relSettled;
+      }),
+    ).rejects.toThrow('aborted');
+    expect(s.relCalls, s.lines.join('\n')).toHaveLength(1);
+    expect(settledAtExit).toBe(true);
   });
 });

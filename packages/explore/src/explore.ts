@@ -835,10 +835,13 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       }
       round1 = adopt(proposed);
     }
+    let budgetOk = round1Ok;
+    // on any exit before the relations call is settled (abort, play error) the call is awaited, never left running
+    try {
     const baseline = adoptBaseline(undefined, limit - stories.length);
     round1.push(...baseline);
     // agent mode played the recorded goals already; model mode plays the whole round here
-    let budgetOk = round1Ok && (await playAll(agentModel ? baseline : round1));
+    budgetOk = round1Ok && (await playAll(agentModel ? baseline : round1));
 
     // 6a. Relation laws: model calls over the played stories (whoever recorded them); drafts take part in this run as provisional laws
     const applyDrafts = async ({ drafts, dropped, skipped }: Awaited<ReturnType<typeof draftRelations>>): Promise<void> => {
@@ -882,7 +885,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       const out = await job.promise;
       try {
         if (!out.ok) throw out.error;
-        if (c.signal?.aborted) return;
+        if (c.signal?.aborted) throw new Error('aborted');
         if (out.truncated) c.degraded.add('context-truncated');
         await applyDrafts(out.result);
       } catch (e) {
@@ -900,9 +903,13 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       await settleRelations(first);
       // a later goal brought input fields the first call did not see: one more call over all played stories
       const later = inputKeys(playedRecs());
-      if (relationsAllowed() && [...later].some((k) => !first.keys.has(k))) await settleRelations(startRelations());
+      if (!c.degraded.has('relations') && relationsAllowed() && [...later].some((k) => !first.keys.has(k))) await settleRelations((relJob = startRelations()));
     } else if (relationsAllowed() && played.some((p) => hasInputSave(p.res.recorded))) {
-      await settleRelations(startRelations());
+      await settleRelations((relJob = startRelations()));
+    }
+    } catch (e) {
+      await relJob?.promise;
+      throw e;
     }
 
     // 6b. Round 2: screens that appeared only after actions (absent from the walk snapshots) and probes of relation laws.
