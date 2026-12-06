@@ -95,11 +95,19 @@ const schema = z
         max_tokens_param: z.enum(['max_completion_tokens', 'max_tokens']).optional(),
       })
       .strict()
-      .transform((m) => ({
-        ...m,
-        base_url: m.base_url ?? (process.env.GREENPROOF_LLM_BASE_URL || undefined),
-        id: m.id ?? (process.env.GREENPROOF_LLM_MODEL || undefined),
-      }))
+      .transform((m, ctx) => {
+        const env = m.reasoning_effort ? undefined : process.env.GREENPROOF_LLM_REASONING_EFFORT || undefined;
+        if (env !== undefined && env !== 'low' && env !== 'medium' && env !== 'high') {
+          ctx.addIssue({ code: 'custom', message: `GREENPROOF_LLM_REASONING_EFFORT: ожидается low, medium или high, получено "${env}"` });
+          return z.NEVER;
+        }
+        return {
+          ...m,
+          base_url: m.base_url ?? (process.env.GREENPROOF_LLM_BASE_URL || undefined),
+          id: m.id ?? (process.env.GREENPROOF_LLM_MODEL || undefined),
+          reasoning_effort: m.reasoning_effort ?? env,
+        };
+      })
       .prefault({}),
   })
   .strict();

@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { proposeStories, writeOracle } from '../src/agent.js';
+import { AGENT_MAX_TOKENS, proposeStories, writeOracle } from '../src/agent.js';
 import type { AreaContext } from '../src/context.js';
 import type { ExploreConfig } from '../src/config.js';
 import type { Law } from '../src/laws.js';
@@ -64,6 +64,17 @@ describe('writeOracle', () => {
     expect(user).not.toContain('s3cr3t-val-42');
     expect(user).not.toContain('abc-session');
     expect(user).toContain('"total": 0');
+  });
+});
+
+describe('лимит ответа агента', () => {
+  it('оракул и истории просят AGENT_MAX_TOKENS (48000), а не 16000 по умолчанию', async () => {
+    const o = client([{ source: honest }]);
+    await writeOracle(ctx, laws, [obs(0)], o.model, 'cart');
+    expect(o.spy.mock.calls[0]![0].maxTokens).toBe(AGENT_MAX_TOKENS);
+    const s = client([{ stories: [] }]);
+    await proposeStories(laws, honest, walk, s.model, 'cart', 2);
+    expect(s.spy.mock.calls[0]![0].maxTokens).toBe(48000);
   });
 });
 

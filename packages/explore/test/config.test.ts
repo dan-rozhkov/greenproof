@@ -57,6 +57,21 @@ describe('loadExploreConfig', () => {
     expect(c.model).toMatchObject({ id: 'm1', base_url: 'https://openrouter.ai/api/v1', reasoning_effort: 'low', structured: 'json_object', price: { input: 1, output: 2 }, headers: { 'X-Title': 'gp' } });
   });
 
+  it('reasoning_effort по умолчанию из GREENPROOF_LLM_REASONING_EFFORT; конфиг важнее; иное значение -> ошибка model', () => {
+    const saved = process.env.GREENPROOF_LLM_REASONING_EFFORT;
+    try {
+      process.env.GREENPROOF_LLM_REASONING_EFFORT = 'low';
+      expect(loadExploreConfig({ areas: { a: { entry: '/a' } } }).model.reasoning_effort).toBe('low');
+      expect(loadExploreConfig({ areas: { a: { entry: '/a' } }, model: { reasoning_effort: 'high' } }).model.reasoning_effort).toBe('high');
+      process.env.GREENPROOF_LLM_REASONING_EFFORT = 'max';
+      expect(() => loadExploreConfig({ areas: { a: { entry: '/a' } } })).toThrow(/GREENPROOF_LLM_REASONING_EFFORT/);
+      delete process.env.GREENPROOF_LLM_REASONING_EFFORT;
+      expect(loadExploreConfig({ areas: { a: { entry: '/a' } } }).model.reasoning_effort).toBeUndefined();
+    } finally {
+      if (saved === undefined) delete process.env.GREENPROOF_LLM_REASONING_EFFORT; else process.env.GREENPROOF_LLM_REASONING_EFFORT = saved;
+    }
+  });
+
   it('model: base_url и id по умолчанию из env; неизвестные ключи и effort xhigh отклоняются', () => {
     const saved = { u: process.env.GREENPROOF_LLM_BASE_URL, m: process.env.GREENPROOF_LLM_MODEL };
     process.env.GREENPROOF_LLM_BASE_URL = 'http://localhost:11434/v1';

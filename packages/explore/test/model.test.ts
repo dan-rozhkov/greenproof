@@ -133,6 +133,13 @@ describe('боевой транспорт (подменённый client)', () =
     expect(c.spentUsd).toBeCloseTo(0.024, 6);
     expect(c.spentTokens).toBe(2000);
   });
+  it('length без текста ответа -> сообщение, что лимит ушёл на рассуждения; с текстом -> просто обрезан', async () => {
+    const empty = gen(mk(() => resp({ finish_reason: 'length', message: { content: '', refusal: null } })).c);
+    await expect(empty).rejects.toBeInstanceOf(ModelOutputError);
+    await expect(empty).rejects.toThrow(/16000\): весь лимит ушёл на рассуждения/);
+    const partial = gen(mk(() => resp({ finish_reason: 'length', message: { content: '{"answer":', refusal: null } })).c);
+    await expect(partial).rejects.toThrow(/^Ответ модели обрезан по лимиту токенов$/);
+  });
   it('reasoning_effort передаётся, если задан', async () => {
     const { create, c } = mk(() => resp(), { reasoning_effort: 'low' });
     await gen(c);

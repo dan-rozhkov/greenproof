@@ -9,18 +9,21 @@ import type { WalkResult } from './walk.js';
 
 export const MAX_ORACLE_ATTEMPTS = 3;
 
+/** Лимит ответа для оракула и историй: модели с рассуждениями пишут код в рассуждениях, и 16000 на это не хватает. */
+export const AGENT_MAX_TOKENS = 48000;
+
 export const ORACLE_SYSTEM_PROMPT = `Ты пишешь оракул области веб-приложения: программу-модель на TypeScript, которая из действий пользователя и прошлого состояния вычисляет, что должно быть на экране и в ответах сервера, и сверяет это с наблюдением.
 Формат файла (один модуль, без import значений, без require, без fetch, без async, без eval и new Function):
   export default {
     initial(obs) { return <состояние> },            // модель из первого наблюдения
     apply(state, step, obs) { return <состояние> }, // как действие step меняет модель
-    check(state, obs) { return <нарушения> },       // где реальность расходится с моделью
+    check(state, obs) { return <массив нарушений> }, // где реальность расходится с моделью; [] — расхождений нет
   };
 Состояние, аргументы и результаты должны быть JSON-совместимыми (без Map, Set, классов, функций). Типы можно писать, но импортировать нечего: опиши их прямо в файле или используй any.
 Наблюдение obs: { path, aria, net }. aria — снимок экрана Playwright ariaSnapshot (строки вида \`- status "Итог": "90"\`, вложенные элементы с отступом); net — ответы стенда за шаг: [{ method, path, status, json? }].
 Шаг step: { kind: 'goto', path } | { kind: 'click', role, name } | { kind: 'fill', role, name, value } | { kind: 'back' } | { kind: 'reload' } | { kind: 'wait', ms }.
-Нарушение: { law, expected, actual, facts, evidence } — law это id закона (L1), expected и actual — короткие строки по-русски для человека, evidence — строки вроде "GET /api/cart".
-facts — где именно расхождение: { kind: 'net', method, path, json, expected, actual } (json — путь вида $.total в теле ответа, expected и actual — значения) или { kind: 'screen', role, name, expected, actual } (роль и имя элемента из aria, строки).
+Нарушение: { law, expected, actual, facts, evidence } — law это id закона (L1), expected и actual — короткие строки по-русски для человека, evidence — массив строк вроде ["GET /api/cart"].
+facts — массив (не объект) мест расхождения, обычно из одного элемента; элемент: { kind: 'net', method, path, json, expected, actual } (json — путь вида $.total в теле ответа, expected и actual — значения) или { kind: 'screen', role, name, expected, actual } (роль и имя элемента из aria, строки).
 Правила:
 - Правило независимости: ожидание вычисляется из действий и прошлого состояния модели, а не копируется из ответа, который проверяется. Оракул, берущий «ожидаемое» из того же ответа сервера, всегда согласен с приложением и бесполезен. Если закон связывает два источника (например, итог и сумму позиций в одном ответе), сверяй именно их, а не значение с самим собой.
 - Проверяй только то, что подтверждено наблюдением: если в obs нет нужного ответа или элемента, нарушения нет.
@@ -89,6 +92,7 @@ export async function writeOracle(
         ...(previous ? { previous } : {}),
       },
       schema: oracleSchema,
+      maxTokens: AGENT_MAX_TOKENS,
     });
     source = res.source;
     let error: string | undefined;
@@ -140,6 +144,7 @@ export async function proposeStories(
     system: STORIES_SYSTEM_PROMPT,
     payload: { area, laws: accepted.map(lawView), oracle: oracleSource, walk, limit },
     schema: storiesSchema,
+    maxTokens: AGENT_MAX_TOKENS,
   });
   const out: Story[] = [];
   for (const raw of res.stories) {

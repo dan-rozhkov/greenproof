@@ -80,7 +80,9 @@ async function cartRun(n, baseEnv) {
     return found.every(([, ok]) => ok);
   } finally {
     await app2.stop();
-    await rm(w, { recursive: true, force: true });
+    // GREENPROOF_ACCEPT_KEEP=1 оставляет каталоги прогонов для разбора (оракул, отчёт, кассета)
+    if (process.env.GREENPROOF_ACCEPT_KEEP) console.log(`каталог прогона ${n}: ${w}`);
+    else await rm(w, { recursive: true, force: true });
   }
 }
 

@@ -34,6 +34,8 @@ export type Transport = (body: {
   costUsd?: number;
   stop: 'end_turn' | 'refusal' | 'max_tokens';
   refusalCategory?: string;
+  /** Обрезано по лимиту, а текста ответа нет: всё ушло на рассуждения. */
+  reasoningOnly?: boolean;
 }>;
 
 export interface ModelClient {
@@ -226,7 +228,10 @@ export function createOpenAITransport(client?: OpenAILike): Transport {
       const refusal = choice?.message?.refusal;
       if (refusal) return { ...base, stop: 'refusal', refusalCategory: String(refusal).slice(0, 200) };
       if (choice?.finish_reason === 'content_filter') return { ...base, stop: 'refusal', refusalCategory: 'content_filter' };
-      if (choice?.finish_reason === 'length') return { ...base, stop: 'max_tokens' };
+      if (choice?.finish_reason === 'length') {
+        const content = typeof choice?.message?.content === 'string' ? choice.message.content : '';
+        return { ...base, stop: 'max_tokens', reasoningOnly: content.trim() === '' };
+      }
       const raw = typeof choice?.message?.content === 'string' ? choice.message.content : '';
       return { ...base, text: raw, stop: 'end_turn' };
     } catch (e) {
@@ -374,7 +379,13 @@ export function createModelClient(opts: {
         if (r.stop === 'refusal') {
           throw new ModelRefusalError(`Модель отказалась отвечать${r.refusalCategory ? ` (${r.refusalCategory})` : ''}`);
         }
-        if (r.stop === 'max_tokens') throw new ModelOutputError('Ответ модели обрезан по лимиту токенов');
+        if (r.stop === 'max_tokens') {
+          throw new ModelOutputError(
+            r.reasoningOnly
+              ? `Ответ модели обрезан по лимиту токенов (${req.maxTokens ?? 16000}): весь лимит ушёл на рассуждения, ответа нет; попробуйте reasoning_effort: low или другую модель`
+              : 'Ответ модели обрезан по лимиту токенов',
+          );
+        }
         if (r.text !== undefined) {
           try {
             value = JSON.parse(r.text);
