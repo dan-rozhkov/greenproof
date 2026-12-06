@@ -17,7 +17,7 @@ import {
   type FindingsFile,
 } from './findings.js';
 import type { Law } from './laws.js';
-import { ModelBudgetError, type ModelClient } from './model.js';
+import { ModelBudgetError, ModelOutputError, ModelRefusalError, type ModelClient } from './model.js';
 import type { NetEntry, Observation, Step } from './observe.js';
 import { OracleError, checkStory, compileOracle, oraclePath, type CompiledOracle, type Violation } from './oracle.js';
 import { OracleReportSchema, type OracleReport, type ReportFinding } from './oracle-report.js';
@@ -387,6 +387,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     let built = false;
     let attempts = 0;
     let reused = false;
+    let refreshed = false;
     try {
       // оракул переписывается, только когда изменился его вход: законы (текст, observes) или ложные тревоги
       const upToDate = currentSource !== undefined && currentFingerprint === fingerprint;
@@ -417,40 +418,43 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     if (!built) {
       if (!partial) degraded.add('oracle-not-built');
       return finish({
-        oracle: { built: false, attempts, reused },
+        oracle: { built: false, attempts, reused, refreshed: false },
         blindLaws: laws.map((l) => ({ lawId: l.id, reason: 'oracle-error' })),
       });
     }
-    if (!reused) {
+    const saveOracle = async (src: string): Promise<void> => {
       await mkdir(dirname(oracleFile), { recursive: true });
-      const body = splitFingerprint(source).source;
+      const body = splitFingerprint(src).source;
       await writeFile(oracleFile, `${FINGERPRINT_PREFIX}${fingerprint}\n${body.endsWith('\n') ? body : `${body}\n`}`);
-    }
+    };
+    if (!reused) await saveOracle(source);
     const oracle = await compileOracle(source);
 
     // 4. самопроверка
-    const rows = selfCheck(oracle, laws, recorded);
+    let rows = selfCheck(oracle, laws, recorded);
     // законы, которые не удалось проверить на обходе по причине «нет согласованной порчи», ещё могут стать зрячими на историях
-    const sighted = new Set(rows.filter((r) => r.reason !== 'no-observes' && r.reason !== 'oracle-error').map((r) => r.lawId));
+    const sightedOf = (r: SelfCheckRow[]): Set<string> => new Set(r.filter((x) => x.reason !== 'no-observes' && x.reason !== 'oracle-error').map((x) => x.lawId));
+    let sighted = sightedOf(rows);
     progress(`Самопроверка на обходе: зрячих ${rows.filter((r) => r.sighted).length} из ${laws.length}`);
     const c: Ctx = { ...o, workDir, startedMs: Date.now(), oracle, sighted, degraded, partial };
 
     // расхождение на самом обходе: находка-кандидат, оракул не правится
     const candidates: Candidate[] = [];
     const seen = new Set<string>();
-    const walkStory: Story = { id: 'walk', laws: [...sighted].sort(cmp), steps: recorded.steps };
-    const walkCheck = checkStory(oracle, recorded.steps, recorded.observations);
-    for (const v of walkCheck.violations.filter((x) => sighted.has(x.law))) {
-      const f = toFinding(walkStory, v);
+    let walkStory: Story = { id: 'walk', laws: [...sighted].sort(cmp), steps: recorded.steps };
+    const addCandidate = (story: Story, v: Violation & { step: number }): void => {
+      const f = toFinding(story, v);
       if (!seen.has(findingKey(f))) {
         seen.add(findingKey(f));
-        candidates.push({ story: walkStory, finding: f });
+        candidates.push({ story, finding: f });
       }
-    }
+    };
+    const walkCheck = checkStory(oracle, recorded.steps, recorded.observations);
+    for (const v of walkCheck.violations.filter((x) => sighted.has(x.law))) addCandidate(walkStory, v);
 
     // 5. истории
     const limit = o.cfg.budget.stories;
-    const sightedLaws = laws.filter((l) => sighted.has(l.id));
+    let sightedLaws = laws.filter((l) => sighted.has(l.id));
     const corpus = await loadStories(o.dir, o.area);
     const sameSteps = (a: Story, b: Story): boolean => JSON.stringify(a.steps) === JSON.stringify(b.steps);
     let nextId = Math.max(0, ...corpus.map((s) => idNum(s.id))) + 1;
@@ -485,15 +489,28 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
         played.push({ story, res });
         if (res.play.skipped.length > 0) notExecuted.push({ id: story.id, skipped: res.play.skipped });
         if (res.error !== undefined) oracleErrors.push({ id: story.id, error: res.error });
-        for (const v of res.violations) {
-          const f = toFinding(story, v);
-          if (!seen.has(findingKey(f))) {
-            seen.add(findingKey(f));
-            candidates.push({ story, finding: f });
-          }
-        }
+        for (const v of res.violations) addCandidate(story, v);
       }
       return true;
+    };
+
+    /** Обновлённый оракул вместо прежнего: самопроверка, кандидаты и ошибки оракула пересчитываются по уже записанному обходу и историям (без повторного проигрывания). */
+    const adoptOracle = (next: CompiledOracle): void => {
+      c.oracle = next;
+      rows = selfCheck(next, laws, recorded);
+      sighted = sightedOf(rows);
+      c.sighted = sighted;
+      walkStory = { id: 'walk', laws: [...sighted].sort(cmp), steps: recorded.steps };
+      candidates.length = 0;
+      seen.clear();
+      oracleErrors.length = 0;
+      for (const v of checkStory(next, recorded.steps, recorded.observations).violations.filter((x) => sighted.has(x.law))) addCandidate(walkStory, v);
+      for (const { story, res } of played) {
+        const r = checkStory(next, res.recorded.steps, res.recorded.observations);
+        if (r.error !== undefined) oracleErrors.push({ id: story.id, error: r.error });
+        for (const v of r.violations.filter((x) => sighted.has(x.law))) addCandidate(story, v);
+      }
+      progress(`Самопроверка после обновления оракула: зрячих ${rows.filter((r) => r.sighted).length} из ${laws.length}`);
     };
 
     let proposed: Story[] = [];
@@ -526,31 +543,66 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
           c.degraded.add('browser-budget');
           budgetOk = false;
         } else {
-          let proposed2: Story[] = [];
+          // оракул писался до того, как эти экраны появились: перед вторым раундом он дополняется моделью действий на них
+          let refreshedOk = false;
           try {
-            progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
-            proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2 });
+            progress(`Оракул, раунд 2: обновление по новым экранам (${screens.length})`);
+            const res = await writeOracle(context, laws, recorded.observations, model, o.area, {
+              current: source,
+              screens,
+              purposePrefix: 'oracle2',
+              ...(falseAlarms.length ? { falseAlarms } : {}),
+            });
+            if (res.built) {
+              source = res.source;
+              await saveOracle(source);
+              adoptOracle(await compileOracle(source));
+              sightedLaws = laws.filter((l) => sighted.has(l.id));
+              refreshed = true;
+              refreshedOk = true;
+            } else {
+              c.degraded.add('oracle-round2');
+              progress('Предупреждение: оракул не обновлён (не собрался за 3 попытки); второй раунд историй пропущен, оракул первого раунда');
+            }
           } catch (e) {
             if (c.signal?.aborted) throw e;
             if (e instanceof ModelBudgetError) {
               c.degraded.add('model-budget');
-            } else {
-              c.degraded.add('stories-round2');
+            } else if (e instanceof ModelOutputError || e instanceof ModelRefusalError) {
+              c.degraded.add('oracle-round2');
               const msg = String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 300);
-              progress(`Предупреждение: второй раунд историй пропущен (${msg}); отчёт по историям первого раунда`);
+              progress(`Предупреждение: оракул не обновлён (${msg}); второй раунд историй пропущен, оракул первого раунда`);
+            } else {
+              throw e;
             }
           }
-          if (proposed2.length > remaining) {
-            c.degraded.add('stories-budget');
-            proposed2 = proposed2.slice(0, remaining);
+          if (refreshedOk && sighted.size > 0) {
+            let proposed2: Story[] = [];
+            try {
+              progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
+              proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2 });
+            } catch (e) {
+              if (c.signal?.aborted) throw e;
+              if (e instanceof ModelBudgetError) {
+                c.degraded.add('model-budget');
+              } else {
+                c.degraded.add('stories-round2');
+                const msg = String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 300);
+                progress(`Предупреждение: второй раунд историй пропущен (${msg}); отчёт по историям первого раунда`);
+              }
+            }
+            if (proposed2.length > remaining) {
+              c.degraded.add('stories-budget');
+              proposed2 = proposed2.slice(0, remaining);
+            }
+            budgetOk = await playAll(adopt(proposed2));
           }
-          budgetOk = await playAll(adopt(proposed2));
         }
       }
     }
 
     // окончательная зрячесть: по обходу и по исполненным историям; слепые законы находок не дают
-    const finalRows = finalSelfCheck(oracle, laws, rows, played.map((p) => p.res.recorded));
+    const finalRows = finalSelfCheck(c.oracle, laws, rows, played.map((p) => p.res.recorded));
     const finalSighted = new Set(finalRows.filter((r) => r.sighted).map((r) => r.lawId));
     const blindLaws = blindFrom(finalRows);
 
@@ -596,7 +648,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     return finish({
       partial: c.partial,
       degraded: [...c.degraded],
-      oracle: { built, attempts, reused },
+      oracle: { built, attempts, reused, refreshed },
       blindLaws,
       stories: { total: stories.length, played: played.length, notExecuted, oracleErrors },
       findings: reportFindings.sort((a, b) => cmp(a.repeat, b.repeat) || sortFindings(a, b)),
@@ -746,7 +798,7 @@ export async function runReplay(opts: ExploreRunOptions): Promise<OracleReport> 
       partial: c.partial,
       degraded: [...degraded],
       laws: o.laws,
-      oracle: { built: true, attempts: 0, reused: true },
+      oracle: { built: true, attempts: 0, reused: true, refreshed: false },
       blindLaws,
       stories: { total: stories.length, played: playedCount, notExecuted, oracleErrors },
       findings: reportFindings.sort((a, b) => cmp(a.repeat, b.repeat) || sortFindings(a, b)),

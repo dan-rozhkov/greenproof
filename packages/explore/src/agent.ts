@@ -30,6 +30,7 @@ facts — массив (не объект) мест расхождения, об
 - Проверяй только то, что подтверждено наблюдением: если в obs нет нужного ответа или элемента, нарушения нет.
 - Расхождение между моделью и записанным обходом не причина править модель: оно может быть настоящим багом. Правь код только при ошибке компиляции или исключении.
 - Если передан current (прежний оракул) и falseAlarms (ложные тревоги с причиной от человека), исправь оракул так, чтобы такие расхождения не возникали, и сохрани остальные проверки.
+- Если передан screens (экраны, которые появились во время историй, у каждого steps, которыми до него дошли), расширь модель так, чтобы действия, доступные на этих экранах (например, удаление позиции), моделировались верно, а прежние проверки из current остались. Если действие нельзя смоделировать надёжно, после него модель перестаёт проверять зависимые законы, а не гадает: помечай состояние как неизвестное (например, known: false) и пропускай проверки.
 - Для каждого принятого закона опиши проверку; id закона в нарушении должен совпадать с id закона.
 Ответ — JSON по схеме: { source } с полным текстом файла.`;
 
@@ -71,7 +72,14 @@ export async function writeOracle(
   model: ModelClient,
   area: string,
   /** Прежний оракул и ложные тревоги, разобранные человеком (`reason`): модель правит оракул, правка видна диффом. */
-  extra?: { current?: string; falseAlarms?: { law: string; expected: string; actual: string; reason?: string }[] },
+  extra?: {
+    current?: string;
+    falseAlarms?: { law: string; expected: string; actual: string; reason?: string }[];
+    /** Экраны, появившиеся после действий (второй раунд): оракул дополняется моделью действий на них. */
+    screens?: Screen[];
+    /** Префикс purpose (по умолчанию `oracle`); для обновления перед вторым раундом — `oracle2`. */
+    purposePrefix?: string;
+  },
 ): Promise<{ source: string; attempts: number; built: boolean }> {
   const accepted = laws.filter((l) => l.status === 'accepted');
   const steps: Step[] = recorded.map((o) => ({ kind: 'goto', path: o.path }));
@@ -81,7 +89,7 @@ export async function writeOracle(
     let res: { source: string };
     try {
       res = await model.generate({
-        purpose: `oracle-${area}-${n}`,
+        purpose: `${extra?.purposePrefix ?? 'oracle'}-${area}-${n}`,
         system: ORACLE_SYSTEM_PROMPT,
         payload: {
           area,
@@ -92,6 +100,7 @@ export async function writeOracle(
           walk: ctx.walk,
           recorded,
           ...(extra?.current ? { current: extra.current } : {}),
+          ...(extra?.screens?.length ? { screens: extra.screens } : {}),
           ...(extra?.falseAlarms?.length ? { falseAlarms: extra.falseAlarms } : {}),
           ...(previous ? { previous } : {}),
         },

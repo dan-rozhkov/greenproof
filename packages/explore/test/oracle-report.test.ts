@@ -42,6 +42,14 @@ const finding = {
 };
 
 describe('отчёт оракула', () => {
+  it('oracle.refreshed: старый отчёт без поля читается (false); true даёт строку в HTML', () => {
+    const old = JSON.parse(JSON.stringify(report())) as { oracle: Record<string, unknown> };
+    expect(OracleReportSchema.parse(old).oracle.refreshed).toBe(false);
+    expect(renderOracleHtml(report())).not.toContain('Оракул обновлён');
+    expect(renderOracleHtml(report({ oracle: { built: true, attempts: 1, reused: false, refreshed: true } }))).toContain('Оракул обновлён перед вторым раундом');
+    expect(renderOracleHtml(report({ degraded: ['oracle-round2'] }))).toContain('оракул не обновлён');
+  });
+
   it('HTML экранирует <script> в expected и прочие поля', () => {
     const html = renderOracleHtml(report({ findings: [finding] }));
     expect(html).not.toContain('<script>alert(1)</script>');

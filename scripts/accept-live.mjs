@@ -28,14 +28,48 @@ const run = (args, env) =>
   });
 
 // Корзина с тремя посеянными багами: законы от модели принимаются автоматически, затем оракул и истории (record).
-// Баг 1 — экран «Итог», баг 2 — ответ GET /api/cart $.items, баг 3 — экран «Позиций». Любая другая находка — кандидат в ложные.
-const SEEDED = [
-  ['баг 1 (итог без скидки)', (f) => f.facts.some((x) => x.kind === 'screen' && x.name === 'Итог')],
-  ['баг 2 (двойное добавление)', (f) => f.facts.some((x) => x.kind === 'net' && x.json.startsWith('$.items'))],
-  ['баг 3 (старый счётчик после назад)', (f) => f.facts.some((x) => x.kind === 'screen' && x.name === 'Позиций')],
-];
+// Классификация строгая: по шагам истории находки до шага расхождения включительно, а не только по имени поля.
+// Любая находка, не подошедшая ни под один баг, — кандидат в ложные. Синтетический `walk` шагов не имеет и баг не подтверждает.
+const RACE_WINDOW_MS = 1000; // как в fixtures/demo-app/server.mjs: два добавления в окне гонки дублируют позицию
+const isClick = (s, prefix) => s.kind === 'click' && typeof s.name === 'string' && s.name.startsWith(prefix);
+
+/** Подходит ли находка под посеянный баг: массив номеров багов (пусто — кандидат в ложные). */
+function classify(finding, steps) {
+  const prefix = steps.slice(0, finding.step + 1);
+  const facts = finding.facts ?? [];
+  const screen = (name) => facts.some((x) => x.kind === 'screen' && x.name === name);
+  const removed = prefix.some((s) => isClick(s, 'Удалить'));
+  const doubleAdd = prefix.some((s, i) => {
+    if (!isClick(s, 'Добавить')) return false;
+    for (let j = i + 1; j < prefix.length; j++) {
+      const t = prefix[j];
+      if (t.kind === 'wait' && t.ms >= RACE_WINDOW_MS) return false;
+      if (t.kind === 'click' && t.name === s.name) return true;
+    }
+    return false;
+  });
+  const out = [];
+  if (screen('Итог') && removed) out.push(1);
+  if ((facts.some((x) => x.kind === 'net' && String(x.json).startsWith('$.items')) || screen('Позиций')) && doubleAdd && !removed) out.push(2);
+  if (screen('Позиций') && prefix.some((s) => s.kind === 'back')) out.push(3);
+  return out;
+}
+const BUG_NAMES = { 1: 'баг 1 (итог без скидки)', 2: 'баг 2 (двойное добавление)', 3: 'баг 3 (старый счётчик после назад)' };
+const stepShort = (s) => (s.kind === 'goto' ? `goto ${s.path}` : s.kind === 'click' ? `click «${s.name}»` : s.kind === 'fill' ? `fill «${s.name}»` : s.kind === 'wait' ? `wait ${s.ms}` : s.kind);
+
+async function loadSteps(suite, f) {
+  if (f.story === 'walk') return [];
+  try {
+    return JSON.parse(await readFile(join(suite, 'greenproof/stories/cart', `${f.story}.json`), 'utf8')).steps ?? [];
+  } catch {
+    return [];
+  }
+}
+
+const stats = [];
 
 async function cartRun(n, baseEnv) {
+  const t0 = Date.now();
   const w = await mkdtemp(join(tmpdir(), `gp-accept-cart-${n}-`));
   const app2 = await startDemoApp(0);
   try {
@@ -70,13 +104,22 @@ async function cartRun(n, baseEnv) {
         costKnown = true;
       }
     }
-    const found = SEEDED.map(([name, test]) => [name, findings.some(test)]);
-    const extra = findings.filter((f) => !SEEDED.some(([, test]) => test(f)));
+    const classified = [];
+    for (const f of findings) classified.push({ f, bugs: classify(f, await loadSteps(suite, f)), steps: await loadSteps(suite, f) });
+    const found = [1, 2, 3].map((k) => [BUG_NAMES[k], classified.some((x) => x.bugs.includes(k))]);
+    const extra = classified.filter((x) => x.bugs.length === 0);
+    const seconds = Math.round((Date.now() - t0) / 1000);
     console.log(`\n--- корзина, прогон ${n} ---`);
+    for (const x of classified) {
+      const prefix = x.steps.slice(0, x.f.step + 1).map(stepShort).join(' > ') || '(нет шагов)';
+      console.log(`  ${x.f.id} [${x.bugs.length ? x.bugs.map((k) => BUG_NAMES[k]).join(' + ') : 'КАНДИДАТ В ЛОЖНЫЕ'}] закон ${x.f.law}, история ${x.f.story}, шаг ${x.f.step}`);
+      console.log(`    шаги: ${prefix}`);
+      console.log(`    ${x.f.expected} -> ${x.f.actual}`);
+    }
     for (const [name, ok] of found) console.log(`${name}: ${ok ? 'найден' : 'НЕ найден'}`);
-    console.log(`находок в findings/cart.yml: ${findings.length}; не похожих на посеянные (кандидаты в ложные): ${extra.length}`);
-    for (const f of extra) console.log(`  ${f.id} закон ${f.law}: ${f.expected} -> ${f.actual}`);
-    console.log(`токены: ${tokensIn} вход / ${tokensOut} выход; стоимость: ${costKnown ? `$${usd.toFixed(4)}` : 'нет данных'}`);
+    console.log(`находок в findings/cart.yml: ${findings.length}; ложных кандидатов: ${extra.length}`);
+    console.log(`токены: ${tokensIn} вход / ${tokensOut} выход; стоимость: ${costKnown ? `$${usd.toFixed(4)}` : 'нет данных'}; ${seconds} с`);
+    stats.push({ n, bugs: found.filter(([, ok]) => ok).length, false: extra.length, usd: costKnown ? usd : null, seconds });
     return found.every(([, ok]) => ok);
   } finally {
     await app2.stop();
@@ -146,8 +189,15 @@ try {
     } catch (e) {
       console.error(`\n--- корзина, прогон ${n} ---\nсбой: ${String(e.message).split(apiKey).join('***')}`);
       results.push(false);
+      stats.push({ n, bugs: 0, false: 0, usd: null, seconds: 0, failed: true });
     }
   }
+  console.log(`\n--- итоги модели ${env.GREENPROOF_LLM_MODEL} ---`);
+  for (const x of stats) {
+    console.log(`прогон ${x.n}: ${x.failed ? 'сбой' : `багов найдено ${x.bugs} из 3, ложных кандидатов ${x.false}, ${x.usd === null ? 'стоимость нет данных' : `$${x.usd.toFixed(4)}`}, ${x.seconds} с`}`);
+  }
+  const known = stats.filter((x) => x.usd !== null);
+  console.log(`всего: багов ${stats.reduce((a, x) => a + x.bugs, 0)}, ложных кандидатов ${stats.reduce((a, x) => a + x.false, 0)}, стоимость ${known.length ? `$${known.reduce((a, x) => a + x.usd, 0).toFixed(4)}` : 'нет данных'}, ${stats.reduce((a, x) => a + x.seconds, 0)} с`);
   console.log(`\nкорзина: все 3 бага найдены в ${results.filter(Boolean).length} из 3 прогонов`);
   if (!results.every(Boolean)) throw new Error('корзина: не все баги найдены в каждом прогоне');
   code = 0;

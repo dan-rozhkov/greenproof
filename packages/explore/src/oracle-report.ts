@@ -73,9 +73,12 @@ export const OracleReportSchema = z.object({
     warnings: z.array(z.string()),
   }),
   partial: z.boolean(),
-  degraded: z.array(z.enum(['model-budget', 'no-reset', 'browser-budget', 'stories-budget', 'stories-round2', 'context-truncated', 'oracle-not-built'])),
+  degraded: z.array(z.enum(['model-budget', 'no-reset', 'browser-budget', 'stories-budget', 'stories-round2', 'oracle-round2', 'context-truncated', 'oracle-not-built'])),
   laws: z.array(law),
-  oracle: z.object({ built: z.boolean(), attempts: z.number(), reused: z.boolean() }),
+  oracle: z.object({ built: z.boolean(), attempts: z.number(), reused: z.boolean(),
+    /** Оракул обновлён перед вторым раундом историй (по экранам, появившимся после действий) и использован дальше. */
+    refreshed: z.boolean().default(false),
+  }),
   blindLaws: z.array(z.object({ lawId: z.string(), reason: z.string() })),
   stories: z.object({
     total: z.number(),
@@ -115,6 +118,7 @@ const DEGRADED_RU: Record<OracleReport['degraded'][number], string> = {
   'browser-budget': 'бюджет минут браузера исчерпан',
   'stories-budget': 'истории сверх лимита budget.stories не проиграны',
   'stories-round2': 'второй раунд историй не получен (ошибка модели): проиграны истории первого раунда',
+  'oracle-round2': 'оракул не обновлён перед вторым раундом (ошибка модели): второй раунд историй пропущен, оракул первого раунда',
   'context-truncated': 'контекст урезан',
   'oracle-not-built': 'оракул не построен за 3 попытки',
 };
@@ -166,6 +170,7 @@ export function renderOracleHtml(r: OracleReport): string {
   const modelLine = m.called
     ? `модель ${esc(m.id)}: ${m.costKnown ? `$${m.spentUsd.toFixed(2)} из $${m.budgetUsd}` : 'стоимость неизвестна'}; ${esc(m.spentTokens)} токенов из ${esc(m.budgetTokens)}`
     : 'модель не вызывалась';
+  const oracleLine = r.oracle.refreshed ? '<p class="mut">Оракул обновлён перед вторым раундом историй: учтены экраны, появившиеся после действий.</p>' : '';
   const lawsRows = r.laws
     .filter((l) => l.status === 'accepted')
     .map((l) => {
@@ -182,7 +187,7 @@ export function renderOracleHtml(r: OracleReport): string {
 <header><h1>Оракул области ${esc(r.area)}${r.replay ? ' (повтор без модели)' : ''}</h1><div class="mut">${modelLine}</div></header>
 <main>
 ${banners.join('\n')}
-<section aria-labelledby="h-sum"><h2 id="h-sum">Сводка</h2><p><strong>${esc(sum)}</strong></p></section>
+<section aria-labelledby="h-sum"><h2 id="h-sum">Сводка</h2><p><strong>${esc(sum)}</strong></p>${oracleLine}</section>
 <section aria-labelledby="h-bugs"><h2 id="h-bugs">Баги</h2>${main.length ? main.map(findingHtml).join('') : '<p class="mut">Подтверждённых багов нет.</p>'}</section>
 <section aria-labelledby="h-laws"><h2 id="h-laws">Законы</h2><div class="wrap"><table class="laws"><caption>Законы и зрячесть оракула</caption><thead><tr><th scope="col">закон</th><th scope="col">оракул</th></tr></thead><tbody>${lawsRows}</tbody></table></div></section>
 <section aria-labelledby="h-more"><h2 id="h-more">Свёрнуто</h2>

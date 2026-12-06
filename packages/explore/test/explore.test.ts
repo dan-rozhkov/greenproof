@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadConfig, stripVolatile, type GreenproofConfig } from '@greenproof/engine';
-import { ModelOutputError } from '../src/model.js';
+import { ModelBudgetError, ModelOutputError } from '../src/model.js';
 import { loadExploreConfig, type ExploreConfig } from '../src/config.js';
 import { runExplore, runReplay, loadStories, oracleFingerprint, type ExploreRunOptions } from '../src/explore.js';
 import { findingsPath, loadFindings, saveFindings } from '../src/findings.js';
@@ -75,6 +75,36 @@ function cassetteModel(e: Env, name: string, extra: { budgetTokens?: number; spy
     get warnings() { return real.warnings; },
   };
   return wrapped;
+}
+
+/** Копия кассеты oracle-cart, где исходник оракула раунда 2 правится `edit` (для проверок, что обновлённый оракул действительно используется). */
+async function cassetteWithOracle2(edit: (source: string) => string): Promise<string> {
+  const tmp = await mkdtemp(join(tmpdir(), 'gp-cassette-'));
+  copies.push(tmp);
+  await cp(join(cassettes, 'oracle-cart'), tmp, { recursive: true });
+  const file = join(tmp, 'oracle2-cart-1.json');
+  const c = JSON.parse(await readFile(file, 'utf8')) as { value: { source: string } };
+  const edited = edit(c.value.source);
+  if (edited === c.value.source) throw new Error('правка исходника оракула ничего не изменила');
+  c.value.source = edited;
+  await writeFile(file, JSON.stringify(c));
+  return tmp;
+}
+
+function modelFromDir(e: Env, dir: string, spy?: (req: unknown) => void): ModelClient {
+  vi.stubEnv('GREENPROOF_MODEL_MODE', 'replay');
+  vi.stubEnv('GREENPROOF_MODEL_CASSETTE', dir);
+  const real = createModelClient({ model: e.cfg.model, budgetUsd: 5, secrets: [] });
+  return {
+    generate: (req) => {
+      spy?.(req);
+      return real.generate(req);
+    },
+    get spentUsd() { return real.spentUsd; },
+    get spentTokens() { return real.spentTokens; },
+    get costKnown() { return real.costKnown; },
+    get warnings() { return real.warnings; },
+  };
 }
 
 const noModelEnv = () => {
@@ -229,6 +259,104 @@ describe('отпечаток оракула', () => {
     const fa = { law: 'L1', expected: 'a', actual: 'b', reason: 'r' };
     expect(oracleFingerprint(base, [fa])).not.toBe(fp);
     expect(oracleFingerprint(base, [{ ...fa, reason: 'r2' }])).not.toBe(oracleFingerprint(base, [fa]));
+  });
+});
+
+describe('explore: обновление оракула перед вторым раундом', () => {
+  it('оракул обновляется по новым экранам: purpose oracle2-cart-1, в запросе current и screens; потом истории раунда 2', { timeout: 900_000 }, async () => {
+    const dir = await suiteCopy();
+    const app = await start([]);
+    const e = await env(dir, app);
+    const reqs: { purpose: string; payload?: Record<string, unknown> }[] = [];
+    const r = await runExplore(opts(e, { model: cassetteModel(e, 'oracle-cart', { spy: (req) => reqs.push(req as { purpose: string; payload?: Record<string, unknown> }) }) }));
+    const purposes = reqs.map((q) => q.purpose);
+    expect(purposes.indexOf('oracle2-cart-1')).toBeGreaterThan(purposes.indexOf('stories-cart-1'));
+    expect(purposes.indexOf('oracle2-cart-1')).toBeLessThan(purposes.indexOf('stories-cart-2'));
+    const q = reqs.find((x) => x.purpose === 'oracle2-cart-1')!;
+    expect(typeof q.payload!.current).toBe('string');
+    expect(JSON.stringify(q.payload!.screens)).toContain('Удалить Яблоко');
+    // истории раунда 2 получают обновлённый оракул
+    const s2 = reqs.find((x) => x.purpose === 'stories-cart-2')!;
+    expect(String(s2.payload!.oracle)).toContain('обновлён по экранам');
+    expect(r.oracle.refreshed).toBe(true);
+    expect(r.degraded).not.toContain('oracle-round2');
+    expect(await readFile(oraclePath(dir, 'cart'), 'utf8')).toContain('обновлён по экранам');
+    expect(Object.keys(byLaw(r)).sort()).toEqual(['L1', 'L2', 'L3']);
+  });
+
+  it('обновлённый оракул используется в раунде 2 и пересчитывает находки первого раунда', { timeout: 900_000 }, async () => {
+    const dir = await suiteCopy();
+    const app = await start([]);
+    const e = await env(dir, app);
+    // оракул раунда 2 помечает любое состояние после «Удалить …» маркерным нарушением L1
+    const cassette = await cassetteWithOracle2((src) =>
+      src
+        .replace('return { skus };\n  },\n  check', "return { skus, removed: (state as any).removed || (step.kind === 'click' && /^Удалить/.test(step.name)) } as any;\n  },\n  check")
+        .replace('    return out;\n  },\n};', "    if ((state as any).removed) out.push({ law: 'L1', expected: 'REFRESHED', actual: 'после удаления', facts: [{ kind: 'net', method: 'GET', path: '/api/cart', json: '$.marker', expected: 1, actual: 2 }], evidence: [] });\n    return out;\n  },\n};"),
+    );
+    const r = await runExplore(opts(e, { model: modelFromDir(e, cassette) }));
+    expect(r.oracle.refreshed).toBe(true);
+    const marked = r.findings.filter((f) => f.expected === 'REFRESHED');
+    expect(marked.length).toBeGreaterThan(0);
+    // маркер сработал на историях с удалением, а не на обходе
+    expect(marked.every((f) => f.steps.some((s) => s.kind === 'click' && s.name.startsWith('Удалить')))).toBe(true);
+  });
+
+  it('находка первого раунда, которую обновлённый оракул уже не видит, исчезает', { timeout: 900_000 }, async () => {
+    const dir = await suiteCopy();
+    const app = await start([]);
+    const e = await env(dir, app);
+    const cassette = await cassetteWithOracle2((src) => src.replace('if (cart.items.length !== state.skus.length) {', 'if (false) {'));
+    const r = await runExplore(opts(e, { model: modelFromDir(e, cassette) }));
+    expect(r.oracle.refreshed).toBe(true);
+    expect(r.findings.some((f) => f.law === 'L2')).toBe(false);
+    expect(Object.keys(byLaw(r)).sort()).toEqual(['L1', 'L3']);
+    expect(await readFile(oraclePath(dir, 'cart'), 'utf8')).toContain('if (false) {');
+  });
+
+  it('обновление не удалось (ModelOutputError): degraded oracle-round2, истории раунда 2 не запрашиваются, прогон успешен', { timeout: 900_000 }, async () => {
+    const dir = await suiteCopy();
+    const app = await start([]);
+    const e = await env(dir, app);
+    const purposes: string[] = [];
+    const lines: string[] = [];
+    const model = cassetteModel(e, 'oracle-cart', {
+      spy: (req) => {
+        purposes.push((req as { purpose: string }).purpose);
+        if ((req as { purpose: string }).purpose.startsWith('oracle2-cart-')) throw new ModelOutputError('Ответ модели обрезан\nвторая строка');
+      },
+    });
+    const r = await runExplore(opts(e, { model, onProgress: (l) => lines.push(l) }));
+    expect(r.degraded).toContain('oracle-round2');
+    expect(r.degraded).not.toContain('stories-round2');
+    expect(r.partial).toBe(false);
+    expect(r.oracle).toMatchObject({ built: true, refreshed: false });
+    expect(purposes).not.toContain('stories-cart-2');
+    expect(r.stories.total).toBe(4);
+    expect(Object.keys(byLaw(r)).sort()).toEqual(['L1', 'L2', 'L3']);
+    const warn = lines.find((l) => l.includes('оракул не обновлён'));
+    expect(warn).toContain('Ответ модели обрезан');
+    expect(warn).not.toContain('вторая строка');
+  });
+
+  it('бюджет модели исчерпан на обновлении: degraded model-budget, раунд 2 пропущен, не partial', { timeout: 900_000 }, async () => {
+    const dir = await suiteCopy();
+    const app = await start([]);
+    const e = await env(dir, app);
+    const purposes: string[] = [];
+    const model = cassetteModel(e, 'oracle-cart', {
+      spy: (req) => {
+        purposes.push((req as { purpose: string }).purpose);
+        if ((req as { purpose: string }).purpose === 'oracle2-cart-1') throw new ModelBudgetError('бюджет');
+      },
+    });
+    const r = await runExplore(opts(e, { model }));
+    expect(r.degraded).toContain('model-budget');
+    expect(r.degraded).not.toContain('oracle-round2');
+    expect(r.partial).toBe(false);
+    expect(r.oracle.refreshed).toBe(false);
+    expect(purposes).not.toContain('stories-cart-2');
+    expect(r.findings.length).toBeGreaterThan(0);
   });
 });
 
