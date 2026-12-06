@@ -15,7 +15,7 @@ export interface GreenproofConfig {
   env: Record<string, string>;
   corruptions?: CorruptionRule[];
   budget: { max_corruptions_per_area: number; max_tests_per_corruption: number; browser_minutes: number; workers: number };
-  proxy: { mode: 'base_url' | 'system' | 'both' };
+  proxy: { mode: 'base_url' | 'system' | 'both' | 'browser' };
   webhook?: string;
   /** Сырой блок explore: схему и значения по умолчанию задаёт пакет @greenproof/explore. */
   explore?: unknown;
@@ -56,7 +56,7 @@ const schema = z.object({
     })
     .strict()
     .default({ max_corruptions_per_area: 8, max_tests_per_corruption: 10, browser_minutes: 60, workers: 1 }),
-  proxy: z.object({ mode: z.enum(['base_url', 'system', 'both']).default('both') }).strict().default({ mode: 'both' }),
+  proxy: z.object({ mode: z.enum(['base_url', 'system', 'both', 'browser']).optional() }).strict().default({}),
   webhook: z.string().optional(),
   explore: z.unknown().optional(),
   gate: gateSchema.optional(),
@@ -128,6 +128,7 @@ export async function loadConfig(dir: string, overrides: { base_url?: string } =
     ...c,
     app: { ...c.app, base_url, origins: c.app.origins === 'auto' ? 'auto' : c.app.origins !== undefined ? origins : isLoopbackUrl(base_url) ? 'auto' : [] },
     env,
+    proxy: { mode: c.proxy.mode ?? (isLoopbackUrl(base_url) && c.run.command.includes('playwright') ? 'browser' : 'both') },
   };
   if (webhook !== undefined) out.webhook = webhook;
   return out;

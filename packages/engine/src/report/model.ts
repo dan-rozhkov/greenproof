@@ -68,7 +68,7 @@ export const ReportSchema = z.object({
   startedAt: z.string(),
   finishedAt: z.string(),
   durationMs: z.number(),
-  config: z.object({ command: z.string(), mode: z.enum(['base_url', 'system', 'both']), base_url: z.string() }),
+  config: z.object({ command: z.string(), mode: z.enum(['base_url', 'system', 'both', 'browser']), base_url: z.string() }),
   degraded: z.array(z.enum(['no-junit', 'no-single', 'workers-clamped', 'stand-suspect', 'loopback-third-party'])),
   /** Отсортированные `hostname:port` хостов приложения из журнала трассировки. */
   app_origins_seen: z.array(z.string()).optional(),
@@ -99,6 +99,7 @@ export type Report = z.infer<typeof ReportSchema>;
  * Старый сервис не должен отвечать 400 на отчёт нового CLI из-за нового флага.
  */
 export const UploadReportSchema = ReportSchema.extend({
+  config: z.object({ command: z.string(), mode: z.string(), base_url: z.string() }),
   degraded: z.array(z.string()),
   sensitivity: z.object({ status: z.string(), reason: z.string().optional() }),
   signals: z.array(z.object({ name: z.string(), status: z.string() })),

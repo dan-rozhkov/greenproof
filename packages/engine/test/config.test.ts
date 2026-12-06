@@ -11,6 +11,17 @@ afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
 const MIN = 'app:\n  base_url: http://localhost:3000\nrun:\n  command: npx playwright test\n';
 
 describe('loadConfig', () => {
+  it('proxy.mode по умолчанию: localhost + playwright → browser, иной раннер → both, явный сохраняется', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), MIN);
+    expect((await loadConfig(dir)).proxy.mode).toBe('browser');
+    await writeFile(join(dir, 'greenproof.yml'), MIN.replace('npx playwright test', 'npx cypress run'));
+    expect((await loadConfig(dir)).proxy.mode).toBe('both');
+    await writeFile(join(dir, 'greenproof.yml'), MIN.replace('http://localhost:3000', 'https://staging.example.com'));
+    expect((await loadConfig(dir)).proxy.mode).toBe('both');
+    await writeFile(join(dir, 'greenproof.yml'), `${MIN}proxy:\n  mode: base_url\n`);
+    expect((await loadConfig(dir)).proxy.mode).toBe('base_url');
+  });
+
   it('loads greenproof.yml with defaults', async () => {
     await writeFile(join(dir, 'greenproof.yml'), MIN);
     const c = await loadConfig(dir);
@@ -18,7 +29,7 @@ describe('loadConfig', () => {
     expect(c.app.base_url_env).toBe('BASE_URL');
     expect(c.run.timeout_minutes).toBe(20);
     expect(c.budget).toEqual({ max_corruptions_per_area: 8, max_tests_per_corruption: 10, browser_minutes: 60, workers: 1 });
-    expect(c.proxy.mode).toBe('both');
+    expect(c.proxy.mode).toBe('browser'); // localhost + playwright
     expect(c.env).toEqual({});
   });
 

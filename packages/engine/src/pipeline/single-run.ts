@@ -7,6 +7,7 @@ import { parseJunit } from '../junit.js';
 import type { TestCase, TestId } from '../ids.js';
 import { execCommand } from '../runner/exec.js';
 import { buildEnv } from '../runner/env.js';
+import { findUserConfig, rewritePlaywrightCommand, writePlaywrightWrapper } from '../runner/playwright-wrap.js';
 
 export const WHOLE_SUITE_ID = 'suite::(whole suite)';
 
@@ -15,6 +16,8 @@ export interface RunCtx {
   cfg: GreenproofConfig;
   secretValues: string[];
   signal?: AbortSignal;
+  /** Путь к обёртке конфига Playwright (режим browser), создаётся один раз на прогон. */
+  wrapper?: string;
 }
 
 export interface RunOutcome {
@@ -27,6 +30,16 @@ export interface RunOutcome {
   tests?: TestCase[];
 }
 
+/** Режим browser: подменяет конфиг Playwright обёрткой с прокси (обёртка пишется один раз на прогон). */
+async function browserCommand(ctx: RunCtx, command: string): Promise<string> {
+  const probe = rewritePlaywrightCommand(command, '');
+  const userConfig = probe.userConfig ?? findUserConfig(ctx.dir);
+  if (!userConfig) throw new Error('режим proxy.mode: browser: не найден playwright.config.* (укажите --config в run.command)');
+  // один конфиг клиента на прогон: обёртка кэшируется в RunCtx
+  ctx.wrapper ??= await writePlaywrightWrapper(ctx.dir, userConfig);
+  return rewritePlaywrightCommand(command, ctx.wrapper).command;
+}
+
 export async function runCommand(
   ctx: RunCtx,
   proxy: GreenproofProxy,
@@ -36,6 +49,7 @@ export async function runCommand(
   if (ctx.signal?.aborted) throw new Error('aborted');
   const junit = ctx.cfg.run.junit ? resolve(ctx.dir, ctx.cfg.run.junit) : undefined;
   if (junit) await rm(junit, { force: true });
+  if (ctx.cfg.proxy.mode === 'browser' && command.includes('playwright test')) command = await browserCommand(ctx, command);
   proxy.takeLog();
   proxy.setActive(rule);
   let res;
