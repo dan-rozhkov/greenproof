@@ -48,6 +48,8 @@ export async function env(dir: string, app: App, patch?: (raw: Record<string, un
   vi.stubEnv('BASE_URL', app.url);
   const config = await loadConfig(dir);
   const raw = structuredClone(config.explore) as Record<string, unknown>;
+  // старые кассетные тесты идут прежним путём: истории пишет модель области
+  raw.stories ??= 'model';
   patch?.(raw);
   return { dir, app, config, cfg: loadExploreConfig(raw) };
 }

@@ -1,7 +1,7 @@
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium, type Browser, type Locator as PwLocator, type Page } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type Locator as PwLocator, type Page } from 'playwright';
 import { execCommand, matchGlob, proxyAppOptions, startProxy, type GreenproofProxy, type RequestLogEntry } from '@greenproof/engine';
 import type { ExploreConfig, ForbidRule } from './config.js';
 import { attachCollector, observe, type Locator, type Observation, type Step } from './observe.js';
@@ -58,6 +58,18 @@ export function nameForbidden(rules: ForbidRule[], role: string, names: string[]
 
 export function pathForbidden(rules: ForbidRule[], method: string, pathname: string): boolean {
   return rules.some((r) => 'path' in r && (r.method === undefined || r.method.toUpperCase() === method.toUpperCase()) && matchGlob(r.path, pathname));
+}
+
+/** Маршрут контекста: запросы по `forbid` к приложению и на платёжные домены обрываются; `onBlocked` — после каждого обрыва. */
+export async function guardRoutes(context: BrowserContext, origin: string, forbid: ForbidRule[], onBlocked?: () => void): Promise<void> {
+  await context.route('**/*', async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const blocked = PAYMENT_HOSTS.test(url.hostname) || (url.origin === origin && pathForbidden(forbid, req.method(), url.pathname));
+    if (!blocked) return route.continue();
+    onBlocked?.();
+    return route.abort('blockedbyclient');
+  });
 }
 
 /** Имя элемента, как его видит браузер: первая строка `ariaSnapshot` локатора (`- button "Удалить Яблоко"`). */
@@ -119,13 +131,8 @@ export async function playStory(o: PlayOptions): Promise<PlayResult> {
     const skipped: PlayResult['skipped'] = [];
     let current = -1;
     // Запрещённые запросы и платёжные домены не доходят даже до прокси движка.
-    await context.route('**/*', async (route) => {
-      const req = route.request();
-      const url = new URL(req.url());
-      const blocked = PAYMENT_HOSTS.test(url.hostname) || (url.origin === origin && pathForbidden(o.forbid, req.method(), url.pathname));
-      if (!blocked) return route.continue();
+    await guardRoutes(context, origin, o.forbid, () => {
       if (current >= 0 && !skipped.some((s) => s.index === current && s.reason === 'forbid')) skipped.push({ index: current, reason: 'forbid' });
-      return route.abort('blockedbyclient');
     });
     const collector = attachCollector(context, origin, proxyAppOptions(o.appOrigins));
 

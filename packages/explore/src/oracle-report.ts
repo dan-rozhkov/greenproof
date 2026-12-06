@@ -84,7 +84,7 @@ export const OracleReportSchema = z.object({
     warnings: z.array(z.string()),
   }),
   partial: z.boolean(),
-  degraded: z.array(z.enum(['model-budget', 'no-reset', 'browser-budget', 'stories-budget', 'stories-round2', 'oracle-round2', 'context-truncated', 'oracle-not-built'])),
+  degraded: z.array(z.enum(['model-budget', 'no-reset', 'browser-budget', 'stories-budget', 'stories-round2', 'oracle-round2', 'context-truncated', 'oracle-not-built', 'agent-unavailable'])),
   laws: z.array(law),
   oracle: z.object({ built: z.boolean(), attempts: z.number(), reused: z.boolean(),
     /** Оракул обновлён перед вторым раундом историй (по экранам, появившимся после действий) и использован дальше. */
@@ -132,6 +132,7 @@ const DEGRADED_RU: Record<OracleReport['degraded'][number], string> = {
   'oracle-round2': 'оракул не обновлён перед вторым раундом (ошибка модели): второй раунд историй пропущен, оракул первого раунда',
   'context-truncated': 'контекст урезан',
   'oracle-not-built': 'оракул не построен за 3 попытки',
+  'agent-unavailable': 'модель браузерного агента недоступна: истории написала модель области (explore.stories: model)',
 };
 
 const STATUS_RU: Record<string, string> = { new: 'новый — проверьте', confirmed: 'подтверждён', fixed: 'починен', false_alarm: 'ложная тревога' };

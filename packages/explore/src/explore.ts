@@ -2,8 +2,10 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import type { LanguageModel } from 'ai';
 import { proxyAppOptions, type GreenproofConfig } from '@greenproof/engine';
-import { newScreens, proposeStories, writeOracle, type Screen } from './agent.js';
+import { newScreens, proposeGoals, proposeStories, writeOracle, type Screen } from './agent.js';
+import { createAgentModel } from './agent-model.js';
 import { baselineStories } from './baseline.js';
 import { AREA_NAME_RE, type ExploreConfig } from './config.js';
 import { collectContext, type AreaContext } from './context.js';
@@ -23,6 +25,7 @@ import type { NetEntry, Observation, Step } from './observe.js';
 import { OracleError, checkStory, compileOracle, oraclePath, type CompiledOracle, type Violation } from './oracle.js';
 import { OracleReportSchema, stepSchema, type OracleReport, type ReportFinding } from './oracle-report.js';
 import { playStory, type PlayResult, type Story } from './player.js';
+import { recordGoal } from './recorder.js';
 import { selfCheck, type SelfCheckRow } from './selfcheck.js';
 import { checkSuite, type SuiteVerdict } from './suitecheck.js';
 import { walkArea, type WalkResult } from './walk.js';
@@ -47,8 +50,13 @@ export interface ExploreRunOptions {
   proxyPort?: number;
   /** Секунды на шаг проигрывателя (по умолчанию 60). */
   stepTimeoutMs?: number;
+  /** Модель браузерного агента для `explore.stories: agent` (тесты); иначе строится из `explore.model` на общем бюджете. */
+  agentModel?: LanguageModel;
   onProgress?: (line: string) => void;
 }
+
+/** Целей в одном раунде не больше этого (и не больше остатка budget.stories). */
+export const MAX_GOALS_PER_ROUND = 6;
 
 export class ReplayError extends Error {
   constructor(message: string) {
@@ -251,6 +259,21 @@ async function ensureWalk(o: ExploreRunOptions): Promise<WalkResult> {
 }
 
 const acceptedLaws = (laws: Law[]): Law[] => laws.filter((l) => l.status === 'accepted');
+
+/**
+ * Модель агента для `explore.stories: agent`: внедрённая, иначе на провайдере области с общим бюджетом.
+ * В режиме кассет (`GREENPROOF_MODEL_MODE=replay`) без внедрённой модели и без настроенного провайдера агента нет: истории пишет модель области.
+ */
+function agentModelFor(o: ExploreRunOptions, client: ModelClient): LanguageModel | undefined {
+  if (o.agentModel) return o.agentModel;
+  if (process.env.GREENPROOF_MODEL_MODE === 'replay') return undefined;
+  try {
+    return createAgentModel({ model: o.cfg.model, client, secrets: o.secrets });
+  } catch (e) {
+    if (e instanceof ModelConfigError) return undefined;
+    throw e;
+  }
+}
 
 /** Самопроверка на записи обхода и на исполненных частях историй: закон зрячий, если оракул заметил согласованную порчу хотя бы на одной записи. */
 function finalSelfCheck(oracle: CompiledOracle, laws: Law[], walkRows: SelfCheckRow[], recordings: { steps: Step[]; observations: Observation[] }[]): SelfCheckRow[] {
@@ -559,23 +582,95 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       }
       progress(`Предупреждение: повтор слабого ответа модели не удался (${firstLine(e)})`);
     };
-    let proposed: Story[] = [];
-    if (sighted.size > 0) {
-      try {
-        progress('Истории: модель предлагает');
-        proposed = await proposeStories(sightedLaws, source, walk, model, o.area, limit + 1, { ...(context.hints ? { hints: context.hints } : {}), signal: c.signal, onRetryError: retryFailed(1) });
-      } catch (e) {
-        if (!(e instanceof ModelBudgetError)) throw e;
+    // истории пишет пошаговый агент (по целям модели области) или сама модель области шагами
+    const agentModel = o.cfg.stories === 'agent' ? agentModelFor(o, model) : undefined;
+    if (o.cfg.stories === 'agent' && !agentModel) {
+      c.degraded.add('agent-unavailable');
+      progress('Предупреждение: модель агента недоступна, истории пишет модель области');
+    }
+    let goalNo = 0;
+    /** Цели по очереди записывает агент; записанные истории идут через `adopt`. `budget` — бюджет модели кончился: следующие цели не записываются. */
+    const recordGoals = async (goals: { goal: string; laws: string[] }[]): Promise<{ adopted: Story[]; budget: boolean }> => {
+      const adopted: Story[] = [];
+      for (const g of goals) {
+        if (c.signal?.aborted) throw new Error('aborted');
+        if ((Date.now() - c.startedMs) / 60_000 >= o.cfg.budget.browser_minutes) {
+          c.partial = true;
+          c.degraded.add('browser-budget');
+          break;
+        }
+        const id = `G${++goalNo}`;
+        progress(`Цель ${id}: ${g.goal}`);
+        const r = await recordGoal(g.goal, {
+          baseUrl: o.baseUrl,
+          entry: o.areaCfg.entry,
+          ...(o.cfg.login ? { login: o.cfg.login } : {}),
+          forbid: o.cfg.forbid,
+          secrets: o.secrets,
+          agentModel: agentModel!,
+          ...(c.signal ? { signal: c.signal } : {}),
+          insecureTls: o.config.app.insecure_tls,
+          dir: o.dir,
+          env: o.config.env,
+          ...(o.config.run.inherit_env ? { inheritEnv: true } : {}),
+          ...(o.egressProxy ? { egressProxy: o.egressProxy } : {}),
+          timeoutMs: o.stepTimeoutMs ?? 60_000,
+        });
+        if ('steps' in r) {
+          const [story] = adopt([{ id: '', laws: [...g.laws].sort(cmp), steps: r.steps }]);
+          if (story) {
+            adopted.push(story);
+            progress(`История ${story.id}: записана (${r.steps.length} шагов)${r.cut ? `, обрыв: ${r.cut}` : ''}`);
+          } else {
+            progress(`Цель ${id} не записана: такая история уже взята`);
+          }
+        } else {
+          progress(`Цель ${id} не записана: ${r.dropped}`);
+        }
+        if (r.budget) return { adopted, budget: true };
+      }
+      return { adopted, budget: false };
+    };
+
+    let round1: Story[];
+    if (agentModel) {
+      let goals: { goal: string; laws: string[] }[] = [];
+      const n = Math.min(MAX_GOALS_PER_ROUND, limit);
+      if (sighted.size > 0 && n > 0) {
+        try {
+          progress('Цели: модель предлагает');
+          goals = await proposeGoals(sightedLaws, context, walk, model, o.area, n);
+        } catch (e) {
+          if (!(e instanceof ModelBudgetError)) throw e;
+          c.partial = true;
+          c.degraded.add('model-budget');
+        }
+      }
+      const rec = await recordGoals(goals);
+      if (rec.budget) {
         c.partial = true;
         c.degraded.add('model-budget');
       }
+      round1 = rec.adopted;
+    } else {
+      let proposed: Story[] = [];
+      if (sighted.size > 0) {
+        try {
+          progress('Истории: модель предлагает');
+          proposed = await proposeStories(sightedLaws, source, walk, model, o.area, limit + 1, { ...(context.hints ? { hints: context.hints } : {}), signal: c.signal, onRetryError: retryFailed(1) });
+        } catch (e) {
+          if (!(e instanceof ModelBudgetError)) throw e;
+          c.partial = true;
+          c.degraded.add('model-budget');
+        }
+      }
+      if (proposed.length > limit) {
+        c.partial = true;
+        c.degraded.add('stories-budget');
+        proposed = proposed.slice(0, limit);
+      }
+      round1 = adopt(proposed);
     }
-    if (proposed.length > limit) {
-      c.partial = true;
-      c.degraded.add('stories-budget');
-      proposed = proposed.slice(0, limit);
-    }
-    const round1 = adopt(proposed);
     round1.push(...adoptBaseline(undefined, limit - stories.length));
     let budgetOk = await playAll(round1);
 
@@ -638,11 +733,8 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
             }
           }
           if (refreshedOk && sighted.size > 0) {
-            let proposed2: Story[] = [];
-            try {
-              progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
-              proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2, ...(context.hints ? { hints: context.hints } : {}), signal: c.signal, onRetryError: retryFailed(2) });
-            } catch (e) {
+            /** Сбой предложения второго раунда не фатален: отчёт по первому раунду. */
+            const round2Failed = (e: unknown): void => {
               if (c.signal?.aborted || isFatalModelError(e)) throw e;
               if (e instanceof ModelBudgetError) {
                 c.degraded.add('model-budget');
@@ -650,12 +742,33 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
                 c.degraded.add('stories-round2');
                 progress(`Предупреждение: второй раунд историй пропущен (${firstLine(e)}); отчёт по историям первого раунда`);
               }
+            };
+            let round2: Story[];
+            if (agentModel) {
+              let goals2: { goal: string; laws: string[] }[] = [];
+              try {
+                progress(`Цели, раунд 2: модель предлагает (новых экранов ${screens.length})`);
+                goals2 = await proposeGoals(sightedLaws, context, walk, model, o.area, Math.min(MAX_GOALS_PER_ROUND, remaining), { screens, round: 2 });
+              } catch (e) {
+                round2Failed(e);
+              }
+              const rec = await recordGoals(goals2);
+              if (rec.budget) c.degraded.add('model-budget');
+              round2 = rec.adopted;
+            } else {
+              let proposed2: Story[] = [];
+              try {
+                progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
+                proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2, ...(context.hints ? { hints: context.hints } : {}), signal: c.signal, onRetryError: retryFailed(2) });
+              } catch (e) {
+                round2Failed(e);
+              }
+              if (proposed2.length > remaining) {
+                c.degraded.add('stories-budget');
+                proposed2 = proposed2.slice(0, remaining);
+              }
+              round2 = adopt(proposed2);
             }
-            if (proposed2.length > remaining) {
-              c.degraded.add('stories-budget');
-              proposed2 = proposed2.slice(0, remaining);
-            }
-            const round2 = adopt(proposed2);
             round2.push(...adoptBaseline(screens, remaining - round2.length));
             budgetOk = await playAll(round2);
           }

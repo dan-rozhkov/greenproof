@@ -19,6 +19,7 @@
     <input id="dur">
     <button>Save</button>
   </dialog>
+  <ul id="rows" aria-label="Строки"></ul>
   <button style="display:none">Save</button>
 
   <button>Дубль</button>
@@ -43,6 +44,11 @@
           document.getElementById('picked').textContent = 'проект: ' + e.target.textContent;
         });
       }, 500);
+    });
+    document.querySelector("dialog button").addEventListener('click', () => {
+      const li = document.createElement('li');
+      li.textContent = 'строка: ' + document.getElementById('dur').value + ' · ' + document.getElementById('picked').textContent + ' · ' + document.getElementById('chosen').textContent;
+      document.getElementById('rows').appendChild(li);
     });
     document.querySelector('[data-qa=export-btn]').addEventListener('click', () => {
       document.getElementById('exported').textContent = 'экспортировано';
