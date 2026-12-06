@@ -71,7 +71,7 @@ describe('recordGoal: агент записывает историю', () => {
     expect(r.steps.at(-1)).toMatchObject({ kind: 'click', locator: { kind: 'css', value: expect.stringContaining('dialog') } });
 
     const play = await playStory({ story: { id: 'S1', laws: [], steps: r.steps }, baseUrl: url, entry: '/', forbid: [], secrets: [], insecureTls: false, timeoutMs: 15_000, dir: tmp });
-    expect(play.skipped).toEqual([]);
+    expect(play.skipped, JSON.stringify({ steps: r.steps, skipped: play.skipped })).toEqual([]);
     expect(play.observations.at(-1)!.aria).toContain('строка: 8.20 · проект: Website Relaunch · выбрано: week');
   });
 

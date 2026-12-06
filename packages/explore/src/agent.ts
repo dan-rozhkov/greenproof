@@ -22,7 +22,8 @@ export const ORACLE_SYSTEM_PROMPT = `Ты пишешь оракул област
   };
 Состояние, аргументы и результаты должны быть JSON-совместимыми (без Map, Set, классов, функций). Типы можно писать, но импортировать нечего: опиши их прямо в файле или используй any.
 Наблюдение obs: { path, aria, net }. aria — снимок экрана Playwright ariaSnapshot (строки вида \`- status "Итог": "90"\`, вложенные элементы с отступом); net — ответы стенда за шаг: [{ method, path, status, json? }].
-Шаг step: { kind: 'goto', path } | { kind: 'click', role, name } | { kind: 'fill', role, name, value } | { kind: 'back' } | { kind: 'reload' } | { kind: 'wait', ms }.
+Шаг step: { kind: 'goto', path } | { kind: 'click', role, name } | { kind: 'fill', role, name, value } | { kind: 'click', locator } | { kind: 'fill', locator, value } | { kind: 'select', locator, value } | { kind: 'press', key, locator? } | { kind: 'back' } | { kind: 'reload' } | { kind: 'wait', ms }.
+locator (шаги, записанные браузерным агентом): { kind: 'role', role, name? } | { kind: 'testid' | 'placeholder' | 'label' | 'alt' | 'text' | 'title' | 'css', value } | { kind: 'attr', name, value }. Имя элемента бери как step.name ?? step.locator?.name ?? step.locator?.value; у css-локатора имени нет. select.value — значение выбранного варианта.
 Нарушение: { law, expected, actual, facts, evidence } — law это id закона (L1), expected и actual — короткие строки по-русски для человека, evidence — массив строк вроде ["GET /api/cart"].
 facts — массив (не объект) мест расхождения, обычно из одного элемента; элемент: { kind: 'net', method, path, json, expected, actual } (json — путь вида $.total в теле ответа, expected и actual — значения) или { kind: 'screen', role, name, expected, actual } (роль и имя элемента из aria, строки).
 Правила:

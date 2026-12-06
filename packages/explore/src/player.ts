@@ -267,6 +267,27 @@ export function playwrightLocator(page: Page, l: Locator): PwLocator {
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /**
+ * Запасной поиск role-локатора из записи агента. Библиотека называет элемент по-своему: `aria-label`, иначе текст
+ * внутри, иначе `title` (без `<label>` и `aria-labelledby`). Поэтому `<select>` с подписью «Период» записан с именем
+ * из текста вариантов («День Неделя»), а `getByRole` по такому имени его не находит. Здесь ищется видимый элемент
+ * той же роли с таким же именем по правилу библиотеки: ровно один — он, больше одного — неоднозначно.
+ */
+async function byAgentName(page: Page, role: string, name: string): Promise<PwLocator | 'ambiguous' | undefined> {
+  const all = page.getByRole(role as Parameters<Page['getByRole']>[0]).filter({ visible: true });
+  const hits = await all
+    .evaluateAll((els, want) => {
+      const norm = (s: string | null | undefined): string => (s ?? '').replace(/\s+/g, ' ').trim();
+      return els.flatMap((el, i) => {
+        const n = norm(el.getAttribute('aria-label')) || norm(el.textContent) || norm(el.getAttribute('title'));
+        return n === want ? [i] : [];
+      });
+    }, name)
+    .catch(() => [] as number[]);
+  if (hits.length === 1) return all.nth(hits[0]!);
+  return hits.length > 1 ? 'ambiguous' : undefined;
+}
+
+/**
  * Ждёт до `wait` мс появления видимого элемента. Старый вид (`role`/`name`) берёт первый подходящий,
  * локатор требует ровно один. Для `option` без роли в странице (самописный список) есть запасной поиск по тексту.
  */
@@ -282,6 +303,10 @@ async function resolveLocator(page: Page, spec: Locator, legacy: boolean, click:
       const n = await cand.count();
       if (n === 1 || (n > 1 && legacy)) return legacy ? cand.first() : cand;
       if (n > 1) return 'ambiguous';
+    }
+    if (!legacy && spec.kind === 'role' && spec.name !== undefined) {
+      const byName = await byAgentName(page, spec.role, spec.name);
+      if (byName !== undefined) return byName;
     }
     if (Date.now() >= deadline) return 'none';
     await sleep(100);
