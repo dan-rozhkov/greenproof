@@ -262,6 +262,62 @@ describe('explore: слепые законы, обход, бюджеты', () =>
     expect(f[0]).toMatchObject({ law: 'L3', story: 'walk', step: 0 });
   });
 
+  it('второй раунд: новые экраны уходят модели, его истории играются, id продолжаются', { timeout: 900_000 }, async () => {
+    const dir = await suiteCopy();
+    const app = await start([]);
+    const e = await env(dir, app);
+    const reqs: { purpose: string; payload?: unknown }[] = [];
+    const r = await runExplore(opts(e, { model: cassetteModel(e, 'oracle-cart', { spy: (req) => reqs.push(req as { purpose: string; payload?: unknown }) }) }));
+    expect(reqs.filter((q) => q.purpose.startsWith('stories-')).map((q) => q.purpose)).toEqual(['stories-cart-1', 'stories-cart-2']);
+    const r2 = reqs.find((q) => q.purpose === 'stories-cart-2')!;
+    const payload = JSON.stringify(r2.payload);
+    expect(payload).toContain('"screens"');
+    expect(payload).toContain('Удалить Яблоко');
+    const stories = await loadStories(dir, 'cart');
+    expect(stories.map((x) => x.id)).toEqual(['S1', 'S2', 'S3', 'S4', 'S5']);
+    expect(stories[4]!.steps.at(-1)).toEqual({ kind: 'click', role: 'button', name: 'Удалить Яблоко' });
+    expect(r.stories.total).toBe(5);
+    expect(r.stories.played).toBe(5);
+  });
+
+  it('второй раунд не запускается, если корзина историй исчерпана (stories: 4)', { timeout: 900_000 }, async () => {
+    const dir = await suiteCopy();
+    const app = await start([]);
+    const e = await env(dir, app, (raw) => {
+      raw.budget = { ...(raw.budget as object), stories: 4 };
+    });
+    const purposes: string[] = [];
+    await runExplore(opts(e, { model: cassetteModel(e, 'oracle-cart', { spy: (req) => purposes.push((req as { purpose: string }).purpose) }) }));
+    expect(purposes.filter((p) => p.startsWith('stories-'))).toEqual(['stories-cart-1']);
+  });
+
+  it('второй раунд не запускается, если новых экранов нет (история только goto)', { timeout: 900_000 }, async () => {
+    const dir = await suiteCopy();
+    const app = await start([]);
+    const e = await env(dir, app);
+    const purposes: string[] = [];
+    // кассета с одной историей из одного goto: экран совпадает со снимком обхода
+    const tmp = await mkdtemp(join(root, 'fixtures', '.tmp-cassette-'));
+    copies.push(tmp);
+    await cp(join(cassettes, 'oracle-cart'), tmp, { recursive: true });
+    await writeFile(join(tmp, 'stories-cart-1.json'), JSON.stringify({ promptHash: 'handwritten', value: { stories: [{ laws: ['L1'], steps: [{ kind: 'goto', path: '/cart' }] }] }, inputTokens: 1000, outputTokens: 500 }));
+    vi.stubEnv('GREENPROOF_MODEL_MODE', 'replay');
+    vi.stubEnv('GREENPROOF_MODEL_CASSETTE', tmp);
+    const real = createModelClient({ model: e.cfg.model, budgetUsd: 5, secrets: [] });
+    const model: ModelClient = {
+      generate: (req) => {
+        purposes.push((req as { purpose: string }).purpose);
+        return real.generate(req);
+      },
+      get spentUsd() { return real.spentUsd; },
+      get spentTokens() { return real.spentTokens; },
+      get costKnown() { return real.costKnown; },
+      get warnings() { return real.warnings; },
+    };
+    await runExplore(opts(e, { model }));
+    expect(purposes.filter((p) => p.startsWith('stories-'))).toEqual(['stories-cart-1']);
+  });
+
   it('model_tokens 1: отчёт создан, partial; секрет формы входа не доходит до модели', { timeout: 900_000 }, async () => {
     const dir = await suiteCopy();
     const app = await start([]);

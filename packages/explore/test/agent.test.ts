@@ -1,12 +1,12 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { AGENT_MAX_TOKENS, proposeStories, writeOracle } from '../src/agent.js';
+import { AGENT_MAX_TOKENS, MAX_SCREENS, MAX_SCREEN_ARIA_CHARS, newScreens, proposeStories, writeOracle } from '../src/agent.js';
 import type { AreaContext } from '../src/context.js';
 import type { ExploreConfig } from '../src/config.js';
 import type { Law } from '../src/laws.js';
 import { createModelClient, type Transport } from '../src/model.js';
-import type { Observation } from '../src/observe.js';
+import { TRUNCATED_MARK, type Observation, type Step } from '../src/observe.js';
 
 const honest = await readFile(fileURLToPath(new URL('./fixtures/oracles/cart-honest.ts', import.meta.url)), 'utf8');
 const model: ExploreConfig['model'] = { base_url: 'http://llm.test/v1', id: 'm', api_key_env: 'K', structured: 'json_schema' };
@@ -107,5 +107,60 @@ describe('proposeStories', () => {
     const s = await proposeStories(laws, 'const k = "s3cr3t-val-42";', walk, m, 'cart', 2);
     expect(s).toHaveLength(2);
     expect(spy.mock.calls[0]![0].user).not.toContain('s3cr3t-val-42');
+  });
+});
+
+describe('newScreens', () => {
+  const goto: Step = { kind: 'goto', path: '/cart' };
+  const add: Step = { kind: 'click', role: 'button', name: 'Добавить яблоко' };
+  const del: Step = { kind: 'click', role: 'button', name: 'Удалить Яблоко' };
+  const o = (aria: string, path = '/cart'): Observation => ({ path, aria, net: [] });
+  const rec = (steps: Step[], observations: Observation[]) => ({ steps, observations });
+
+  it('экран с aria из обхода (после trim) не новый; новый получает префикс шагов до себя включительно', () => {
+    const story = { id: 'S1', laws: ['L1'], steps: [goto, add, del] };
+    const r = newScreens(walk, [{ story, recorded: rec(story.steps, [o('- heading "Корзина"\n'), o('- button "Удалить Яблоко"'), o('- text "пусто"')]) }]);
+    expect(r).toEqual([
+      { path: '/cart', aria: '- button "Удалить Яблоко"', steps: [goto, add] },
+      { path: '/cart', aria: '- text "пусто"', steps: [goto, add, del] },
+    ]);
+  });
+
+  it('дубли по тексту отбрасываются, остаётся первое появление (в порядке историй)', () => {
+    const a = { id: 'S1', laws: ['L1'], steps: [goto, add] };
+    const b = { id: 'S2', laws: ['L1'], steps: [goto, add, add] };
+    const r = newScreens(walk, [
+      { story: a, recorded: rec(a.steps, [o('- heading "Корзина"'), o('- x "1"')]) },
+      { story: b, recorded: rec(b.steps, [o('- heading "Корзина"'), o(' - x "1" '), o('- x "2"')]) },
+    ]);
+    expect(r.map((s) => s.aria)).toEqual(['- x "1"', '- x "2"']);
+    expect(r[0]!.steps).toEqual([goto, add]);
+    expect(r[1]!.steps).toEqual([goto, add, add]);
+  });
+
+  it('не больше 12 экранов; длинная aria обрезается с маркером', () => {
+    const steps: Step[] = Array.from({ length: 20 }, () => add);
+    const story = { id: 'S1', laws: ['L1'], steps };
+    const r = newScreens(walk, [{ story, recorded: rec(steps, steps.map((_, i) => o(`- x "${i}"`))) }]);
+    expect(r).toHaveLength(MAX_SCREENS);
+    expect(r[11]!.steps).toHaveLength(12);
+    const long = newScreens(walk, [{ story: { id: 'S1', laws: ['L1'], steps: [goto] }, recorded: rec([goto], [o('- x ' + 'я'.repeat(MAX_SCREEN_ARIA_CHARS + 50))]) }]);
+    expect(long[0]!.aria.endsWith(TRUNCATED_MARK)).toBe(true);
+    expect(long[0]!.aria).toHaveLength(MAX_SCREEN_ARIA_CHARS + TRUNCATED_MARK.length);
+  });
+});
+
+describe('proposeStories, раунд 2', () => {
+  it('purpose stories-cart-2, screens в запросе; в раунде 1 screens нет', async () => {
+    const screens = [{ path: '/cart', aria: '- button "Удалить Яблоко"', steps: [{ kind: 'goto', path: '/cart' } as Step] }];
+    const st = { laws: ['L1'], steps: [{ kind: 'goto', path: '/cart' }] };
+    const r2 = client([{ stories: [st] }]);
+    await proposeStories(laws, honest, walk, r2.model, 'cart', 3, { screens, round: 2 });
+    expect(r2.spy.mock.calls[0]![0].purpose).toBe('stories-cart-2');
+    expect(r2.spy.mock.calls[0]![0].user).toContain('Удалить Яблоко');
+    expect(r2.spy.mock.calls[0]![0].maxTokens).toBe(AGENT_MAX_TOKENS);
+    const r1 = client([{ stories: [st] }]);
+    await proposeStories(laws, honest, walk, r1.model, 'cart', 3);
+    expect(r1.spy.mock.calls[0]![0].user).not.toContain('"screens"');
   });
 });

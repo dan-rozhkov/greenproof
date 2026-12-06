@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { AreaContext } from './context.js';
 import type { Law } from './laws.js';
 import type { ModelClient } from './model.js';
-import type { Observation, Step } from './observe.js';
+import { TRUNCATED_MARK, type Observation, type Step } from './observe.js';
 import { checkStory, compileOracle } from './oracle.js';
 import type { Story } from './player.js';
 import type { WalkResult } from './walk.js';
@@ -35,9 +35,10 @@ facts — массив (не объект) мест расхождения, об
 export const STORIES_SYSTEM_PROMPT = `Ты предлагаешь истории — последовательности шагов пользователя, которыми проверяются законы области веб-приложения по оракулу.
 Шаг: { kind: 'goto', path } | { kind: 'click', role, name } | { kind: 'fill', role, name, value } | { kind: 'back' } | { kind: 'reload' } | { kind: 'wait', ms }.
 Правила:
-- role и name бери только из снимков walk.pages[].aria (например, button "Добавить яблоко"); path начинается с /.
+- role и name бери из снимков walk.pages[].aria (например, button "Добавить яблоко") или, если передан screens, из screens[].aria. Экраны из screens появились только после действий: история, которая берёт оттуда элемент, сначала повторяет steps этого экрана (с goto) и только потом использует элемент. path начинается с /.
 - wait.ms не больше 1000. «Дважды подряд» — два click подряд без wait или с wait 0..300.
 - Придумывай не только «счастливый путь»: пустые и предельные значения, «отмени и повтори», «дважды подряд», «вернись назад (back) и проверь», «перезагрузи (reload) посреди».
+- Думай, как отменить сделанное: удалить добавленное, проверить итог и счётчики после удаления.
 - Не нажимай «удалить аккаунт», оплату, выход из системы.
 - Каждая история ссылается на законы (laws) из списка, которые она проверяет. Начинай историю с goto на страницу области.
 - Если у стенда нет сброса состояния, создавай свои данные с уникальными метками.
@@ -128,7 +129,37 @@ function toStep(s: RawStep): Step | null {
   }
 }
 
-/** Просит у модели истории (шаг 5); невалидные и пустые отбрасываются, id `S1…` по порядку. */
+/** Экран, который проигрыватель увидел, а обход нет; `steps` — как до него дойти (исполненный префикс истории). */
+export interface Screen { path: string; aria: string; steps: Step[] }
+
+export const MAX_SCREENS = 12;
+export const MAX_SCREEN_ARIA_CHARS = 4000;
+
+/** Новые экраны из проигранных историй (для второго раунда): aria, которой нет среди снимков обхода; дубли по тексту отброшены, порядок появления. */
+export function newScreens(
+  walk: WalkResult,
+  played: { story: Story; recorded: { steps: Step[]; observations: Observation[] } }[],
+): Screen[] {
+  const seen = new Set(walk.pages.map((p) => p.aria.trim()));
+  const out: Screen[] = [];
+  for (const { story, recorded } of played) {
+    for (let i = 0; i < recorded.observations.length; i++) {
+      if (out.length >= MAX_SCREENS) return out;
+      const obs = recorded.observations[i]!;
+      const aria = obs.aria.trim();
+      if (aria === '' || seen.has(aria)) continue;
+      seen.add(aria);
+      out.push({
+        path: obs.path,
+        aria: aria.length <= MAX_SCREEN_ARIA_CHARS ? aria : aria.slice(0, MAX_SCREEN_ARIA_CHARS) + TRUNCATED_MARK,
+        steps: story.steps.slice(0, i + 1),
+      });
+    }
+  }
+  return out;
+}
+
+/** Просит у модели истории (шаг 5); невалидные и пустые отбрасываются, id `S1…` по порядку. Раунд 2 получает ещё `screens`. */
 export async function proposeStories(
   laws: Law[],
   oracleSource: string,
@@ -136,13 +167,14 @@ export async function proposeStories(
   model: ModelClient,
   area: string,
   limit: number,
+  opts: { screens?: Screen[]; round?: 1 | 2 } = {},
 ): Promise<Story[]> {
   const accepted = laws.filter((l) => l.status === 'accepted');
   const known = new Set(accepted.map((l) => l.id));
   const res = await model.generate({
-    purpose: `stories-${area}-1`,
+    purpose: `stories-${area}-${opts.round ?? 1}`,
     system: STORIES_SYSTEM_PROMPT,
-    payload: { area, laws: accepted.map(lawView), oracle: oracleSource, walk, limit },
+    payload: { area, laws: accepted.map(lawView), oracle: oracleSource, walk, ...(opts.screens ? { screens: opts.screens } : {}), limit },
     schema: storiesSchema,
     maxTokens: AGENT_MAX_TOKENS,
   });

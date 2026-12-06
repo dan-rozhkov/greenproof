@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { GreenproofConfig } from '@greenproof/engine';
-import { proposeStories, writeOracle } from './agent.js';
+import { newScreens, proposeStories, writeOracle } from './agent.js';
 import { AREA_NAME_RE, type ExploreConfig } from './config.js';
 import { collectContext, type AreaContext } from './context.js';
 import {
@@ -450,11 +450,56 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
 
     // 5. истории
     const limit = o.cfg.budget.stories;
+    const sightedLaws = laws.filter((l) => sighted.has(l.id));
+    const corpus = await loadStories(o.dir, o.area);
+    const sameSteps = (a: Story, b: Story): boolean => JSON.stringify(a.steps) === JSON.stringify(b.steps);
+    let nextId = Math.max(0, ...corpus.map((s) => idNum(s.id))) + 1;
+    const stories: Story[] = [];
+    /** Предложенные истории → новые id продолжают корпус; совпадающие по шагам с корпусом или уже взятыми не дублируются. */
+    const adopt = (proposed: Story[]): Story[] => {
+      const out: Story[] = [];
+      for (const s of proposed) {
+        if (stories.some((x) => sameSteps(x, s))) continue;
+        const dup = corpus.find((x) => sameSteps(x, s));
+        const story = dup ? { ...dup, laws: [...new Set([...dup.laws, ...s.laws])].sort(cmp) } : { ...s, id: `S${nextId++}` };
+        stories.push(story);
+        out.push(story);
+      }
+      return out;
+    };
+
+    // 6. проигрывание и сверка
+    const played: { story: Story; res: Played }[] = [];
+    const notExecuted: OracleReport['stories']['notExecuted'] = [];
+    const oracleErrors: OracleReport['stories']['oracleErrors'] = [];
+    /** false — бюджет браузера исчерпан, остаток историй не проигран. */
+    const playAll = async (batch: Story[]): Promise<boolean> => {
+      for (const story of batch) {
+        if ((Date.now() - c.startedMs) / 60_000 >= o.cfg.budget.browser_minutes) {
+          c.partial = true;
+          c.degraded.add('browser-budget');
+          return false;
+        }
+        progress(`История ${story.id}: ${story.steps.length} шагов`);
+        const res = await playAndCheck(c, story);
+        played.push({ story, res });
+        if (res.play.skipped.length > 0) notExecuted.push({ id: story.id, skipped: res.play.skipped });
+        if (res.error !== undefined) oracleErrors.push({ id: story.id, error: res.error });
+        for (const v of res.violations) {
+          const f = toFinding(story, v);
+          if (!seen.has(findingKey(f))) {
+            seen.add(findingKey(f));
+            candidates.push({ story, finding: f });
+          }
+        }
+      }
+      return true;
+    };
+
     let proposed: Story[] = [];
     if (sighted.size > 0) {
       try {
         progress('Истории: модель предлагает');
-        const sightedLaws = laws.filter((l) => sighted.has(l.id));
         proposed = await proposeStories(sightedLaws, source, walk, model, o.area, limit + 1);
       } catch (e) {
         if (!(e instanceof ModelBudgetError)) throw e;
@@ -467,37 +512,29 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       c.degraded.add('stories-budget');
       proposed = proposed.slice(0, limit);
     }
-    // новые id продолжают корпус, одинаковые истории не дублируются
-    const corpus = await loadStories(o.dir, o.area);
-    const sameSteps = (a: Story, b: Story): boolean => JSON.stringify(a.steps) === JSON.stringify(b.steps);
-    let nextId = Math.max(0, ...corpus.map((s) => idNum(s.id))) + 1;
-    const stories: Story[] = [];
-    for (const s of proposed) {
-      const dup = corpus.find((x) => sameSteps(x, s));
-      stories.push(dup ? { ...dup, laws: [...new Set([...dup.laws, ...s.laws])].sort(cmp) } : { ...s, id: `S${nextId++}` });
-    }
+    const round1 = adopt(proposed);
+    let budgetOk = await playAll(round1);
 
-    // 6. проигрывание и сверка
-    const played: { story: Story; res: Played }[] = [];
-    const notExecuted: OracleReport['stories']['notExecuted'] = [];
-    const oracleErrors: OracleReport['stories']['oracleErrors'] = [];
-    for (const story of stories) {
-      if ((Date.now() - c.startedMs) / 60_000 >= o.cfg.budget.browser_minutes) {
-        c.partial = true;
-        c.degraded.add('browser-budget');
-        break;
-      }
-      progress(`История ${story.id}: ${story.steps.length} шагов`);
-      const res = await playAndCheck(c, story);
-      played.push({ story, res });
-      if (res.play.skipped.length > 0) notExecuted.push({ id: story.id, skipped: res.play.skipped });
-      if (res.error !== undefined) oracleErrors.push({ id: story.id, error: res.error });
-      for (const v of res.violations) {
-        const f = toFinding(story, v);
-        if (!seen.has(findingKey(f))) {
-          seen.add(findingKey(f));
-          candidates.push({ story, finding: f });
+    // 6б. второй раунд: экраны, которые появились только после действий (их нет в снимках обхода)
+    const remaining = limit - stories.length;
+    if (sighted.size > 0 && budgetOk && !c.signal?.aborted && remaining > 0 && !c.degraded.has('model-budget')) {
+      const screens = newScreens(walk, played.map((p) => ({ story: p.story, recorded: p.res.recorded })));
+      if (screens.length > 0) {
+        let proposed2: Story[] = [];
+        try {
+          progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
+          proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2 });
+        } catch (e) {
+          if (!(e instanceof ModelBudgetError)) throw e;
+          c.partial = true;
+          c.degraded.add('model-budget');
         }
+        if (proposed2.length > remaining) {
+          c.partial = true;
+          c.degraded.add('stories-budget');
+          proposed2 = proposed2.slice(0, remaining);
+        }
+        budgetOk = await playAll(adopt(proposed2));
       }
     }
 
