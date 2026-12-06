@@ -13,6 +13,13 @@ describe('loadExploreConfig', () => {
     expect(loadExploreConfig(raw).reset).toBeUndefined();
   });
 
+  it('repo: optional path, empty string rejected', () => {
+    const raw = { areas: { a: { entry: '/a' } } };
+    expect(loadExploreConfig(raw).repo).toBeUndefined();
+    expect(loadExploreConfig({ ...raw, repo: '../app' }).repo).toBe('../app');
+    expect(() => loadExploreConfig({ ...raw, repo: '' })).toThrow();
+  });
+
   it('defaults', () => {
     const c = loadExploreConfig({ areas: { billing: { entry: '/billing' } } });
     expect(c.forbid).toEqual([]);

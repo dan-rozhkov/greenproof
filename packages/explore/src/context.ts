@@ -25,7 +25,7 @@ const SKIP_DIRS = new Set(['node_modules', '.git', 'dist']);
 const TEST_RE = /\.(spec|test)\.(ts|js|mjs)$/;
 const OPENAPI_RE = /^openapi\.(json|ya?ml)$/;
 /** Файлы с учётными данными в модель не уходят. */
-const SECRET_GLOBS = ['**/.auth/**', '**/.env*', '**/*.pem', '**/*.key'];
+export const SECRET_GLOBS = ['**/.auth/**', '**/.env*', '**/*.pem', '**/*.key'];
 
 async function listFiles(root: string, maxDepth = Infinity): Promise<string[]> {
   const out: string[] = [];
