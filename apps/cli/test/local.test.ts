@@ -17,4 +17,9 @@ describe('stopExitCode', () => {
     expect(stopExitCode('SIGINT')).toBe(130);
     expect(stopExitCode('SIGTERM')).toBe(143);
   });
+  it('жёсткий сигнал после полного отчёта → 130 / 143', () => {
+    expect(stopExitCode('SIGINT', {}, true)).toBe(130);
+    expect(stopExitCode('SIGTERM', {}, true)).toBe(143);
+    expect(stopExitCode('SIGINT', { partial_reason: 'budget' }, true)).toBe(130);
+  });
 });

@@ -325,7 +325,7 @@ program
       const out = await writeReport(resolve(o.out), report);
       console.log(o.json ? JSON.stringify(report, null, 2) : summary(report, out.html));
       if (report.sensitivity.reason === 'reset-failed') { console.error('Команда run.reset упала или превысила reset_timeout_sec (отчёт записан)'); process.exitCode = 2; }
-      if (o.gate && policy && stopExitCode(handlers.signalled(), report) === undefined) {
+      if (o.gate && policy && stopExitCode(handlers.signalled(), report, handlers.hard.aborted) === undefined) {
         const changed = targetFiles ?? [];
         const baseSources: Record<string, string | null> = {};
         for (const path of new Set(matchTargets(changed, report.tests).byTest.values())) baseSources[path] = base ? await base.show(path) : null;
@@ -334,19 +334,20 @@ program
         (o.json ? console.error : console.log)(gateText(g));
         if (g.conclusion === 'failure') process.exitCode = 5;
       }
-      if (upload && stopExitCode(handlers.signalled(), report) === undefined) {
+      if (upload && stopExitCode(handlers.signalled(), report, handlers.hard.aborted) === undefined) {
         const url = await uploadReport(upload, report, handlers.hard, egressProxy);
         // с --json stdout остаётся чистым JSON
         (o.json ? console.error : console.log)(`Ссылка на отчёт: ${url}`);
       }
     } catch (e) {
-      if (!handlers.signalled()) throw e;
+      // глотаем только ошибку, вызванную сигналом: жёсткий abort или остановка до отчёта
+      if (!(handlers.hard.aborted || (handlers.signalled() && finished === undefined))) throw e;
     } finally {
       handlers.dispose();
       if (o.keepWork) console.error(`Рабочий каталог: ${workDir}`);
       else await rm(workDir, { recursive: true, force: true });
     }
-    const code = stopExitCode(handlers.signalled(), finished);
+    const code = stopExitCode(handlers.signalled(), finished, handlers.hard.aborted);
     if (code !== undefined) {
       console.error('Прервано');
       process.exit(code);

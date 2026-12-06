@@ -75,11 +75,11 @@ export async function confirmEstimate(
 }
 
 /**
- * Код выхода после сигнала. 130/143 — если прогон оборван без отчёта (`report` не задан) или отчёт частичный
+ * Код выхода после сигнала. 130/143 — если прогон оборван без отчёта (`report` не задан), жёсткий сигнал (`hardAborted`: всегда) или отчёт частичный
  * по остановке пользователя; иначе (сигнал пришёл, но отчёт полный) — undefined: завершаем как обычно.
  */
-export function stopExitCode(sig: NodeJS.Signals | undefined, report?: { partial_reason?: string }): number | undefined {
+export function stopExitCode(sig: NodeJS.Signals | undefined, report?: { partial_reason?: string }, hardAborted = false): number | undefined {
   if (sig === undefined) return undefined;
-  if (report !== undefined && report.partial_reason !== 'stopped_by_user') return undefined;
+  if (!hardAborted && report !== undefined && report.partial_reason !== 'stopped_by_user') return undefined;
   return sig === 'SIGTERM' ? 143 : 130;
 }
