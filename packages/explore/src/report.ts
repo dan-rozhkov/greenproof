@@ -18,6 +18,8 @@ const law = z.object({
     ]),
   ),
   source: z.string(),
+  kind: z.literal('relation').optional(),
+  conflicts: z.array(z.string()).optional(),
 });
 
 const row = z.object({
@@ -80,6 +82,10 @@ const REASON_RU: Record<string, string> = {
   'endpoint-not-observed': 'эндпоинта нет в образцах обхода',
   'over-limit': 'сверх лимита законов',
   'json-path-unsupported': 'JSON-путь такого вида не поддерживается',
+  'snapshot-literal': 'в законе конкретное значение со снимка обхода, а не правило',
+  'input-not-observed': 'шага ввода нет в проигранных историях',
+  'no-save': 'после ввода не было сохранения',
+  duplicate: 'повторяет существующий закон или черновое отношение того же поля',
 };
 const reasonRu = (r: string): string => REASON_RU[r] ?? r;
 
@@ -137,7 +143,11 @@ function mapTable(r: ExploreReport): string {
     .map((x) => {
       const s = STATUS_RU[unavailable ? 'unknown' : x.status];
       const tests = x.tests.length ? x.tests.map(esc).join(', ') : '—';
-      return `<tr><th scope="row">${esc(x.lawId)}: ${esc(x.text)}</th><td class="${s.cls}">${esc(s.text)}</td><td>${tests}</td></tr>`;
+      const conflicts = r.laws
+        .filter((l) => l.kind === 'relation' && l.conflicts?.includes(x.lawId))
+        .map((l) => ` <span class="mut">противоречит ${esc(l.id)} (источник ${esc(l.source)})</span>`)
+        .join('');
+      return `<tr><th scope="row">${esc(x.lawId)}: ${esc(x.text)}${conflicts}</th><td class="${s.cls}">${esc(s.text)}</td><td>${tests}</td></tr>`;
     })
     .join('');
   return `${legend}<div class="wrap"><table class="laws"><caption>Карта: закон × статус × тесты</caption><thead><tr><th scope="col">закон</th><th scope="col">статус</th><th scope="col">тесты</th></tr></thead><tbody>${body}</tbody></table></div>`;

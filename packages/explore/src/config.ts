@@ -8,6 +8,8 @@ export type ExploreLogin =
 export interface ExploreConfig {
   areas: Record<string, { entry: string; hints?: string; source?: string[] }>;
   reset?: string;
+  /** Root of the app's own repository where specs and tests are searched; absolute or relative to the greenproof.yml folder. Default: the project dir. */
+  repo?: string;
   forbid: ForbidRule[];
   login?: ExploreLogin;
   budget: { model_usd: number; model_tokens: number; browser_minutes: number; stories: number };
@@ -61,6 +63,7 @@ const schema = z
   .object({
     areas: z.record(z.string().regex(AREA_NAME_RE, 'имя области: латиница, цифры, _ и -, начинается с буквы или цифры'), area).refine((a) => Object.keys(a).length > 0, 'нужна хотя бы одна область'),
     reset: z.string().min(1).optional(),
+    repo: z.string().min(1).optional(),
     forbid: z
       .array(forbid)
       .superRefine((rules, ctx) => {

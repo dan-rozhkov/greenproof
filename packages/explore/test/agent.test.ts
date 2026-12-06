@@ -1,7 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { AGENT_MAX_TOKENS, MAX_SCREENS, MAX_SCREENS_PER_STORY, MAX_SCREEN_ARIA_CHARS, newScreens, proposeGoals, proposeStories, writeOracle } from '../src/agent.js';
+import { AGENT_MAX_TOKENS, GOALS_SYSTEM_PROMPT, MAX_EXCERPTS_ARIA_CHARS, MAX_SCREENS, ORACLE_SYSTEM_PROMPT, relationExcerpts, MAX_SCREENS_PER_STORY, MAX_SCREEN_ARIA_CHARS, newScreens, proposeGoals, proposeStories, writeOracle } from '../src/agent.js';
+import { AGENT_RULES, agentNote } from '../src/recorder.js';
 import type { AreaContext } from '../src/context.js';
 import type { ExploreConfig } from '../src/config.js';
 import type { Law } from '../src/laws.js';
@@ -312,5 +313,89 @@ describe('proposeGoals', () => {
     expect(g).toHaveLength(2);
     expect(spy.mock.calls[0]![0].purpose).toBe('goals-case-2');
     expect(spy.mock.calls[0]![0].user).toContain('/x');
+  });
+});
+
+describe('relation laws in prompts', () => {
+  const loc = { kind: 'label', value: 'Hours' } as const;
+  const rel: Law = {
+    id: 'L3', text: 'Часы переводятся в формат ч:мм', status: 'draft', endpoints: [], observes: [], source: 's', kind: 'relation',
+    input: { page: '/hours', locator: loc }, rule: '3.40 -> 3:24', output: 'строка списка', probes: [{ values: ['1.5'] }], examples: ['3.40 -> 3:24'], stories: ['S1'],
+  };
+  const o = (net: Observation['net'] = [], aria = '- row "x"'): Observation => ({ path: '/hours', aria, net });
+  const played = [{
+    story: { id: 'S1', laws: ['L3'], steps: [] },
+    recorded: {
+      steps: [{ kind: 'goto', path: '/hours' }, { kind: 'fill', locator: loc, value: '3.40' }, { kind: 'click', role: 'button', name: 'Save' }, { kind: 'goto', path: '/list' }] as Step[],
+      observations: [o(), o(), o([{ method: 'POST', path: '/api/t', status: 201 }]), o()],
+    },
+  }];
+
+  it('ORACLE_SYSTEM_PROMPT знает отношения', () => {
+    expect(ORACLE_SYSTEM_PROMPT).toContain('relation');
+    expect(ORACLE_SYSTEM_PROMPT).toContain('step.value');
+    expect(ORACLE_SYSTEM_PROMPT).toContain('не зашивай');
+  });
+
+  it('writeOracle передаёт relations и вид отношения без probes', async () => {
+    const { spy, model: m } = client([{ source: honest }]);
+    const relations = relationExcerpts([rel], played);
+    await writeOracle(ctx, [rel], [obs(0)], m, 'cart', { relations });
+    const user = spy.mock.calls[0]![0].user;
+    expect(user).toContain('"relations"');
+    expect(user).toContain('"rule"');
+    expect(user).not.toContain('"probes"');
+  });
+
+  it('writeOracle sends source and evidence of a relation so the oracle can follow them', async () => {
+    const { spy, model: m } = client([{ source: honest }]);
+    await writeOracle(ctx, [{ ...rel, source: 'docs/hours.md', evidence: 'Hours are entered as h:mm' }], [obs(0)], m, 'cart', {});
+    const user = spy.mock.calls[0]![0].user;
+    expect(user).toMatch(/"source": ?"docs\/hours.md"/);
+    expect(user).toMatch(/"evidence": ?"Hours are entered as h:mm"/);
+  });
+
+  it('relationExcerpts: срез от заполнения до наблюдения после сохранения', () => {
+    const ex = relationExcerpts([rel, laws[0]!], played);
+    expect(ex).toHaveLength(1);
+    expect(ex[0]).toMatchObject({ law: 'L3', story: 'S1' });
+    expect(ex[0]!.steps.map((s) => s.kind)).toEqual(['fill', 'click']);
+    expect(ex[0]!.observations).toHaveLength(2);
+  });
+
+  it('relationExcerpts: истории не из law.stories тоже идут; aria сверх общего предела отбрасывается', () => {
+    const big = 'x'.repeat(MAX_SCREEN_ARIA_CHARS);
+    const many = Array.from({ length: 3 }, (_, i) => ({
+      story: { id: `S${i + 10}`, laws: [], steps: [] },
+      recorded: { ...played[0]!.recorded, observations: played[0]!.recorded.observations.map((x) => ({ ...x, aria: big })) },
+    }));
+    const rels = [rel, { ...rel, id: 'L4' }, { ...rel, id: 'L5' }];
+    const ex = relationExcerpts(rels, many);
+    expect(ex.map((x) => x.story).slice(0, 3)).toEqual(['S10', 'S11', 'S12']);
+    const total = ex.flatMap((x) => x.observations).filter((x) => x.aria !== TRUNCATED_MARK).reduce((n, x) => n + x.aria.length, 0);
+    expect(total).toBeLessThanOrEqual(MAX_EXCERPTS_ARIA_CHARS);
+    expect(ex.at(-1)!.observations.every((x) => x.aria === TRUNCATED_MARK)).toBe(true);
+  });
+
+  it('GOALS_SYSTEM_PROMPT и proposeGoals с probes', async () => {
+    expect(GOALS_SYSTEM_PROMPT).toContain('ожидаемый результат');
+    const { spy, model: m } = client([{ goals: [{ goal: 'g', laws: ['L3'] }] }]);
+    const probes = [{ law: 'L3', input: rel.input!, values: ['1.5'] }];
+    const r = await proposeGoals([rel], ctx, walk, m, 'cart', 3, { probes });
+    expect(r).toEqual([{ goal: 'g', laws: ['L3'] }]);
+    expect(spy.mock.calls[0]![0].user).toContain('"probes"');
+  });
+
+  it('AGENT_RULES: свидетельствует, а не чинит', () => {
+    expect(AGENT_RULES).toContain('не исправляй');
+    expect(AGENT_RULES).toContain('заполни форму и сохрани');
+  });
+
+  it('agentNote: обрезка и маскирование', () => {
+    const n = agentNote(`пароль hunter2 ${'я'.repeat(3000)}`, { v: 'hunter2' }, ['hunter2']);
+    expect(n.answer.length).toBe(2000);
+    expect(n.answer).not.toContain('hunter2');
+    expect(n.qa).toEqual({ v: '***' });
+    expect(agentNote('ok', undefined, [])).toEqual({ answer: 'ok' });
   });
 });

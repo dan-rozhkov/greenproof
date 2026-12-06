@@ -4,8 +4,12 @@ import { dirname, join } from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { z } from 'zod';
 import { AREA_NAME_RE } from './config.js';
+import type { Locator } from './observe.js';
+import { MAX_RELATIONS } from './relation.js';
 
-export type Observe = { net: string; json: string } | { screen: { role: string; name: string } };
+export interface Probe { same?: string[]; values?: string[] }
+export interface RelationInput { page: string; locator: Locator }
+export type Observe = { net: string; json: string } | { screen: { role: string; name: string }; unseen?: true };
 export interface Law {
   id: string;
   text: string;
@@ -13,6 +17,16 @@ export interface Law {
   endpoints: string[];
   observes: Observe[];
   source: string;
+  kind?: 'relation';
+  input?: RelationInput;
+  rule?: string;
+  output?: string;
+  probes?: Probe[];
+  examples?: string[];
+  /** Verbatim quote from `source` that states the rule (relations). */
+  evidence?: string;
+  stories?: string[];
+  conflicts?: string[];
 }
 export interface LawsFile { area: string; laws: Law[] }
 
@@ -21,7 +35,24 @@ const JSON_PATH_RE = /^\$(\.\w+|\[\d+\])*$/;
 
 const observe = z.union([
   z.object({ net: z.string().min(1), json: z.string().min(1) }).strict(),
-  z.object({ screen: z.object({ role: z.string().min(1), name: z.string().min(1) }).strict() }).strict(),
+  z
+    .object({
+      screen: z.object({ role: z.string().min(1), name: z.string().min(1) }).strict(),
+      unseen: z.literal(true).optional(),
+    })
+    .strict(),
+]);
+
+const str = z.string().min(1);
+const locator = z.union([
+  z.object({ kind: z.literal('testid'), value: str }).strict(),
+  z.object({ kind: z.literal('attr'), name: z.enum(['data-test', 'data-qa']), value: str }).strict(),
+  z.object({ kind: z.literal('role'), role: str, name: str.optional() }).strict(),
+  z.object({ kind: z.enum(['placeholder', 'label', 'alt', 'text', 'title', 'css']), value: str }).strict(),
+]);
+const probe = z.union([
+  z.object({ same: z.array(str).min(2) }).strict(),
+  z.object({ values: z.array(str).min(1) }).strict(),
 ]);
 
 const law = z
@@ -32,6 +63,15 @@ const law = z
     endpoints: z.array(z.string().min(1)),
     observes: z.array(observe),
     source: z.string().min(1),
+    kind: z.literal('relation').optional(),
+    input: z.object({ page: str, locator }).strict().optional(),
+    rule: z.string().optional(),
+    output: z.string().optional(),
+    probes: z.array(probe).optional(),
+    examples: z.array(str).optional(),
+    evidence: z.string().min(1).optional(),
+    stories: z.array(str).optional(),
+    conflicts: z.array(str).optional(),
   })
   .strict();
 
@@ -47,6 +87,11 @@ const lawsFile = z
       const bad = (path: (string | number)[], message: string): void => {
         ctx.addIssue({ code: 'custom', path: ['laws', i, ...path], message });
       };
+      if (l.kind === 'relation') {
+        if (!l.input) bad(['input'], 'у закона relation обязателен input');
+        if (!l.rule?.trim()) bad(['rule'], 'у закона relation обязателен непустой rule');
+        if (!l.output?.trim()) bad(['output'], 'у закона relation обязателен непустой output');
+      }
       l.endpoints.forEach((e, j) => {
         if (!NET_RE.test(e)) bad(['endpoints', j], 'должно быть вида "METHOD /path" (без ? и #)');
       });
@@ -116,14 +161,34 @@ export async function saveLaws(path: string, file: LawsFile): Promise<void> {
 const idNum = (id: string): number => Number(id.slice(1));
 const norm = (s: string): string => s.trim().toLowerCase();
 
+export const isRelation = (l: Law): boolean => l.kind === 'relation';
+
+/** Accepted laws plus draft relations (drafts of facts are not active). */
 /**
- * Принятые и отклонённые законы остаются как есть, прежние черновики заменяются новыми.
+ * Laws the oracle sees in a run: accepted laws and draft relations. Draft relations are capped at MAX_RELATIONS: only the
+ * newest ones (highest id) stay active; older draft relations beyond the cap stay in the laws file as drafts but take no
+ * part in this run (no oracle payload, no probes, no provisional findings) until a human accepts or rejects newer ones.
+ */
+export function activeLaws(laws: Law[]): Law[] {
+  const drafts = laws.filter((l) => l.status === 'draft' && isRelation(l)).sort((a, b) => idNum(b.id) - idNum(a.id));
+  const kept = new Set(drafts.slice(0, MAX_RELATIONS).map((l) => l.id));
+  return laws.filter((l) => l.status === 'accepted' || kept.has(l.id));
+}
+
+/**
+ * Принятые и отклонённые законы остаются как есть, прежние черновики того же вида заменяются новыми.
  * Черновик с текстом принятого или отклонённого закона отбрасывается. Новые id идут после наибольшего из прежних.
  */
-export function mergeDraft(existing: LawsFile | null, area: string, drafts: Omit<Law, 'id' | 'status'>[]): LawsFile {
+export function mergeDraft(
+  existing: LawsFile | null,
+  area: string,
+  drafts: Omit<Law, 'id' | 'status'>[],
+  kind: 'fact' | 'relation' = 'fact',
+): LawsFile {
   if (existing) assertArea(existing, area);
   const old = existing?.laws ?? [];
-  const kept = old.filter((l) => l.status !== 'draft');
+  // Only drafts of the same kind are replaced.
+  const kept = old.filter((l) => l.status !== 'draft' || isRelation(l) !== (kind === 'relation'));
   const fixedTexts = new Set(kept.map((l) => norm(l.text)));
   let next = Math.max(0, ...old.map((l) => idNum(l.id))) + 1;
   const fresh: Law[] = [];

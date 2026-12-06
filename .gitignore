@@ -9,3 +9,5 @@ fixtures/suite-playwright/greenproof/
 .greenproof/
 fixtures/.tmp-*/
 dist-local/
+bench/e2e-bench/.cache/
+bench/e2e-bench/results/

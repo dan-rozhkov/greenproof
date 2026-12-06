@@ -9,8 +9,10 @@ import {
   loadFindings,
   mergeFindings,
   saveFindings,
+  visibleFindings,
   type Finding,
 } from '../src/findings.js';
+import type { Law } from '../src/laws.js';
 import type { Violation } from '../src/oracle.js';
 
 let tmp: string;
@@ -115,5 +117,24 @@ describe('файл находок', () => {
   });
   it('findingsPath отвергает плохое имя области', () => {
     expect(() => findingsPath('/r', '../x')).toThrow();
+  });
+});
+
+describe('временные законы', () => {
+  const law = (id: string, status: Law['status']): Law => ({ id, text: 't', status, endpoints: [], observes: [], source: 's' });
+  it('provisional сохраняется в файле находок', async () => {
+    const path = findingsPath(tmp, 'prov');
+    const file = { area: 'prov', findings: [finding({ provisional: true })] };
+    await saveFindings(path, file);
+    expect(await loadFindings(path, 'prov')).toEqual(file);
+  });
+  it('visibleFindings: отклонённый закон скрывает', () => {
+    const out = visibleFindings([finding({ id: 'F1', law: 'L1' }), finding({ id: 'F2', law: 'L2' })], [law('L1', 'rejected'), law('L2', 'draft')]);
+    expect(out.map((f) => f.id)).toEqual(['F2']);
+  });
+  it('принятый снимает provisional', () => {
+    const out = visibleFindings([finding({ provisional: true }), finding({ id: 'F2', law: 'L2', provisional: true })], [law('L1', 'accepted'), law('L2', 'draft')]);
+    expect(out[0]).not.toHaveProperty('provisional');
+    expect(out[1]?.provisional).toBe(true);
   });
 });

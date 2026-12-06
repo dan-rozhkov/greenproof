@@ -10,6 +10,7 @@ import { ModelBudgetError } from './model.js';
 import type { Step } from './observe.js';
 import { guardBridge } from './agent-guard.js';
 import { guardRoutes, runReset } from './player.js';
+import { maskSecretValues } from './redact.js';
 import { reproToSteps } from './repro.js';
 import { LoginError, credential, doLogin, resolveStorageState } from './walk.js';
 
@@ -24,6 +25,7 @@ export const AGENT_RULES = `Правила работы на тестовом с
 - Доводи цель до конца: заполни форму и сохрани её. Форма, закрытая без сохранения, — не результат.
 - Ты уже вошёл в систему. Не выходи из неё, не вводи пароли, не удаляй аккаунт или профиль, ничего не оплачивай.
 - Не уходи на другие сайты.
+- Если результат на экране не совпал с ожидаемым в цели, не исправляй его повторной правкой: закончи на экране результата и коротко опиши расхождение (что ожидалось и что видно).
 - Закончи на экране, где виден результат цели, и коротко скажи, что сделал.`;
 
 export interface RecordOptions {
@@ -47,7 +49,16 @@ export interface RecordOptions {
 }
 
 /** Шаги записанной цели или причина, по которой история не получилась; `budget` — бюджет модели кончился во время цели. */
-export type RecordResult = ({ steps: Step[]; cut?: string } | { dropped: string }) & { budget?: true };
+export type RecordResult = ({ steps: Step[]; cut?: string; agent?: { answer: string; qa?: unknown } } | { dropped: string }) & { budget?: true };
+
+export const MAX_AGENT_NOTE_CHARS = 2000;
+
+/** Final answer of the agent stored next to the story: secrets masked, answer capped. */
+export function agentNote(answer: string, qa: unknown, secrets: string[]): { answer: string; qa?: unknown } {
+  const masked = maskSecretValues(answer, secrets);
+  const text = masked.length <= MAX_AGENT_NOTE_CHARS ? masked : masked.slice(0, MAX_AGENT_NOTE_CHARS);
+  return { answer: text, ...(qa !== undefined ? { qa: maskSecretValues(qa, secrets) } : {}) };
+}
 
 /** Модель, которая отмечает `ModelBudgetError` своих вызовов: агент превращает ошибку модели в статус и саму ошибку не отдаёт. */
 function watchBudget(model: LanguageModel, onBudget: () => void): LanguageModel {
@@ -123,7 +134,8 @@ export async function recordGoal(goal: string, o: RecordOptions): Promise<Record
 
     let trace: BrowseTrace | undefined;
     let budget = false;
-    await runBrowseAgent(goal, {
+    // QA mode stays off: it changes the prompt (QA principal) and ends the run on qa_verdict with an empty answer.
+    const result = await runBrowseAgent(goal, {
       model: watchBudget(o.agentModel, () => {
         budget = true;
       }),
@@ -140,7 +152,11 @@ export async function recordGoal(goal: string, o: RecordOptions): Promise<Record
     if (o.signal?.aborted) throw new Error('aborted');
     const flag = budget ? { budget: true as const } : {};
     if (!trace) return { dropped: 'no-trace', ...flag };
-    return { ...reproToSteps(trace, { origin, entry: o.entry, forbid: o.forbid }), ...flag };
+    const repro = reproToSteps(trace, { origin, entry: o.entry, forbid: o.forbid });
+    if (!('steps' in repro)) return { ...repro, ...flag };
+    // an empty answer says nothing: the story goes without `agent`
+    const answer = result.answer?.trim() ?? '';
+    return { ...repro, ...(answer ? { agent: agentNote(result.answer!, result.qa, known) } : {}), ...flag };
   } finally {
     await browser?.close().catch(() => undefined);
   }

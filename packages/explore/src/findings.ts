@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { z } from 'zod';
 import { AREA_NAME_RE } from './config.js';
+import type { Law } from './laws.js';
 import type { Fact, Violation } from './oracle.js';
 
 export type FindingStatus = 'new' | 'confirmed' | 'false_alarm' | 'fixed';
@@ -19,6 +20,8 @@ export interface Finding {
   status: FindingStatus;
   /** Одна строка причины: ставит человек при `false_alarm` и `confirmed`. */
   reason?: string;
+  /** Found on a draft relation law that is not accepted yet. */
+  provisional?: true;
 }
 export interface FindingsFile { area: string; findings: Finding[] }
 
@@ -39,6 +42,7 @@ const finding = z
     evidence: z.array(z.string()),
     status: z.enum(['new', 'confirmed', 'false_alarm', 'fixed']),
     reason: z.string().optional(),
+    provisional: z.literal(true).optional(),
   })
   .strict();
 
@@ -137,4 +141,19 @@ export function mergeFindings(existing: FindingsFile | null, area: string, found
     fresh.push({ ...rest, id: `F${next++}`, status: 'new' });
   }
   return { area, findings: [...old, ...fresh].sort((a, b) => idNum(a.id) - idNum(b.id)) };
+}
+
+/** Hides findings of rejected laws; clears `provisional` once the law is accepted. */
+export function visibleFindings<F extends { law: string; provisional?: true }>(findings: F[], laws: Law[]): F[] {
+  const status = new Map(laws.map((l) => [l.id, l.status]));
+  const out: F[] = [];
+  for (const f of findings) {
+    const st = status.get(f.law);
+    if (st === 'rejected') continue;
+    if (st === 'accepted' && f.provisional) {
+      const { provisional: _p, ...rest } = f;
+      out.push(rest as F);
+    } else out.push(f);
+  }
+  return out;
 }

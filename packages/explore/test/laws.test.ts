@@ -2,7 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtemp, writeFile, readFile, rm, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadLaws, saveLaws, lawsPath, mergeDraft, parseObserveNet, type Law, type LawsFile } from '../src/laws.js';
+import { loadLaws, saveLaws, lawsPath, mergeDraft, activeLaws, parseObserveNet, type Law, type LawsFile } from '../src/laws.js';
+import { MAX_RELATIONS } from '../src/relation.js';
 
 let dir: string;
 beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'gp-laws-')); });
@@ -166,5 +167,86 @@ describe('parseObserveNet', () => {
   });
   it('мусор → ошибка', () => {
     expect(() => parseObserveNet('/api/plan')).toThrow(/METHOD/);
+  });
+});
+
+describe('relation laws', () => {
+  const rel = (id: string, status: Law['status'], extra: Partial<Law> = {}): Law => ({
+    id, text: `текст ${id}`, status, endpoints: [], observes: [], source: 'hints', kind: 'relation',
+    input: { page: '/hours', locator: { kind: 'label', value: 'Hours' } },
+    rule: 'rule', output: 'output', ...extra,
+  });
+  const roundtrip = async (laws: Law[]) => {
+    const p = join(dir, 'r.yml');
+    await saveLaws(p, { area: 'a', laws });
+    return loadLaws(p);
+  };
+
+  it('relation: сохраняется и читается', async () => {
+    const l = rel('L1', 'draft', { probes: [{ same: ['3.40', '3:24'] }, { values: ['0', '1.15'] }], stories: ['S1'] });
+    expect(await roundtrip([l])).toEqual({ area: 'a', laws: [l] });
+  });
+
+  it('relation: evidence is saved and read; an empty evidence is an error', async () => {
+    const l = rel('L1', 'draft', { source: 'docs/hours.md', evidence: 'Hours are shown as h:mm.' });
+    expect(await roundtrip([l])).toEqual({ area: 'a', laws: [l] });
+    await expect(roundtrip([rel('L1', 'draft', { evidence: '' })])).rejects.toThrow(/evidence/);
+  });
+
+  it.each(['input', 'rule', 'output'] as const)('relation без %s — ошибка', async (field) => {
+    const l = rel('L1', 'draft');
+    delete l[field];
+    await expect(roundtrip([l])).rejects.toThrow(field);
+  });
+
+  it('probe с same и values сразу — ошибка', async () => {
+    const l = rel('L1', 'draft', { probes: [{ same: ['a', 'b'], values: ['c'] }] });
+    await expect(roundtrip([l])).rejects.toThrow(/probes/);
+  });
+
+  it('same из одного значения — ошибка', async () => {
+    await expect(roundtrip([rel('L1', 'draft', { probes: [{ same: ['a'] }] })])).rejects.toThrow(/probes/);
+  });
+
+  it('examples допустимы у факта', async () => {
+    const l = { ...law('L1', 'draft'), examples: ['1 → 2'] };
+    expect(await roundtrip([l])).toEqual({ area: 'a', laws: [l] });
+  });
+
+  it('screen.unseen сохраняется', async () => {
+    const l = rel('L1', 'draft', { observes: [{ screen: { role: 'status', name: 'x' }, unseen: true }] });
+    expect(await roundtrip([l])).toEqual({ area: 'a', laws: [l] });
+  });
+
+  it('mergeDraft фактов не трогает черновые отношения', () => {
+    const existing: LawsFile = { area: 'a', laws: [law('L1', 'draft'), rel('L2', 'draft')] };
+    const out = mergeDraft(existing, 'a', [draft('новый 1'), draft('новый 2')]);
+    expect(out.laws.map((l) => l.id)).toEqual(['L2', 'L3', 'L4']);
+    expect(out.laws[0]).toEqual(existing.laws[1]);
+  });
+
+  it('mergeDraft relation не трогает черновые факты', () => {
+    const existing: LawsFile = { area: 'a', laws: [law('L1', 'draft'), rel('L2', 'draft')] };
+    const fresh = { ...rel('X', 'draft', { text: 'новое' }) } as Partial<Law>;
+    delete fresh.id; delete fresh.status;
+    const out = mergeDraft(existing, 'a', [fresh as Omit<Law, 'id' | 'status'>], 'relation');
+    expect(out.laws.map((l) => l.id)).toEqual(['L1', 'L3']);
+    expect(out.laws[0]).toEqual(existing.laws[0]);
+  });
+
+  it('activeLaws: принятые и черновые relation', () => {
+    const laws = [law('L1', 'accepted'), law('L2', 'draft'), rel('L3', 'draft'), rel('L4', 'rejected')];
+    expect(activeLaws(laws).map((l) => l.id)).toEqual(['L1', 'L3']);
+  });
+
+  it('activeLaws: черновых отношений не больше MAX_RELATIONS, старые остаются в файле, но не активны', () => {
+    const drafts = Array.from({ length: MAX_RELATIONS + 2 }, (_, i) => rel(`L${i + 2}`, 'draft'));
+    const laws = [law('L1', 'accepted'), ...drafts];
+    const ids = activeLaws(laws).map((l) => l.id);
+    expect(ids).toHaveLength(1 + MAX_RELATIONS);
+    expect(ids).toContain('L1');
+    expect(ids).not.toContain('L2');
+    expect(ids).not.toContain('L3');
+    expect(ids).toContain(`L${MAX_RELATIONS + 3}`);
   });
 });

@@ -109,7 +109,7 @@ describe('renderExploreHtml', () => {
     expect(html).not.toMatch(/https?:\/\//);
   });
   it('все причины переведены', () => {
-    const reasons = ['source-not-in-context', 'json-path-not-observed', 'screen-not-observed', 'no-observable-facts', 'endpoint-not-observed', 'over-limit', 'json-path-unsupported'];
+    const reasons = ['source-not-in-context', 'json-path-not-observed', 'screen-not-observed', 'no-observable-facts', 'endpoint-not-observed', 'over-limit', 'json-path-unsupported', 'snapshot-literal', 'input-not-observed', 'no-save', 'duplicate'];
     const r = base();
     r.dropped = reasons.map((reason) => ({ text: 't', reason }));
     r.droppedObserves = [];
@@ -196,5 +196,11 @@ describe('правки по ревью', () => {
     expect(html).toContain('class="legend"');
     expect(html).toContain('class="laws"');
     expect(html).toContain('overflow-wrap:anywhere');
+  });
+
+  it('карта: пометка конфликта с законом-отношением', () => {
+    const r = base();
+    r.laws.push({ ...r.laws[0]!, id: 'L9', status: 'draft', kind: 'relation', conflicts: [r.laws[0]!.id], source: 'user<b>' });
+    expect(renderExploreHtml(r)).toContain(`противоречит L9 (источник user&lt;b&gt;)`);
   });
 });
