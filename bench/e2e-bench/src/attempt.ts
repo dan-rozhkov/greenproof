@@ -1,6 +1,6 @@
 // One explore attempt on an e2e-bench case: hunt (model builds and accepts laws) and regress (replay on other variants).
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, mkdir, readFile, readdir, rm } from 'node:fs/promises';
+import { appendFile, cp, mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { OracleReport } from '@greenproof/explore';
@@ -114,6 +114,7 @@ export async function runExplore(
     let out = '';
     const errLines: string[] = [];
     let errBuf = '';
+    let errText = '';
     let done = false;
     let timedOut = false;
     let timer: NodeJS.Timeout | undefined;
@@ -128,7 +129,8 @@ export async function runExplore(
       clearTimeout(timer);
       clearTimeout(killTimer);
       const st = tail();
-      resolveRun({ ...r, ...(st ? { stderrTail: st } : {}) });
+      // Full stdout and stderr of every explore run stay in out/logs for later analysis.
+      void saveLogs(dir, args, out, errText).finally(() => resolveRun({ ...r, ...(st ? { stderrTail: st } : {}) }));
     };
     let p: ReturnType<SpawnFn>;
     try {
@@ -140,6 +142,7 @@ export async function runExplore(
     p.stdout?.on('data', (d) => (out += d));
     // stderr is a pipe: always drain it, keep only the last lines.
     p.stderr?.on('data', (d) => {
+      errText += d;
       errBuf += d;
       let i: number;
       while ((i = errBuf.indexOf('\n')) >= 0) {
@@ -236,14 +239,25 @@ function exploreProblem(r: ExploreResult, what: string, allowLaws = false): stri
   return undefined;
 }
 
-/** Removes everything in a workdir except out/report.json. */
+/** Appends one explore run's full stdout and stderr to out/logs/explore.log. Never throws. */
+async function saveLogs(dir: string, args: string[], stdout: string, stderr: string): Promise<void> {
+  try {
+    const logs = join(dir, 'out', 'logs');
+    await mkdir(logs, { recursive: true });
+    const head = `===== ${new Date().toISOString()} explore ${args.slice(2).join(' ')}`;
+    await appendFile(join(logs, 'explore.log'), `${head}\n----- stderr\n${stderr}\n----- stdout\n${stdout}\n`);
+  } catch {
+    // logs are a diagnostic aid only
+  }
+}
+
+/** What an attempt leaves for analysis: the greenproof folder (laws, oracle, stories, findings), its config and out (reports, logs). */
+const KEPT = new Set(['greenproof', 'greenproof.yml', 'out']);
+
+/** Removes everything else from a workdir after an attempt. */
 export async function cleanWorkdir(dir: string): Promise<void> {
   for (const e of await readdir(dir).catch(() => [] as string[])) {
-    if (e !== 'out') await rm(join(dir, e), { recursive: true, force: true });
-  }
-  const out = join(dir, 'out');
-  for (const e of await readdir(out).catch(() => [] as string[])) {
-    if (e !== 'report.json') await rm(join(out, e), { recursive: true, force: true });
+    if (!KEPT.has(e)) await rm(join(dir, e), { recursive: true, force: true });
   }
 }
 

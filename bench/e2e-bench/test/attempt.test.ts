@@ -142,7 +142,7 @@ describe('runHunt', () => {
     expect(f.calls[1]!.args).not.toContain('--replay');
   });
 
-  it('keeps only out/report.json in the workdir afterwards, in a folder without "|"', async () => {
+  it('keeps the greenproof folder, config, reports and explore logs afterwards, in a folder without "|"', async () => {
     const log: string[] = [];
     const f = fakeSpawn({ log });
     const d = deps(log, f.spawn);
@@ -151,8 +151,9 @@ describe('runHunt', () => {
     expect(folders).toEqual([workdirName(r.key)]);
     expect(folders[0]).not.toMatch(/[|/]/);
     const dir = join(d.workRoot, folders[0]!);
-    expect(readdirSync(dir)).toEqual(['out']);
-    expect(readdirSync(join(dir, 'out'))).toEqual(['report.json']);
+    expect(readdirSync(dir).sort()).toEqual(['greenproof', 'greenproof.yml', 'out']);
+    expect(readdirSync(join(dir, 'out'))).toEqual(expect.arrayContaining(['logs', 'report.json']));
+    expect(readFileSync(join(dir, 'out/logs/explore.log'), 'utf8')).toMatch(/===== .* explore case /);
   });
 
   it('marks the attempt invalid on explore exit 2 and still stops the host', async () => {
