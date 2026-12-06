@@ -102,6 +102,56 @@ load().then(function (c) {
 });
 </script>`);
 
+const HOURS_PAGE = html(`<h1>Hours</h1>
+<p><a href="/dashboard">Dashboard</a></p>
+<form id="f">
+<label for="hours">Hours</label> <input id="hours" name="hours" placeholder="0:00" autocomplete="off">
+<label for="description">Description</label> <input id="description" name="description" autocomplete="off">
+<button type="submit">Save</button>
+</form>
+<table aria-label="Entries"><thead><tr><th>Description</th><th>Time</th></tr></thead><tbody id="rows">__ROWS__</tbody></table>
+<script>
+var rows = document.getElementById('rows');
+function fmt(seconds) {
+  var m = Math.floor(seconds / 60);
+  return Math.floor(m / 60) + ':' + String(m % 60).padStart(2, '0');
+}
+function render(list) {
+  rows.replaceChildren();
+  list.forEach(function (e) {
+    var tr = document.createElement('tr');
+    var d = document.createElement('td');
+    d.textContent = e.description;
+    var t = document.createElement('td');
+    t.textContent = fmt(e.seconds);
+    tr.appendChild(d);
+    tr.appendChild(t);
+    rows.appendChild(tr);
+  });
+}
+document.getElementById('f').addEventListener('submit', function (ev) {
+  ev.preventDefault();
+  var hours = document.getElementById('hours');
+  var description = document.getElementById('description');
+  fetch('/api/hours', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hours: hours.value, description: description.value }) })
+    .then(function () { return fetch('/api/hours'); })
+    .then(function (r) { return r.json(); })
+    .then(function (list) { render(list); hours.value = ''; description.value = ''; });
+});
+</script>`);
+
+const SEED_HOURS = '1.15';
+
+/** Parses "h:mm" or an integer exactly (seconds); decimals (dot or comma) come back as a float of hours. */
+function parseHours(v) {
+  const s = String(v ?? '').trim().replace(',', '.');
+  const hm = /^(\d+):([0-5]?\d)$/.exec(s);
+  if (hm) return { seconds: (Number(hm[1]) * 60 + Number(hm[2])) * 60 };
+  if (/^\d+$/.test(s)) return { seconds: Number(s) * 3600 };
+  if (/^\d*\.\d+$/.test(s)) return { hours: Number(s) };
+  return null;
+}
+
 const hasSession = (req) => /(?:^|;\s*)session=demo(?:;|$)/.test(req.headers.cookie ?? '');
 const authorized = (req) => req.headers.authorization === 'Bearer demo' || hasSession(req);
 
@@ -132,6 +182,26 @@ function createHandler(fixed) {
     const discount = cart.items.length > 0 ? DISCOUNT : 0;
     return { items: cart.items, discount, total: Math.max(0, sum - discount), count: cart.items.length };
   };
+  const toSeconds = (v) => {
+    const p = parseHours(v);
+    if (!p) return null;
+    if (p.seconds !== undefined) return p.seconds;
+    if (fixed.includes(4)) return Math.round(p.hours * 60) * 60;
+    // bug 4: whole hours and the fraction are floored separately, so the fraction's float error
+    // loses a second (1.15 -> 0.1499999999999999 * 3600 = 539.99.. -> 4139 s, shown as 1:08)
+    const whole = Math.floor(p.hours);
+    return whole * 3600 + Math.floor((p.hours - whole) * 3600);
+  };
+  const hoursState = { entries: [], nextId: 1 };
+  const resetHours = () => {
+    hoursState.entries = [{ id: 1, seconds: toSeconds(SEED_HOURS), description: 'Seed' }];
+    hoursState.nextId = 2;
+  };
+  resetHours();
+  const fmt = (sec) => { const m = Math.floor(sec / 60); return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}`; };
+  const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+  const hoursPage = () => HOURS_PAGE.replace('__ROWS__', () => hoursState.entries
+    .map((e) => `<tr><td>${esc(e.description)}</td><td>${fmt(e.seconds)}</td></tr>`).join(''));
   const page = CART_PAGE.replace('__FIXED__', JSON.stringify(fixed));
 
   return async function handler(req, res) {
@@ -155,6 +225,18 @@ function createHandler(fixed) {
         // no-store: «Назад» всегда перезагружает страницу, а не достаёт её из bfcache. Иначе баг 3 (счётчик
         // из sessionStorage при back_forward) виден или нет в зависимости от того, взял ли Chromium страницу из кэша.
         return send(res, 200, 'text/html; charset=utf-8', page, { 'cache-control': 'no-store' });
+      case 'GET /hours':
+        if (!hasSession(req)) return send(res, 302, 'text/plain', 'Found', { location: '/login' });
+        return send(res, 200, 'text/html; charset=utf-8', hoursPage());
+      case 'GET /api/hours': return json(res, 200, hoursState.entries);
+      case 'POST /api/hours': {
+        const { hours, description } = await readBody(req);
+        const seconds = toSeconds(hours);
+        if (seconds === null) return json(res, 400, { error: 'bad_hours' });
+        const entry = { id: hoursState.nextId++, seconds, description: String(description ?? '') };
+        hoursState.entries.push(entry);
+        return json(res, 201, entry);
+      }
       case 'GET /api/cart': return json(res, 200, view());
       case 'POST /api/cart/items': {
         const { sku } = await readBody(req);
@@ -173,6 +255,7 @@ function createHandler(fixed) {
         cart.items = [];
         cart.nextId = 1;
         cart.lastAdd.clear();
+        resetHours();
         return json(res, 200, { ok: true });
       case 'GET /api/plan':
         if (!authorized(req)) return json(res, 401, { error: 'unauthorized' });
