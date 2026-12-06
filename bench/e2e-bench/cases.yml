@@ -1,0 +1,231 @@
+# Манифест случаев real-world трека e2e-bench (закреплённый коммит, см. src/source.ts).
+# Только наши поля: id, папка приложения, вход, сплит. Данных бенчмарка здесь нет.
+- id: bookstack-chapter-to-book
+  app: bookstack
+  entry: /books/engineering
+  login:
+    form:
+      url: /login
+      user: admin@admin.com
+      password: password
+  split: heldout
+  status: ok
+- id: firefly-running-balance
+  app: firefly
+  entry: /accounts/asset
+  login:
+    form:
+      url: /login
+      user: alex@example.com
+      password: Firefly-Bench-2026!
+  split: dev
+  status: ok
+  note: поля формы без доступных меток (CSS-селекторы), вход проверить в smoke
+- id: mealie-shopping-scale
+  app: mealie
+  entry: /g/home/r/crumble-cake
+  login:
+    form:
+      url: /login
+      user: chef@acme.test
+      password: MyPassword
+  split: dev
+  status: ok
+- id: memos-second-memo-private
+  app: memos
+  entry: /
+  login:
+    form:
+      url: /auth
+      user: alice
+      password: Password123!
+  split: heldout
+  status: ok
+- id: miniflux-markall-hidden-category
+  app: miniflux
+  entry: /categories
+  login:
+    form:
+      url: /
+      user: alice
+      password: Password123!
+  split: heldout
+  status: ok
+  note: форма входа на стартовой странице приложения, не на /login
+- id: freshrss-mark-older-search
+  app: freshrss
+  entry: /i/
+  login:
+    storage_state_command: node bench/e2e-bench/logins/login.ts freshrss bench/e2e-bench/results/state/freshrss.json
+    storage_state: bench/e2e-bench/results/state/freshrss.json
+  split: heldout
+  status: ok
+  note: вход через logins/login.ts (путь не меняется после входа или форма не по общим селекторам)
+- id: leantime-calendar-others-events
+  app: leantime
+  entry: /calendar/showMyCalendar
+  login:
+    form:
+      url: /auth/login
+      user: maya@acme.test
+      password: Maya-Pass-2026!
+  split: heldout
+  status: ok
+- id: kimai-decimal-duration
+  app: kimai
+  entry: /en/timesheet/
+  login:
+    form:
+      url: /en/login
+      user: admin
+      password: Kimai-Bench-2026
+  split: dev
+  status: ok
+- id: kimai-invoice-rounding
+  app: kimai
+  entry: /en/invoice/
+  login:
+    form:
+      url: /en/login
+      user: admin
+      password: Kimai-Bench-2026
+  split: dev
+  status: ok
+- id: wallabag-annotated-count
+  app: wallabag
+  entry: /
+  login:
+    form:
+      url: /login
+      user: alice
+      password: Password123!
+  split: heldout
+  status: ok
+- id: forgejo-rename-shown-as-new
+  app: forgejo
+  entry: /acme/storefront/pulls
+  login:
+    form:
+      url: /user/login
+      user: alice
+      password: Password123!
+  split: dev
+  status: ok
+- id: grocy-undo-store
+  app: grocy-undo
+  entry: /stockentries?product=1
+  login:
+    form:
+      url: /login
+      user: admin
+      password: admin
+  split: heldout
+  status: ok
+  note: поля формы без доступных меток (CSS-селекторы), вход проверить в smoke
+- id: mealie-onhand-selected
+  app: mealie-onhand
+  entry: /g/home/r/chocolate-chip-cookies
+  login:
+    form:
+      url: /login
+      user: baker@acme.test
+      password: MyPassword
+  split: heldout
+  status: ok
+- id: lubelogger-shop-supply-stock
+  app: lubelogger-supply
+  entry: /Home?tab=supply
+  login:
+    storage_state_command: node bench/e2e-bench/logins/login.ts lubelogger-supply bench/e2e-bench/results/state/lubelogger-supply.json
+    storage_state: bench/e2e-bench/results/state/lubelogger-supply.json
+  split: heldout
+  status: ok
+  note: вход через logins/login.ts (путь не меняется после входа или форма не по общим селекторам)
+- id: karakeep-smartlist-last-day
+  app: karakeep
+  entry: /dashboard/bookmarks
+  login:
+    form:
+      url: /signin
+      user: alice@acme.test
+      password: Password123!
+  split: heldout
+  status: ok
+- id: akaunting-report-total-discount
+  app: akaunting-discount
+  entry: /1/sales/invoices/create
+  login:
+    form:
+      url: /auth/login
+      user: admin@acme.test
+      password: Akaunting-Bench-2026
+  split: heldout
+  status: unbootable
+  note: "приложение только во --internal сети, прокси ходит по IP контейнера; Docker Desktop на macOS не маршрутизирует к IP контейнеров (на Linux должно работать)"
+- id: akaunting-contact-drafts-owed
+  app: akaunting-drafts
+  entry: /1/sales/customers
+  login:
+    form:
+      url: /auth/login
+      user: admin@northwind.test
+      password: Akaunting-Bench-2026
+  split: dev
+  status: ok
+- id: ghost-bulk-tag-count
+  app: ghost
+  entry: /ghost/#/posts?tag=spring-launch
+  login:
+    storage_state_command: node bench/e2e-bench/logins/login.ts ghost bench/e2e-bench/results/state/ghost.json
+    storage_state: bench/e2e-bench/results/state/ghost.json
+  split: heldout
+  status: ok
+  note: вход через logins/login.ts (путь не меняется после входа или форма не по общим селекторам)
+- id: lubelogger-duplicate-multi-vehicle
+  app: lubelogger-duplicate
+  entry: /Vehicle/Index?vehicleId=1
+  login:
+    storage_state_command: node bench/e2e-bench/logins/login.ts lubelogger-duplicate bench/e2e-bench/results/state/lubelogger-duplicate.json
+    storage_state: bench/e2e-bench/results/state/lubelogger-duplicate.json
+  split: dev
+  status: ok
+  note: вход через logins/login.ts (путь не меняется после входа или форма не по общим селекторам)
+- id: freshrss-saved-search-overlap
+  app: freshrss-saved
+  entry: /i/
+  login:
+    storage_state_command: node bench/e2e-bench/logins/login.ts freshrss-saved bench/e2e-bench/results/state/freshrss-saved.json
+    storage_state: bench/e2e-bench/results/state/freshrss-saved.json
+  split: heldout
+  status: ok
+  note: вход через logins/login.ts (путь не меняется после входа или форма не по общим селекторам)
+- id: mealie-unchecked-item-orphan
+  app: mealie-orphan
+  entry: /g/home/r/pancakes
+  login:
+    form:
+      url: /login
+      user: chef@acme.test
+      password: MyPassword
+  split: heldout
+  status: ok
+- id: inventree-transfer-merge-status
+  app: inventree
+  entry: /web/stock/location/1/stock-items
+  login:
+    form:
+      url: /web/login
+      user: dana
+      password: Dana-Shelves-2026
+  split: dev
+  status: ok
+- id: kanboard-search-accented-case
+  app: kanboard
+  entry: /board/1?search=
+  login:
+    form:
+      url: /login
+      user: ewa
+      password: Password123!
+  split: heldout
+  status: ok

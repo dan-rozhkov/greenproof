@@ -10,9 +10,10 @@
   "scripts": {
     "test": "vitest run",
     "test:fast": "vitest run --project unit --exclude '**/*.e2e.test.ts' --exclude 'packages/explore/test/explore.test.ts' --exclude 'packages/explore/test/walk.test.ts' --exclude 'packages/explore/test/player.test.ts' --exclude 'packages/explore/test/observe-app.test.ts' --exclude 'packages/explore/test/observe-idle.test.ts' --exclude 'packages/explore/test/demo-cart.test.ts'",
-    "typecheck": "tsc -b && tsc -p packages/engine/tsconfig.test.json && tsc -p packages/explore/tsconfig.test.json && tsc -p apps/cli/tsconfig.test.json && tsc -p apps/api/tsconfig.test.json && tsc -p apps/worker/tsconfig.test.json",
+    "typecheck": "tsc -b && tsc -p packages/engine/tsconfig.test.json && tsc -p packages/explore/tsconfig.test.json && tsc -p apps/cli/tsconfig.test.json && tsc -p apps/api/tsconfig.test.json && tsc -p apps/worker/tsconfig.test.json && tsc -p bench/e2e-bench/tsconfig.json",
     "build": "tsc -b && npm run build -w @greenproof/api",
     "greenproof": "node apps/cli/bin/greenproof.js",
+    "bench": "node bench/e2e-bench/src/cli.ts",
     "accept:live": "node scripts/accept-live.mjs",
     "pack:local": "node scripts/pack-local.mjs"
   },
