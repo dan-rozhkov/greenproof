@@ -20,6 +20,10 @@ export const MAX_JSON_BYTES = 64 * 1024;
 export const MAX_ARIA_CHARS = 20_000;
 export const TRUNCATED_MARK = '…[обрезано]';
 export const SKIPPED_TYPES = new Set(['image', 'font', 'stylesheet', 'script', 'media']);
+/** Потоки, которые не заканчиваются: тишину сети не ждут. */
+const STREAM_TYPES = new Set(['eventsource', 'websocket']);
+/** Запрос в полёте дольше этого считается долгим (SSE в worker, long poll) и тишину сети не держит. */
+export const LONG_REQUEST_MS = 5000;
 
 /** Снимок экрана не длиннее лимита; обрезка помечается маркером. */
 export function truncateAria(aria: string): string {
@@ -34,7 +38,11 @@ export interface Collector {
   mark(): number;
   /** Дожидается разбора тел ответов. */
   settle(): Promise<void>;
-  /** Ждёт, пока нет запросов в полёте и новых запросов не было `quietMs`; не дольше `timeoutMs`. */
+  /**
+   * Ждёт, пока нет запросов в полёте и новых запросов не было `quietMs`; не дольше `timeoutMs`.
+   * Потоки (eventsource, websocket) и запросы старше `LONG_REQUEST_MS` не считаются: иначе приложение
+   * с уведомлениями по SSE держит каждый шаг до таймаута.
+   */
   idle(quietMs: number, timeoutMs: number): Promise<void>;
   since(mark: number): Sample[];
 }
@@ -54,10 +62,10 @@ export function attachCollector(context: BrowserContext, origin: string, app: Ap
   const samples: Sample[] = [];
   const byReq = new Map<Request, Sample>();
   const pending: Promise<void>[] = [];
-  let inflight = 0;
+  const inflight = new Map<Request, number>();
   let lastActivity = Date.now();
   context.on('request', (req) => {
-    inflight++;
+    if (!STREAM_TYPES.has(req.resourceType())) inflight.set(req, Date.now());
     lastActivity = Date.now();
     const url = new URL(req.url());
     if (!isAppRequest(url, origin, app) || SKIPPED_TYPES.has(req.resourceType())) return;
@@ -65,9 +73,8 @@ export function attachCollector(context: BrowserContext, origin: string, app: Ap
     samples.push(s);
     byReq.set(req, s);
   });
-  const finished = (): void => {
-    inflight = Math.max(0, inflight - 1);
-    lastActivity = Date.now();
+  const finished = (req: Request): void => {
+    if (inflight.delete(req)) lastActivity = Date.now();
   };
   context.on('requestfinished', finished);
   context.on('requestfailed', finished);
@@ -96,7 +103,12 @@ export function attachCollector(context: BrowserContext, origin: string, app: Ap
     },
     idle: async (quietMs, timeoutMs) => {
       const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline && (inflight > 0 || Date.now() - lastActivity < quietMs)) await new Promise((r) => setTimeout(r, 25));
+      const busy = (now: number): boolean => {
+        if (now - lastActivity < quietMs) return true;
+        for (const started of inflight.values()) if (now - started < LONG_REQUEST_MS) return true;
+        return false;
+      };
+      while (Date.now() < deadline && busy(Date.now())) await new Promise((r) => setTimeout(r, 25));
     },
     since: (mark) => samples.slice(mark),
   };
