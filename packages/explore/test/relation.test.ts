@@ -53,6 +53,12 @@ describe('relation helpers', () => {
     expect(r.steps[1]).toEqual(fill('3.40'));
   });
 
+  it('probeStories: группа без исходного значения тоже проигрывается', () => {
+    const r = rec('2:30');
+    const res = probeStories(law([{ same: ['3.40', '3:24'] }]), [{ story: story(r), recorded: r }], opts());
+    expect(res.map((s) => s.probe?.value)).toEqual(['3.40', '3:24']);
+  });
+
   it('probeStories: без reset — суффикс', () => {
     const other = (v: string): Step => ({ kind: 'fill', role: 'textbox', name: 'x', value: v });
     const r = { steps: [other('gp-1 задача'), other('2026-12-06'), other('42'), fill('3.40'), save], observations: [obs(), obs(), obs(), obs(), obs(post(201))] };

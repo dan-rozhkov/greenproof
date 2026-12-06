@@ -75,8 +75,7 @@ export function probeStories(
     const original = base.value;
     const cands: string[] = [];
     for (const p of law.probes ?? []) {
-      if (p.same?.includes(original)) cands.push(...p.same);
-      if (p.values) cands.push(...p.values);
+      cands.push(...(p.same ?? []), ...(p.values ?? []));
     }
     let values = [...new Set(cands)].filter((v) => v !== original);
     if (base.kind === 'select') {
