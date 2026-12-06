@@ -20,16 +20,16 @@ const pick = (s: ReturnType<typeof score>, id: string, v: string) => s.cases.fin
 
 describe('score', () => {
   it('1 repeat: strict null, strictScore null, summary says n/a', () => {
-    const s = score([rec('a', 'clean', 1, [])], [], [man('a')], flt);
+    const s = score([rec('a', 'clean', 1, []), rec('a', 'buggy', 1, [])], [], [man('a')], flt);
     expect(pick(s, 'a', 'clean').strict).toBeNull();
     expect(s.strictScore).toBeNull();
     expect(renderSummary(s)).toContain('strict: n/a (needs 3 repeats)');
   });
   it('3 repeats all correct: strict true', () => {
-    const rs = [1, 2, 3].map((n) => rec('a', 'clean', n, []));
-    const s = score(rs, [], [man('a')], flt);
+    const rs = [1, 2, 3].flatMap((n) => [rec('a', 'clean', n, []), rec('a', 'buggy', n, [F('F1')])]);
+    const s = score(rs, [1, 2, 3].map((n) => J(`a|buggy|${n}`, 'F1', true)), [man('a')], flt);
     expect(pick(s, 'a', 'clean').strict).toBe(true);
-    expect(s.strictScore).toBe(0.5);
+    expect(s.strictScore).toBe(1);
   });
   it('buggy with 2 of 3 correct: not strict, lenient', () => {
     const rs = [
@@ -60,7 +60,7 @@ describe('score', () => {
     const rs = [rec('a', 'clean', 1, [F('F1')], { valid: false }), rec('a', 'clean', 2, [])];
     const s = score(rs, [], [man('a')], flt);
     expect(pick(s, 'a', 'clean')).toMatchObject({ attempts: 1, lenient: true });
-    expect(s.costUsd).toBe(0.5);
+    expect(s.countedCostUsd).toBe(0.5);
   });
   it('judge error or missing judgement is pending, not a miss', () => {
     const rs = [rec('a', 'buggy', 1, [F('F1')]), rec('a', 'buggy', 2, [F('F1')])];
@@ -96,5 +96,36 @@ describe('score', () => {
   it('renderSummary labels the bench oracle column', () => {
     const s = score([rec('a', 'clean', 1, [])], [], [man('a')], flt);
     expect(renderSummary(s)).toContain('their oracle, last entry only');
+  });
+  it('last model judgement wins; human still wins over a later model one', () => {
+    const rs = [rec('a', 'buggy', 1, [F('F1')])];
+    const k = 'a|buggy|1';
+    expect(pick(score(rs, [J(k, 'F1', 'error'), J(k, 'F1', true)], [man('a')], flt), 'a', 'buggy').correct).toBe(1);
+    expect(pick(score(rs, [J(k, 'F1', true), J(k, 'F1', 'error')], [man('a')], flt), 'a', 'buggy').pending).toBe(1);
+    expect(pick(score(rs, [J(k, 'F1', true, 'human'), J(k, 'F1', false)], [man('a')], flt), 'a', 'buggy').correct).toBe(1);
+  });
+  it('3 correct + 1 pending: strict null; 2 correct + 1 wrong + pending: false', () => {
+    const rs = [1, 2, 3, 4].map((n) => rec('a', 'buggy', n, [F('F1')]));
+    const ok = [1, 2, 3].map((n) => J(`a|buggy|${n}`, 'F1', true));
+    expect(pick(score(rs, ok, [man('a')], flt), 'a', 'buggy').strict).toBeNull();
+    const mixed = [J('a|buggy|1', 'F1', true), J('a|buggy|2', 'F1', true), J('a|buggy|3', 'F1', false), J('a|buggy|4', 'F1', 'error')];
+    expect(pick(score(rs, mixed, [man('a')], flt), 'a', 'buggy').strict).toBe(false);
+  });
+  it('cost: all attempts vs counted', () => {
+    const rs = [rec('a', 'clean', 1, [], { valid: false, spentUsd: 1 }), rec('a', 'clean', 2, [])];
+    const s = score(rs, [], [man('a')], flt);
+    expect([s.costUsd, s.countedCostUsd]).toEqual([1.5, 0.5]);
+    expect(renderSummary(s, 0.2)).toContain('Judge spend: $0.20');
+  });
+  it('empty half: scores null and the summary names the missing half', () => {
+    const rs = [1, 2, 3].map((n) => rec('a', 'clean', n, []));
+    const s = score(rs, [], [man('a')], flt);
+    expect([s.strictScore, s.lenientScore, s.missing]).toEqual([null, null, ['buggy']]);
+    expect(renderSummary(s)).toContain('no buggy versions');
+  });
+  it('summary tells pending judgements from too few repeats', () => {
+    const pend = score([rec('a', 'buggy', 1, [F('F1')]), rec('a', 'clean', 1, [])], [], [man('a')], flt);
+    expect(renderSummary(pend)).toMatch(/1 pending judgements, re-run judge/);
+    expect(renderSummary(score([rec('a', 'buggy', 1, []), rec('a', 'clean', 1, [])], [], [man('a')], flt))).toContain('needs 3 repeats');
   });
 });

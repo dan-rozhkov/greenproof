@@ -28,7 +28,25 @@ export type CaseScore = {
 export const STRICT_REPEATS = 3;
 
 /** strictScore is null unless every version has at least 3 decided attempts. */
-export type Score = { cases: CaseScore[]; strictScore: number | null; lenientScore: number; pending: number; costUsd: number };
+export type Score = {
+  cases: CaseScore[];
+  strictScore: number | null;
+  lenientScore: number | null;
+  pending: number;
+  /** Spend of all attempts in the filter, valid and invalid. */
+  costUsd: number;
+  /** Spend of the valid attempts only (the ones that can count). */
+  countedCostUsd: number;
+  /** Halves with no versions at all ('buggy' and/or 'clean/decoy'): the score is null then. */
+  missing: string[];
+};
+
+/** Pending attempts are never misses: false only with a decided wrong attempt among >= 3 decided. */
+function strictOf(attempts: number, correct: number, pending: number): boolean | null {
+  if (attempts < STRICT_REPEATS) return null;
+  if (correct < attempts) return false;
+  return pending === 0 ? true : null;
+}
 
 export type ScoreFilter = { level: Level; mode: Mode; model: string; split?: 'dev' | 'heldout' };
 
@@ -53,18 +71,22 @@ function verdict(r: AttemptRecord, byKey: Map<string, Judgement>): Verdict {
 export function score(records: AttemptRecord[], judgements: Judgement[], manifest: ManifestCase[], filter: ScoreFilter): Score {
   const split = new Map(manifest.map((m) => [m.id, m.split]));
   const byKey = new Map<string, Judgement>();
-  // A human entry wins over the model one for the same finding.
+  // Append-only journal: the last model entry wins ('error' first, real answer later); a human entry always wins.
   for (const j of judgements) {
     const k = `${j.attemptKey}\u0000${j.findingId}\u0000${j.target}`;
-    if (!byKey.has(k) || j.source === 'human') byKey.set(k, j);
+    if (byKey.get(k)?.source === 'human' && j.source !== 'human') continue;
+    byKey.set(k, j);
   }
   const groups = new Map<string, { caseId: string; variant: Variant; rs: AttemptRecord[] }>();
   let costUsd = 0;
+  let countedCostUsd = 0;
   for (const r of records) {
-    if (!r.valid || r.level !== filter.level || r.mode !== filter.mode || r.model !== filter.model) continue;
+    if (r.level !== filter.level || r.mode !== filter.mode || r.model !== filter.model) continue;
     const sp = split.get(r.caseId);
     if (!sp || (filter.split && sp !== filter.split)) continue;
     costUsd += r.spentUsd;
+    if (!r.valid) continue;
+    countedCostUsd += r.spentUsd;
     const k = `${r.caseId}|${r.variant}`;
     const g = groups.get(k) ?? { caseId: r.caseId, variant: r.variant, rs: [] };
     g.rs.push(r);
@@ -100,28 +122,44 @@ export function score(records: AttemptRecord[], judgements: Judgement[], manifes
       attempts,
       correct,
       pending: pend,
-      strict: attempts < STRICT_REPEATS ? null : pend === 0 && correct === attempts,
+      strict: strictOf(attempts, correct, pend),
       lenient: attempts > 0 && (buggy ? correct >= 1 : lenientOk),
       reached,
       decoyHits,
     });
   }
   cases.sort((a, b) => a.caseId.localeCompare(b.caseId) || ORDER.indexOf(a.variant) - ORDER.indexOf(b.variant));
-  const frac = (xs: CaseScore[], p: (c: CaseScore) => boolean) => (xs.length === 0 ? 0 : xs.filter(p).length / xs.length);
-  const strictKnown = cases.length > 0 && cases.every((c) => c.strict !== null);
+  const frac = (xs: CaseScore[], p: (c: CaseScore) => boolean): number | null => (xs.length === 0 ? null : xs.filter(p).length / xs.length);
   const bugs = cases.filter((c) => c.variant === 'buggy');
   const rest = cases.filter((c) => c.variant !== 'buggy');
+  const missing = [...(bugs.length === 0 ? ['buggy'] : []), ...(rest.length === 0 ? ['clean/decoy'] : [])];
+  const half = (f: (c: CaseScore) => boolean): number | null => {
+    const a = frac(bugs, f);
+    const b = frac(rest, f);
+    return a === null || b === null ? null : 0.5 * a + 0.5 * b;
+  };
+  const strictKnown = cases.every((c) => c.strict !== null);
   return {
     cases,
-    strictScore: strictKnown ? 0.5 * frac(bugs, (c) => c.strict === true) + 0.5 * frac(rest, (c) => c.strict === true) : null,
-    lenientScore: 0.5 * frac(bugs, (c) => c.lenient) + 0.5 * frac(rest, (c) => c.lenient),
+    strictScore: strictKnown ? half((c) => c.strict === true) : null,
+    lenientScore: half((c) => c.lenient),
     pending,
     costUsd,
+    countedCostUsd,
+    missing,
   };
 }
 
-export function renderSummary(s: Score): string {
+export function renderSummary(s: Score, judgeSpentUsd?: number): string {
   const mark = (b: boolean | null) => (b === null ? 'n/a' : b ? 'yes' : 'no');
+  const missingNote = s.missing.length > 0 ? ` (no ${s.missing.join(' and ')} versions)` : '';
+  const short = s.cases.filter((c) => c.attempts < STRICT_REPEATS).length;
+  let strictLine: string;
+  if (s.missing.length > 0) strictLine = `strict: n/a${missingNote}`;
+  else if (s.strictScore !== null) strictLine = `Strict score: ${s.strictScore.toFixed(3)}`;
+  else if (s.pending > 0) {
+    strictLine = `strict: n/a (${s.pending} pending judgements, re-run judge${short > 0 ? `; ${short} versions have fewer than 3 decided repeats` : ''})`;
+  } else strictLine = 'strict: n/a (needs 3 repeats)';
   const lines = [
     '| case | variant | correct/attempts | pending | strict | lenient | reached (their oracle, last entry only) | decoy hits |',
     '|---|---|---|---|---|---|---|---|',
@@ -129,10 +167,11 @@ export function renderSummary(s: Score): string {
       (c) => `| ${c.caseId} | ${c.variant} | ${c.correct}/${c.attempts} | ${c.pending} | ${mark(c.strict)} | ${mark(c.lenient)} | ${c.reached} | ${c.decoyHits} |`,
     ),
     '',
-    s.strictScore === null ? 'strict: n/a (needs 3 repeats)' : `Strict score: ${s.strictScore.toFixed(3)}`,
-    `Lenient score: ${s.lenientScore.toFixed(3)}`,
+    strictLine,
+    s.lenientScore === null ? `lenient: n/a${missingNote}` : `Lenient score: ${s.lenientScore.toFixed(3)}`,
     `Pending (no judge answer, not counted): ${s.pending}`,
-    `Cost: $${s.costUsd.toFixed(2)}`,
+    `Cost, all attempts: $${s.costUsd.toFixed(2)}; counted attempts: $${s.countedCostUsd.toFixed(2)}`,
+    ...(judgeSpentUsd !== undefined ? [`Judge spend: $${judgeSpentUsd.toFixed(2)}`] : []),
   ];
   return lines.join('\n');
 }

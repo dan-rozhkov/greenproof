@@ -34,6 +34,28 @@ describe('judgeFinding', () => {
 });
 
 describe('createJudgeModel', () => {
+  const env = { BENCH_JUDGE_MODEL: 'jm', BENCH_JUDGE_BASE_URL: 'https://x.test/v1', BENCH_JUDGE_API_KEY: 'k' };
+  it('passes explicit large budgets and low reasoning effort, not the client defaults', () => {
+    const create = vi.fn((_o: unknown) => ({}) as never);
+    createJudgeModel(env, create);
+    const o = create.mock.calls[0]![0] as any;
+    expect(o.budgetTokens).toBeGreaterThanOrEqual(10_000_000);
+    expect(o.budgetUsd).toBeGreaterThan(0);
+    expect(o.model.reasoning_effort).toBe('low');
+    expect(o.model.api_key_env).toBe('BENCH_JUDGE_API_KEY');
+  });
+  it('refuses cassette mode', () => {
+    expect(() => createJudgeModel({ ...env, GREENPROOF_MODEL_MODE: 'replay' }, vi.fn())).toThrow(/GREENPROOF_MODEL_MODE/);
+  });
+  it('maxTokens defaults to 4000 and BENCH_JUDGE_MAX_TOKENS overrides it', async () => {
+    const m = fake(() => ({ match: true, why: '' }));
+    await judgeFinding(m, bc, f('F1'), 'bug');
+    expect(m.generate.mock.calls[0]![0].maxTokens).toBe(4000);
+    vi.stubEnv('BENCH_JUDGE_MAX_TOKENS', '9000');
+    await judgeFinding(m, bc, f('F1'), 'bug');
+    vi.unstubAllEnvs();
+    expect(m.generate.mock.calls[1]![0].maxTokens).toBe(9000);
+  });
   it('names the missing variables', () => {
     expect(() => createJudgeModel({})).toThrow(/BENCH_JUDGE_MODEL, BENCH_JUDGE_BASE_URL, BENCH_JUDGE_API_KEY/);
   });
@@ -52,7 +74,7 @@ describe('judgeAll', () => {
       rec('d', 'decoy', [f('F1', 'confirmed')]),
       rec('c', 'clean', [f('F1')]),
     ];
-    const js = await judgeAll(rs, [bc], m, jp);
+    const { judgements: js } = await judgeAll(rs, [bc], m, jp);
     expect(js.map((j) => [j.attemptKey, j.target])).toEqual([['b', 'bug'], ['d', 'decoy']]);
     expect(m.generate).toHaveBeenCalledTimes(2);
   });
@@ -61,10 +83,10 @@ describe('judgeAll', () => {
     const rs = [rec('b', 'buggy', [f('F1')])];
     await judgeAll(rs, [bc], fake(() => ({ bad: 1 })), jp);
     const ok = fake(() => ({ match: true, why: 'y' }));
-    const second = await judgeAll(rs, [bc], ok, jp);
+    const second = (await judgeAll(rs, [bc], ok, jp)).judgements;
     expect(ok.generate).toHaveBeenCalledTimes(1);
     expect(second[0]!.match).toBe(true);
-    const third = await judgeAll(rs, [bc], ok, jp);
+    const third = (await judgeAll(rs, [bc], ok, jp)).judgements;
     expect(ok.generate).toHaveBeenCalledTimes(1);
     expect(third[0]!.match).toBe(true);
   });
@@ -72,9 +94,36 @@ describe('judgeAll', () => {
     const { dir, jp } = setup();
     writeFileSync(join(dir, 'overrides.jsonl'), `${JSON.stringify({ attemptKey: 'b', findingId: 'F1', target: 'bug', match: true, why: 'checked', source: 'human' })}\n`);
     const m = fake(() => ({ match: false, why: 'no' }));
-    const js = await judgeAll([rec('b', 'buggy', [f('F1')])], [bc], m, jp);
+    const js = (await judgeAll([rec('b', 'buggy', [f('F1')])], [bc], m, jp)).judgements;
     expect(js[0]).toMatchObject({ match: true, source: 'human' });
     expect(m.generate).not.toHaveBeenCalled();
     expect(() => readFileSync(jp)).toThrow();
+  });
+  it('dedupes duplicate keys: the model is called once per finding', async () => {
+    const { jp } = setup();
+    const m = fake(() => ({ match: true, why: 'y' }));
+    const r = rec('b', 'buggy', [f('F1')]);
+    await judgeAll([r, { ...r }], [bc], m, jp);
+    expect(m.generate).toHaveBeenCalledTimes(1);
+  });
+  it('reports the judge spend', async () => {
+    const { jp } = setup();
+    const m = fake(() => ({ match: true, why: 'y' }));
+    m.generate.mockImplementation(async () => {
+      (m as any).spentUsd += 0.25;
+      return { match: true, why: 'y' };
+    });
+    expect((await judgeAll([rec('b', 'buggy', [f('F1')])], [bc], m, jp)).spentUsd).toBeCloseTo(0.25);
+  });
+  it('skips invalid override lines with a warning', async () => {
+    const { dir, jp } = setup();
+    const bad = { attemptKey: 'b', findingId: 'F1', target: 'bug', match: 'yes', why: '', source: 'human' };
+    writeFileSync(join(dir, 'overrides.jsonl'), `${JSON.stringify(bad)}\nnot json\n`);
+    const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const m = fake(() => ({ match: false, why: 'no' }));
+    const js = (await judgeAll([rec('b', 'buggy', [f('F1')])], [bc], m, jp)).judgements;
+    expect(js[0]).toMatchObject({ match: false, source: 'model' });
+    expect(err.mock.calls.map((c) => String(c[0]))).toEqual([expect.stringContaining('overrides.jsonl:1'), expect.stringContaining('overrides.jsonl:2')]);
+    err.mockRestore();
   });
 });
