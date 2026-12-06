@@ -152,7 +152,9 @@ function createHandler(fixed) {
         return send(res, 200, 'text/html; charset=utf-8', DASHBOARD_PAGE);
       case 'GET /cart':
         if (!hasSession(req)) return send(res, 302, 'text/plain', 'Found', { location: '/login' });
-        return send(res, 200, 'text/html; charset=utf-8', page);
+        // no-store: «Назад» всегда перезагружает страницу, а не достаёт её из bfcache. Иначе баг 3 (счётчик
+        // из sessionStorage при back_forward) виден или нет в зависимости от того, взял ли Chromium страницу из кэша.
+        return send(res, 200, 'text/html; charset=utf-8', page, { 'cache-control': 'no-store' });
       case 'GET /api/cart': return json(res, 200, view());
       case 'POST /api/cart/items': {
         const { sku } = await readBody(req);
