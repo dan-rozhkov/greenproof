@@ -21,6 +21,8 @@ export interface WalkOptions {
   /** Окружение команды набора (cfg.env с разрешёнными секретами); для storage_state_command. */
   env?: Record<string, string>;
   insecureTls: boolean;
+  /** Локальный режим: storage_state_command видит окружение процесса. */
+  inheritEnv?: boolean;
   timeoutMs: number;
   egressProxy?: string;
 }
@@ -128,7 +130,7 @@ function pickSamples(samples: Sample[]): WalkResponse[] {
 
 /** Для `login.storage_state`: запускает `storage_state_command` (если есть) и возвращает путь к файлу; для формы — `undefined`. */
 export async function resolveStorageState(
-  o: Pick<WalkOptions, 'login' | 'dir' | 'baseUrl' | 'env' | 'timeoutMs' | 'secrets' | 'egressProxy'>,
+  o: Pick<WalkOptions, 'login' | 'dir' | 'baseUrl' | 'env' | 'timeoutMs' | 'secrets' | 'egressProxy' | 'inheritEnv'>,
 ): Promise<string | undefined> {
   if (!o.login || 'form' in o.login) return undefined;
   try {
@@ -141,6 +143,7 @@ export async function resolveStorageState(
         env: { ...o.env, ...proxyEnv, BASE_URL: o.baseUrl },
         timeoutMs: o.timeoutMs,
         secrets: o.secrets,
+        ...(o.inheritEnv ? { inheritEnv: true } : {}),
       });
       if (res.timedOut || res.exitCode !== 0) {
         throw new Error(`storage_state_command завершилась с кодом ${res.exitCode}${res.timedOut ? ' (таймаут)' : ''}\n${res.output}`);

@@ -20,3 +20,13 @@ describe('local', () => {
     expect(hostKey(new URL('https://example.com/a'))).toBe('example.com:443');
   });
 });
+
+describe('proxyAppOptions', () => {
+  it('auto — loopbackIsApp, список — appOrigins, пусто и undefined — без опций', async () => {
+    const { proxyAppOptions } = await import('../src/local.js');
+    expect(proxyAppOptions('auto')).toEqual({ loopbackIsApp: true });
+    expect(proxyAppOptions(['http://localhost:4000'])).toEqual({ appOrigins: ['http://localhost:4000'] });
+    expect(proxyAppOptions([])).toEqual({});
+    expect(proxyAppOptions(undefined)).toEqual({});
+  });
+});

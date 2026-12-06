@@ -12,6 +12,7 @@ export * from './report/model.js';
 export * from './pipeline/attribution.js';
 export * from './pipeline/run.js';
 export * from './pipeline/probe.js';
+export { maskedSecrets } from './runner/env.js';
 export { killAllActive, execCommand, type ExecResult } from './runner/exec.js';
 export * from './report/verdict.js';
 export * from './report/html.js';

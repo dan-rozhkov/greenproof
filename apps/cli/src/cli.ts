@@ -25,6 +25,7 @@ import {
   uniqueCorruptionIds,
   ConfigError,
   killAllActive,
+  maskedSecrets,
   runSensitivity,
   safeBaseUrl,
   writeReport,
@@ -509,9 +510,7 @@ program
       throw new UserError(`Стенд недоступен: ${safeBaseUrl(url)}. Укажите доступный base_url или запустите агента в CI (модель B)`);
     }
     const proxyPort = parsePort(process.env.GREENPROOF_PROXY_PORT);
-    const secrets = Object.entries(process.env)
-      .filter(([k, v]) => k.startsWith('GREENPROOF_SECRET_') && v)
-      .map(([, v]) => v as string);
+    const secrets = maskedSecrets();
 
     const startedAt = new Date();
     const ac = new AbortController();
@@ -560,6 +559,7 @@ program
         secrets,
         env: config.env,
         insecureTls: config.app.insecure_tls,
+        ...(config.run.inherit_env ? { inheritEnv: true } : {}),
         timeoutMs: 60_000,
         ...(egressProxy ? { egressProxy } : {}),
       }).catch((e: unknown) => {

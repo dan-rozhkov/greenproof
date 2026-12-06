@@ -18,3 +18,10 @@ export function isLoopbackUrl(url: string): boolean {
 export function hostKey(u: URL): string {
   return `${u.hostname.toLowerCase()}:${u.port || (u.protocol === 'https:' ? '443' : '80')}`;
 }
+
+/** Опции прокси для `app.origins`: список адресов приложения или `auto` (loopback — приложение). Хостед (`[]`) — пусто. */
+export function proxyAppOptions(origins: 'auto' | string[] | undefined): { appOrigins?: string[]; loopbackIsApp?: true } {
+  if (Array.isArray(origins) && origins.length > 0) return { appOrigins: origins };
+  if (origins === 'auto') return { loopbackIsApp: true };
+  return {};
+}

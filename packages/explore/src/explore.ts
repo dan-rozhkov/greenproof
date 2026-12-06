@@ -164,6 +164,8 @@ const playOpts = (c: Ctx, story: Story) => ({
   secrets: c.secrets,
   env: c.config.env,
   insecureTls: c.config.app.insecure_tls,
+  ...(c.config.run.inherit_env ? { inheritEnv: true } : {}),
+  appOrigins: c.config.app.origins,
   timeoutMs: c.stepTimeoutMs ?? 60_000,
   dir: c.dir,
   ...(c.egressProxy ? { egressProxy: c.egressProxy } : {}),
@@ -240,6 +242,7 @@ async function ensureWalk(o: ExploreRunOptions): Promise<WalkResult> {
       secrets: o.secrets,
       env: o.config.env,
       insecureTls: o.config.app.insecure_tls,
+      ...(o.config.run.inherit_env ? { inheritEnv: true } : {}),
       timeoutMs: o.stepTimeoutMs ?? 60_000,
       ...(o.egressProxy ? { egressProxy: o.egressProxy } : {}),
     })

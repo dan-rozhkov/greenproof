@@ -2,7 +2,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, type Browser, type Page } from 'playwright';
-import { execCommand, matchGlob, startProxy, type GreenproofProxy, type RequestLogEntry } from '@greenproof/engine';
+import { execCommand, matchGlob, proxyAppOptions, startProxy, type GreenproofProxy, type RequestLogEntry } from '@greenproof/engine';
 import type { ExploreConfig, ForbidRule } from './config.js';
 import { attachCollector, observe, type Observation, type Step } from './observe.js';
 import { maskSecretValues } from './redact.js';
@@ -21,6 +21,10 @@ export interface PlayOptions {
   secrets: string[];
   env?: Record<string, string>;
   insecureTls: boolean;
+  /** Локальный режим: клиентские команды (reset, storage_state_command) видят окружение процесса. */
+  inheritEnv?: boolean;
+  /** `app.origins` конфига: другие порты localhost считаются приложением, а не сторонним хостом. */
+  appOrigins?: 'auto' | string[];
   timeoutMs: number;
   egressProxy?: string;
   /** Каталог набора клиента: в нём выполняются `reset` и `storage_state_command`. */
@@ -83,7 +87,7 @@ export async function playStory(o: PlayOptions): Promise<PlayResult> {
   const origin = new URL(o.baseUrl).origin;
   const baseEnv = { ...o.env, BASE_URL: o.baseUrl };
   if (o.reset) {
-    const res = await execCommand(o.reset, { cwd: o.dir, env: baseEnv, timeoutMs: o.timeoutMs, secrets: o.secrets });
+    const res = await execCommand(o.reset, { cwd: o.dir, env: baseEnv, timeoutMs: o.timeoutMs, secrets: o.secrets, ...(o.inheritEnv ? { inheritEnv: true } : {}) });
     if (res.timedOut || res.exitCode !== 0) throw new ResetError(`reset завершился с кодом ${res.exitCode}${res.timedOut ? ' (таймаут)' : ''}\n${res.output}`);
   }
   let storageState: string | undefined;
@@ -98,6 +102,7 @@ export async function playStory(o: PlayOptions): Promise<PlayResult> {
       upstream: o.baseUrl,
       caDir: await caDir(),
       ...(o.insecureTls ? { insecureUpstream: true } : {}),
+      ...proxyAppOptions(o.appOrigins),
       ...(o.proxyPort !== undefined ? { port: o.proxyPort } : {}),
       ...(o.egressProxy ? { egressProxy: o.egressProxy } : {}),
     });
