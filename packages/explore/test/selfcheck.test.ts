@@ -197,8 +197,10 @@ describe('самопроверка оракула', () => {
       expect(checkStories(o, [one])[0]).toEqual({ violations: [] });
     }, 20_000);
 
-    it('решение о повторе: таймаут и процесс без ответа — да, исключение оракула — нет', () => {
-      expect(isRetryableFailure('check упал: Script execution timed out after 2000ms')).toBe(true);
+    it('решение о повторе пакета: убитый по лимиту и упавший процесс — да; ошибка запуска и исключение оракула — нет', () => {
+      expect(isRetryableFailure('процесс оракула превысил общий лимит времени')).toBe(true);
+      // таймаут vm одного вызова повторяет сам дочерний процесс в бюджете прогона, родителю он не виден
+      expect(isRetryableFailure('check упал: Script execution timed out after 2000ms')).toBe(false);
       expect(isRetryableFailure('процесс оракула завершился без ответа (код null)')).toBe(true);
       expect(isRetryableFailure('check упал: Cannot read properties of undefined')).toBe(false);
       expect(isRetryableFailure('процесс оракула не отработал: spawnSync node ETIMEDOUT')).toBe(false);
@@ -276,12 +278,56 @@ describe('самопроверка оракула', () => {
         check(s, obs) { return [{ law: 'L4', expected: 'count ' + obs.net[0].json.count, actual: 'const', facts: [], evidence: [] }]; } };`);
       const spy = vi.spyOn(oracleMod, 'checkStories');
       try {
-        const rows = selfCheck(o, [lawCount()], { steps: story.steps, observations: countObs });
+        const one: Law = { ...lawCount(), observes: [{ net: 'GET /api/cart', json: '$.count' }] }; // один источник
+        const rows = selfCheck(o, [one], { steps: story.steps, observations: countObs });
         expect(rows[0]).toMatchObject({ sighted: false, reason: 'no-consistent-detected' });
         expect(spy.mock.calls).toHaveLength(1); // только запись и полная порча
       } finally {
         spy.mockRestore();
       }
+    });
+
+    describe('закон с несколькими источниками и историей в модели оракула', () => {
+      // Модель помнит наблюдение предыдущего шага: на шаге 2 ожидание зависит от шага 1, а факт берётся с экрана.
+      // В записи нарушение на шаге 2 уже есть (оракул так устроен), полная порча сдвигает и ожидание (через историю),
+      // а порча только шага 2 оставляет ожидание прежним и меняет факт: оракул зрячий.
+      const historySrc = `export default {
+        initial(obs) { const c = obs.net[0].json.count; return { n: 0, prev: c, last: c }; },
+        apply(s, step, obs) { return { n: s.n + 1, prev: s.last, last: obs.net[0].json.count }; },
+        check(s, obs) {
+          if (s.n !== 2) return [];
+          const scr = /"Позиций": "(-?\\d+)"/.exec(obs.aria)[1];
+          return [{ law: 'L4', expected: 'prev ' + s.prev, actual: 'экран ' + scr, facts: [], evidence: [] }];
+        },
+      };`;
+      const two = (): Law => law({
+        id: 'L4',
+        text: 'счётчик позиций',
+        observes: [{ net: 'GET /api/cart', json: '$.count' }, { screen: { role: 'status', name: 'Позиций' } }],
+      });
+      const st = { steps: story.steps, observations: [cartObs([], 0), cartObs([apple], 90), cartObs([apple, pear], 240)] };
+
+      it('несколько источников: ожидание поплыло от порчи других шагов, но локальная порча шага даёт зрячесть', async () => {
+        const o = await compileOracle(historySrc);
+        const base = checkStory(o, st.steps, st.observations);
+        expect(base.violations.map((v) => v.step)).toEqual([2]);
+        const full = corruptions(two(), st.observations).find((c) => c.kind === 'consistent')!;
+        const fv = checkStory(o, st.steps, full.apply(st.observations)).violations;
+        expect(fv[0]!.expected).not.toBe(base.violations[0]!.expected);
+        expect(selfCheck(o, [two()], st)).toEqual([{ lawId: 'L4', sighted: true }]);
+      });
+
+      it('один источник: пропуск по «поплывшему» ожиданию сохраняется, локальные порчи не запускаются', async () => {
+        const o = await compileOracle(historySrc.replace('/"Позиций": "(-?\\d+)"/.exec(obs.aria)[1]', 'obs.net[0].json.count'));
+        const one: Law = { ...two(), observes: [{ net: 'GET /api/cart', json: '$.count' }] };
+        const spy = vi.spyOn(oracleMod, 'checkStories');
+        try {
+          expect(selfCheck(o, [one], st)).toEqual([{ lawId: 'L4', sighted: false, reason: 'no-consistent-detected' }]);
+          expect(spy.mock.calls).toHaveLength(1);
+        } finally {
+          spy.mockRestore();
+        }
+      });
     });
   });
 });

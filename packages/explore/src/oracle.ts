@@ -35,11 +35,19 @@ export interface CompiledOracle {
 
 /** Wall-clock таймаут vm на один вызов initial/apply/check (разбор аргументов в него не входит). */
 export const CALL_TIMEOUT_MS = 2000;
-/** Жёсткий предел на весь дочерний процесс (SIGKILL): страховка, если таймаут vm не сработал; растёт с числом прогонов в пакете. */
-export const hardTimeoutMs = (runs: number): number => Math.min(120_000, 15_000 + 500 * runs);
+/** Бюджет одного прогона (все вызовы и повтор вместе): исчерпан — прогон завершается ошибкой без повтора. */
+export const RUN_BUDGET_MS = 10_000;
+/** Сколько прогонов отдаётся одному дочернему процессу. */
+export const MAX_RUNS_PER_CHILD = 20;
+/** Жёсткий предел на дочерний процесс (SIGKILL): страховка, если таймауты vm не сработали; растёт с числом прогонов в пакете. */
+export const hardTimeoutMs = (runs: number): number => Math.min(300_000, 15_000 + 12_000 * runs);
 
-/** Сбой стоит повторить один раз: таймаут или процесс без ответа (под нагрузкой). Исключение из кода оракула — нет. */
-export const isRetryableFailure = (message: string): boolean => /Script execution timed out|завершился без ответа/.test(message);
+/**
+ * Сбой процесса, после которого оставшиеся прогоны стоит один раз повторить в свежем процессе: процесс упал без ответа
+ * или убит по общему пределу. Повтор отдельного вызова после таймаута vm делает сам дочерний процесс (в бюджете прогона);
+ * ошибку запуска и исключение кода оракула повторять не нужно.
+ */
+export const isRetryableFailure = (message: string): boolean => /завершился без ответа|превысил общий лимит/.test(message);
 
 const factSchema = z.union([
   z.object({ kind: z.literal('net'), method: z.string(), path: z.string(), json: z.string(), expected: z.unknown(), actual: z.unknown() }),
@@ -91,32 +99,89 @@ export class OracleError extends Error {
 const oneLine = (e: unknown): string => String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 300);
 
 /**
+ * Код, выполняемый в контексте vm ДО кода оракула. Каналы `__m`/`__s` объявлены заранее (var даёт неконфигурируемые
+ * свойства: оракул не сделает из них аксессор с сеттером, который выполнился бы на хосте вне таймаута). Нативные
+ * JSON.parse/stringify и состояние вызова спрятаны в замыкании: подмена глобальных значений оракулу ничего не даёт.
+ */
+const BOOT = String.raw`var exports = {}, __m, __s, __le, __prep, __call;
+(function () {
+  var JP = JSON.parse, JS = JSON.stringify, a, o;
+  __prep = function () { a = JP(__s); return true; };
+  __call = function () {
+    try {
+      if (!o) o = exports.default || exports.oracle;
+      var r = o[__m].apply(o, a);
+      return JS({ ok: r === undefined ? null : r });
+    } catch (e) {
+      var t; try { t = String((e && e.message) || e); } catch (_) { t = "ошибка"; }
+      return JS({ err: t.split("\n")[0].slice(0, 300) });
+    }
+  };
+})();`;
+
+/** Исходник оракула исполняется внутри try: брошенное при загрузке (в т.ч. Proxy) не покидает vm, наружу идёт только строка в `__le`. */
+const WRAP_HEAD = 'try {\n';
+const WRAP_TAIL = String.raw`
+} catch (__e) { try { __le = String((__e && __e.message) || __e).split("\n")[0].slice(0, 300) || "ошибка"; } catch (__x) { __le = "ошибка"; } }`;
+
+/**
  * Код дочернего процесса (`node --permission -e`). Файлы, сеть, дочерние процессы, воркеры и аддоны запрещены моделью
  * разрешений Node (ни одного `--allow-*`), окружение пустое. Модельный код живёт в контексте `vm` без объекта-песочницы
- * хоста (`DONT_CONTEXTIFY`): ни одного объекта хоста внутри, строки наружу — только JSON.
+ * хоста (`DONT_CONTEXTIFY`): ни одного объекта хоста внутри, наружу — только строки с JSON.
+ * Хост не исполняет код оракула вне таймаута vm: в контекст пишет только через Reflect.defineProperty (без сеттеров),
+ * от оракула принимает только строку, исключения читает лишь как примитивы или собственное data-свойство message.
+ * Протокол stdout: по одной JSON-строке, генерируемой только хостом: `{start:i}` перед прогоном и `{i, violations}`
+ * либо `{i, error}` сразу после (родитель сохраняет готовое, даже если процесс убит).
  */
 const CHILD_SOURCE = String.raw`(() => {
 const vm = require('node:vm');
 const fs = require('node:fs');
-const T = ${CALL_TIMEOUT_MS};
-const done = (o) => { process.stdout.write(JSON.stringify(o), () => process.exit(0)); };
-const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const types = require('node:util').types;
+const T = ${CALL_TIMEOUT_MS}, RUN_MS = ${RUN_BUDGET_MS};
+const BOOT = ${JSON.stringify(BOOT)}, WRAP_HEAD = ${JSON.stringify(WRAP_HEAD)}, WRAP_TAIL = ${JSON.stringify(WRAP_TAIL)};
+const HJP = JSON.parse, HJS = JSON.stringify, defProp = Reflect.defineProperty, gopd = Object.getOwnPropertyDescriptor;
+const emit = (o) => {
+  const b = Buffer.from(HJS(o) + '\n');
+  let off = 0;
+  while (off < b.length) { try { off += fs.writeSync(1, b, off); } catch (e) { if (e.code !== 'EAGAIN') throw e; } }
+};
+const input = HJP(fs.readFileSync(0, 'utf8'));
 // permission model не ограничивает сигналы: убираем способы послать их родителю
 process.kill = undefined; process._kill = undefined; process.binding = undefined; process.dlopen = undefined;
-const msg = (e) => String((e && e.message) || e).split('\n')[0].slice(0, 300);
+// Исключение пришло из кода оракула: Proxy и геттеры исполнили бы его на хосте без таймаута, поэтому читаем только примитивы и собственные data-свойства.
+const own = (e, k) => {
+  if (e === null || typeof e !== 'object' || types.isProxy(e)) return undefined;
+  try { const d = gopd(e, k); return d && 'value' in d ? d.value : undefined; } catch (_) { return undefined; }
+};
+const msg = (e) => {
+  let t;
+  if (typeof e === 'string') t = e;
+  else if (typeof e === 'number' || typeof e === 'boolean') t = String(e);
+  else { const m = own(e, 'message'); t = typeof m === 'string' ? m : 'ошибка оракула'; }
+  return t.split('\n')[0].slice(0, 300);
+};
+// Всё, что хост запускает в vm, обёрнуто в try: исключение (в т.ч. Proxy) не должно пересекать границу, иначе Node
+// трогает его свойства вне таймаута. Бросок превращается в undefined; таймаут vm try не перехватывает и приходит как ошибка хоста.
+const guard = (expr) => '(function(){try{return ' + expr + '}catch(_){return undefined}})()';
+const isTimeout = (e) => own(e, 'code') === 'ERR_SCRIPT_EXECUTION_TIMEOUT';
+// Дедлайн текущего прогона; таймаут vm = min(лимит вызова, остаток бюджета).
+let deadline = 0;
+const tmo = (cap) => {
+  const left = deadline - Date.now();
+  if (left <= 0) throw new Error('бюджет времени прогона исчерпан');
+  return Math.min(cap, left);
+};
 // Свежий контекст на каждый прогон: состояние модуля оракула не перетекает между прогонами пакета.
-// До кода оракула сохраняем нативные JSON.parse/stringify: разбор аргументов идёт вне таймаута, но не подменяем его модельным кодом.
 const load = () => {
-  const ctx = vm.createContext(vm.constants.DONT_CONTEXTIFY, { codeGeneration: { strings: false, wasm: false } });
-  const run = (code, timeout) => vm.runInContext(code, ctx, { timeout: timeout || T });
-  try {
-    run('var exports = {}; var __JP = JSON.parse, __JS = JSON.stringify;');
-    new vm.Script(input.script, { filename: 'oracle.ts', importModuleDynamically: undefined }).runInContext(ctx, { timeout: T });
-  } catch (e) { return { phase: 'load', error: msg(e) }; }
+  const ctx = vm.createContext(vm.constants.DONT_CONTEXTIFY, { codeGeneration: { strings: false, wasm: false }, microtaskMode: 'afterEvaluate' });
+  const run = (code, timeout) => vm.runInContext(code, ctx, { timeout });
   let shape;
   try {
-    shape = run('(function(){var o = exports.default || exports.oracle; return !!o && typeof o.initial === "function" && typeof o.apply === "function" && typeof o.check === "function";})()');
-    run('var __o = exports.default || exports.oracle, __m, __s, __a; var __call = function () { try { var r = __o[__m].apply(__o, __a); return __JS({ ok: r === undefined ? null : r }); } catch (e) { var t; try { t = String((e && e.message) || e); } catch (_) { t = "ошибка"; } return __JS({ err: t.split("\\n")[0].slice(0, 300) }); } };');
+    run(BOOT, T);
+    new vm.Script(WRAP_HEAD + input.script + WRAP_TAIL, { filename: 'oracle.ts', importModuleDynamically: undefined }).runInContext(ctx, { timeout: tmo(T) });
+    const le = run('typeof __le === "string" ? __le : undefined', T);
+    if (typeof le === 'string') return { phase: 'load', error: le.slice(0, 300) };
+    shape = run(guard('(function(){var o = exports.default || exports.oracle; return !!o && typeof o.initial === "function" && typeof o.apply === "function" && typeof o.check === "function";})()'), tmo(T));
   } catch (e) { return { phase: 'load', error: msg(e) }; }
   if (shape !== true) return { phase: 'shape' };
   return { phase: 'ok', ctx, run };
@@ -124,12 +189,20 @@ const load = () => {
 const call = (L, m, args) => {
   let out;
   try {
-    L.ctx.__m = m; L.ctx.__s = JSON.stringify(args);
-    L.run('__a = __JP(__s);', 10000); // без таймаута вызова
-    out = L.run('__call()'); // таймаут только на выполнение кода оракула
-  } catch (e) { const x = new Error(m + ' упал: ' + msg(e)); x.retry = true; throw x; }
+    if (!defProp(L.ctx, '__m', { value: m }) || !defProp(L.ctx, '__s', { value: HJS(args) })) throw new Error('канал вызова заблокирован оракулом');
+    if (L.run(guard('__prep()'), tmo(5000)) !== true) throw new Error('разбор аргументов не удался'); // вне таймаута вызова, но в бюджете прогона
+    out = L.run(guard('__call()'), tmo(T)); // таймаут только на выполнение кода оракула
+  } catch (e) {
+    const timeout = isTimeout(e);
+    const x = new Error(m + ' упал: ' + (timeout && deadline - Date.now() <= 0 ? 'бюджет времени прогона исчерпан' : msg(e)));
+    x.retry = timeout;
+    throw x;
+  }
+  if (typeof out !== 'string') throw new Error(m + ' вернул не строку');
+  if (out.length > 16000000) throw new Error(m + ' вернул слишком большой ответ');
   let r;
-  try { r = JSON.parse(String(out)); } catch (e) { throw new Error(m + ' вернул значение, не совместимое с JSON'); }
+  try { r = HJP(out); } catch (e) { throw new Error(m + ' вернул значение, не совместимое с JSON'); }
+  if (r === null || typeof r !== 'object') throw new Error(m + ' вернул значение, не совместимое с JSON');
   if (r.err !== undefined) throw new Error(m + ' упал: ' + r.err);
   return r.ok;
 };
@@ -150,27 +223,38 @@ const story = (steps, observations) => {
   return violations;
 };
 if (input.mode === 'probe') {
+  deadline = Date.now() + RUN_MS;
   const L = load();
-  done(L.phase === 'ok' ? { phase: 'ok' } : L);
-  return;
+  emit(L.phase === 'ok' ? { phase: 'ok' } : { phase: L.phase, error: L.error });
+  process.exit(0);
 }
-const results = input.runs.map((r) => {
+input.runs.forEach((r, i) => {
+  emit({ start: i });
+  deadline = Date.now() + RUN_MS;
+  let res;
   for (let attempt = 0; ; attempt++) {
-    try { return { violations: story(r.steps, r.observations) }; }
-    catch (e) { if (e.retry && attempt === 0) continue; return { error: msg(e) }; }
+    try { res = { violations: story(r.steps, r.observations) }; break; }
+    catch (e) {
+      // повтор один раз и только после таймаута vm, пока бюджет прогона не исчерпан
+      if (e.retry && attempt === 0 && deadline - Date.now() > 0) continue;
+      res = { error: msg(e) }; break;
+    }
   }
+  emit({ i, ...res });
 });
-done({ phase: 'ok', results });
+process.exit(0);
 })();`;
 
-interface ChildReply {
-  phase: 'load' | 'shape' | 'ok';
-  error?: string;
-  results?: ({ violations: { v: unknown; step: number }[] } | { error: string })[];
+type RunReply = { violations: { v: unknown; step: number }[] } | { error: string };
+interface ChildOut {
+  /** Разобранные строки stdout (оборванная последняя и мусор пропускаются). */
+  lines: Record<string, unknown>[];
+  /** Почему процесс не завершился штатно (если не завершился). */
+  failure?: string;
 }
 
 /** Один запуск изолированного дочернего процесса: пустое окружение, временный cwd, жёсткий таймаут с убийством. */
-function runChild(input: unknown, timeoutMs: number): ChildReply {
+function runChild(input: unknown, timeoutMs: number): ChildOut {
   const cwd = mkdtempSync(join(tmpdir(), 'greenproof-oracle-run-'));
   try {
     const r = spawnSync(process.execPath, ['--permission', '--disallow-code-generation-from-strings', '-e', CHILD_SOURCE], {
@@ -183,12 +267,20 @@ function runChild(input: unknown, timeoutMs: number): ChildReply {
       encoding: 'utf8',
       stdio: ['pipe', 'pipe', 'ignore'],
     });
-    if (r.error) throw new Error(`процесс оракула не отработал: ${oneLine(r.error)}`);
-    try {
-      return JSON.parse(r.stdout) as ChildReply;
-    } catch {
-      throw new Error(`процесс оракула завершился без ответа (код ${r.status ?? r.signal})`);
+    const lines: Record<string, unknown>[] = [];
+    for (const line of (r.stdout ?? '').split('\n')) {
+      if (!line) continue;
+      try {
+        const o: unknown = JSON.parse(line);
+        if (o !== null && typeof o === 'object' && !Array.isArray(o)) lines.push(o as Record<string, unknown>);
+      } catch {
+        // оборванная при убийстве строка
+      }
     }
+    let failure: string | undefined;
+    if (r.error) failure = (r.error as NodeJS.ErrnoException).code === 'ETIMEDOUT' ? 'процесс оракула превысил общий лимит времени' : `процесс оракула не отработал: ${oneLine(r.error)}`;
+    else if (r.status !== 0) failure = `процесс оракула завершился без ответа (код ${r.status ?? r.signal})`;
+    return { lines, failure };
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -210,14 +302,11 @@ export async function compileOracle(source: string): Promise<CompiledOracle> {
   } catch (e) {
     throw new OracleError(`Оракул не компилируется: ${oneLine(e)}`, { cause: e });
   }
-  let reply: ChildReply;
-  try {
-    reply = runChild({ mode: 'probe', script }, hardTimeoutMs(1));
-  } catch (e) {
-    throw new OracleError(`Оракул не загрузился: ${oneLine(e)}`, { cause: e });
-  }
+  const probe = runChild({ mode: 'probe', script }, hardTimeoutMs(1));
+  const reply = probe.lines[0] as { phase?: string; error?: string } | undefined;
+  if (!reply) throw new OracleError(`Оракул не загрузился: ${probe.failure ?? 'процесс не дал ответа'}`);
   if (reply.phase === 'load') {
-    const msg = reply.error ?? '';
+    const msg = String(reply.error ?? '');
     throw new OracleError(/SyntaxError|Unexpected|Invalid|missing/i.test(msg) ? `Оракул не компилируется: ${msg}` : `Оракул упал при загрузке: ${msg}`);
   }
   if (reply.phase !== 'ok') throw new OracleError('Оракул должен экспортировать объект с методами initial, apply, check (export default или export const oracle)');
@@ -226,31 +315,54 @@ export async function compileOracle(source: string): Promise<CompiledOracle> {
 
 export type CheckResult = { violations: (Violation & { step: number })[]; error?: string };
 
-/**
- * Прогоняет оракул по пакету историй в ОДНОМ дочернем процессе (тот же песок: --permission без грантов, пустое окружение,
- * временный cwd, vm без объектов хоста, SIGKILL по общему пределу). Каждая история — свежий контекст vm и свой результат:
- * сбой одной (исключение, таймаут, неверный ответ) даёт `error` только ей. Сбой по таймауту повторяется один раз;
- * если процесс не дал ответа, повторяется весь пакет один раз.
- */
-export function checkStories(oracle: CompiledOracle, runs: { steps: Step[]; observations: Observation[] }[]): CheckResult[] {
-  if (runs.length === 0) return [];
-  const fail = (e: unknown): CheckResult[] => runs.map(() => ({ violations: [], error: oneLine(e) }));
-  let reply: ChildReply;
-  try {
-    const input = { mode: 'story', script: oracle.script, runs };
-    try {
-      reply = runChild(input, hardTimeoutMs(runs.length));
-    } catch (e) {
-      if (!isRetryableFailure(oneLine(e))) throw e;
-      reply = runChild(input, hardTimeoutMs(runs.length));
+/** Одна порция прогонов (≤ MAX_RUNS_PER_CHILD): построчные результаты; убитый или упавший процесс не теряет готовое. */
+function runChunk(script: string, runs: { steps: Step[]; observations: Observation[] }[], timeoutFor: (n: number) => number): RunReply[] {
+  const results: (RunReply | undefined)[] = new Array(runs.length).fill(undefined);
+  let pending = runs.map((_, i) => i);
+  let why = '';
+  for (let attempt = 0; attempt < 2 && pending.length > 0; attempt++) {
+    const sub = pending;
+    const { lines, failure } = runChild({ mode: 'story', script, runs: sub.map((i) => runs[i]) }, timeoutFor(sub.length));
+    let started: number | undefined;
+    for (const l of lines) {
+      if (typeof l.start === 'number') started = l.start;
+      else if (typeof l.i === 'number' && Number.isInteger(l.i) && l.i >= 0 && l.i < sub.length && results[sub[l.i]!] === undefined) {
+        results[sub[l.i]!] = Array.isArray(l.violations) ? { violations: l.violations as { v: unknown; step: number }[] } : { error: String(l.error ?? 'процесс оракула вернул неверную строку') };
+      }
     }
-    if (reply.phase !== 'ok') throw new Error(reply.error ?? 'оракул не загрузился');
-    if (!reply.results || reply.results.length !== runs.length) throw new Error('процесс оракула вернул неполный ответ');
-  } catch (e) {
-    return fail(e);
+    pending = sub.filter((i) => results[i] === undefined);
+    if (pending.length === 0) break;
+    why = failure ?? 'процесс оракула завершился без ответа';
+    // Прогон, который шёл в момент сбоя, считается виновником: повторно его не запускаем.
+    const inProgress = started === undefined ? undefined : sub[started];
+    if (inProgress !== undefined && results[inProgress] === undefined) {
+      results[inProgress] = { error: `прогон не завершён: ${why}` };
+      pending = pending.filter((i) => i !== inProgress);
+    }
+    if (!isRetryableFailure(why)) break;
   }
-  return reply.results.map((r): CheckResult => {
-    if ('error' in r) return { violations: [], error: r.error };
+  return results.map((r) => r ?? { error: why || 'процесс оракула завершился без ответа' });
+}
+
+/**
+ * Прогоняет оракул по пакету историй (тот же песок: --permission без грантов, пустое окружение, временный cwd, vm без
+ * объектов хоста). Пакет режется на порции ≤ MAX_RUNS_PER_CHILD по процессу. Каждая история — свежий контекст vm, свой
+ * бюджет RUN_BUDGET_MS и своя строка результата в stdout: сбой одной (исключение, таймаут, неверный ответ, исчерпанный бюджет)
+ * даёт `error` только ей. Если процесс убит по общему пределу или упал, готовые результаты сохраняются, прогон, шедший в
+ * этот момент, получает ошибку, остальные один раз повторяются в свежем процессе.
+ */
+export function checkStories(
+  oracle: CompiledOracle,
+  runs: { steps: Step[]; observations: Observation[] }[],
+  opts: { hardTimeoutMs?: (runs: number) => number } = {},
+): CheckResult[] {
+  if (runs.length === 0) return [];
+  const replies: RunReply[] = [];
+  for (let at = 0; at < runs.length; at += MAX_RUNS_PER_CHILD) {
+    replies.push(...runChunk(oracle.script, runs.slice(at, at + MAX_RUNS_PER_CHILD), opts.hardTimeoutMs ?? hardTimeoutMs));
+  }
+  return replies.map((r): CheckResult => {
+    if ('error' in r) return { violations: [], error: oneLine(r.error) };
     try {
       const out: (Violation & { step: number })[] = [];
       for (const { v, step } of r.violations) {
