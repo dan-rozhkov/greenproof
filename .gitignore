@@ -8,3 +8,4 @@ test-results/
 fixtures/suite-playwright/greenproof/
 .greenproof/
 fixtures/.tmp-*/
+dist-local/
