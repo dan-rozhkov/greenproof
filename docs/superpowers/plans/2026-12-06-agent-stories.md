@@ -25,7 +25,7 @@
 
 - Новые runtime-зависимости только в `packages/explore`: `@sideform/browser-agent` (`github:dan-rozhkov/browser-agent#v0.4.12`), `ai` (^7.0.150), `@ai-sdk/openai-compatible`. Других нет.
 - Тексты для человека и комментарии — по-русски.
-- Мало памяти: гонять только нужные тестовые файлы, полный `npx vitest run --project unit packages/explore` (~25 мин) — один раз перед финальным коммитом. Без параллельных агентов и прогонов.
+- Мало памяти: браузерные тесты называются `*.e2e.test.ts` (их гоняет только CI, PR #9; локальный `npm run test:fast` их исключает). Локально — `test:fast`-часть и тест правимого файла; полный набор — в CI на PR, мерж после зелёного CI. Без параллельных агентов и прогонов.
 - Старые кассетные тесты не переписываются: хелперы тестов ставят `explore.stories: 'model'`.
 - Секреты (`secrets`, пароль входа) не попадают ни в файлы историй, ни в запросы модели агента.
 
@@ -63,7 +63,7 @@
 
 **Files:**
 - Modify: `packages/explore/src/observe.ts` (тип `Step`), `packages/explore/src/player.ts:190-225`, `packages/explore/src/oracle-report.ts:22` (схема шага), схема файла истории в `explore.ts` (`loadStories`)
-- Create: `packages/explore/test/player-locators.test.ts`, `packages/explore/test/fixtures/locators.html`
+- Create: `packages/explore/test/player-locators.e2e.test.ts`, `packages/explore/test/fixtures/locators.html`
 
 **Interfaces:**
 - Produces:
@@ -92,7 +92,7 @@
   - `testid`, `placeholder`, `attr` находят элемент;
   - старая история с `role/name` проигрывается как прежде;
   - файл истории с `locator`-шагом проходит `loadStories`, с неизвестным `kind` локатора — отказ.
-- [ ] **Step 3:** FAIL → реализация → PASS (`player-locators.test.ts`, `player*.test.ts`).
+- [ ] **Step 3:** FAIL → реализация → PASS (`player-locators.e2e.test.ts`, `player*.test.ts`).
 - [ ] **Step 4: Commit** `feat(explore): шаги с локаторами, select и press`.
 
 ### Task 3: Перевод repro-трассы в шаги
@@ -124,7 +124,7 @@
 ### Task 5: Запись цели агентом и встраивание в explore
 
 **Files:**
-- Create: `packages/explore/src/recorder.ts`, `packages/explore/test/recorder.test.ts`, `packages/explore/test/explore-agent.test.ts`
+- Create: `packages/explore/src/recorder.ts`, `packages/explore/test/recorder.e2e.test.ts`, `packages/explore/test/explore-agent.e2e.test.ts`
 - Modify: `packages/explore/src/explore.ts` (ветка историй и раунд 2), `packages/explore/src/config.ts` (`stories`), `packages/explore/test/explore-helpers.ts` (`stories: 'model'` по умолчанию в тестах), `docs/06-spec.md` и `docs/08-local.md` (абзац про режим историй)
 
 **Interfaces:**
@@ -134,9 +134,9 @@
   - `ExploreConfig['stories']: 'agent' | 'model'`, по умолчанию `'agent'`. `ExploreRunOptions.agentModel?: LanguageModel` (для тестов).
 - В `runExplore` при `agent`: вместо `proposeStories` — `proposeGoals` → для каждой цели по очереди `recordGoal` → история `{ laws: goal.laws, steps }` через существующий `adopt` → `playAll` как сейчас. Прогресс: `Цель G1: <goal>`, `История S3: записана (N шагов)` или `Цель G2 не записана: <причина>`. Раунд 2 — то же с `screens`. Базовые истории (без модели) остаются как есть.
 
-- [ ] **Step 1: Тест `recorder.test.ts`** на фикстуре Task 2 и скриптованной `MockLanguageModelV3` (как `examples/repro-export.ts` библиотеки): агент открывает диалог, выбирает вариант combobox, вводит «8.20», жмёт Save → `steps` содержат `select`/`click` по option и `click` Save; `playStory` по ним даёт в наблюдении созданную строку.
-- [ ] **Step 2: Тест `explore-agent.test.ts`** на демо-корзине из `explore-helpers` (`start([...bugs])`): `stories: 'agent'`, кассетная модель области (законы, оракул, цели — новые кассеты в `test/fixtures/cassette/oracle-cart-agent/`), скриптованная модель агента «добавь яблоко дважды и удали» → отчёт содержит находку по багу двойного добавления; `stories.total` равно числу записанных целей. Второй тест: модель агента с бюджетом, исчерпанным на второй цели → `partial: true`, `degraded` содержит `model-budget`, первая история сыграна (Review Focus 3).
-- [ ] **Step 3:** FAIL → реализация → PASS. Затем один полный `npx vitest run --project unit packages/explore` → PASS.
+- [ ] **Step 1: Тест `recorder.e2e.test.ts`** на фикстуре Task 2 и скриптованной `MockLanguageModelV3` (как `examples/repro-export.ts` библиотеки): агент открывает диалог, выбирает вариант combobox, вводит «8.20», жмёт Save → `steps` содержат `select`/`click` по option и `click` Save; `playStory` по ним даёт в наблюдении созданную строку.
+- [ ] **Step 2: Тест `explore-agent.e2e.test.ts`** на демо-корзине из `explore-helpers` (`start([...bugs])`): `stories: 'agent'`, кассетная модель области (законы, оракул, цели — новые кассеты в `test/fixtures/cassette/oracle-cart-agent/`), скриптованная модель агента «добавь яблоко дважды и удали» → отчёт содержит находку по багу двойного добавления; `stories.total` равно числу записанных целей. Второй тест: модель агента с бюджетом, исчерпанным на второй цели → `partial: true`, `degraded` содержит `model-budget`, первая история сыграна (Review Focus 3).
+- [ ] **Step 3:** FAIL → реализация → PASS. Затем `npm run test:fast` (если ещё нет в ветке — юнит-тесты explore без браузерных файлов) → PASS; полный набор — в CI на PR.
 - [ ] **Step 4: Commit** `feat(explore): истории записывает пошаговый агент (explore.stories: agent)`, PR, code-review, мерж после ревью.
 
 ### Task 6: Проверка на e2e-bench (вручную)
