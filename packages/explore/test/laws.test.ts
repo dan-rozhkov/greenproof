@@ -187,6 +187,13 @@ describe('relation laws', () => {
     expect(await roundtrip([l])).toEqual({ area: 'a', laws: [l] });
   });
 
+  it('relation: expect round-trips; empty shown and expect on a fact are rejected', async () => {
+    const l = rel('L1', 'draft', { expect: [{ value: '8.2', shown: '8:12' }] });
+    expect(await roundtrip([l])).toEqual({ area: 'a', laws: [l] });
+    await expect(roundtrip([rel('L1', 'draft', { expect: [{ value: '8.2', shown: '' }] })])).rejects.toThrow(/expect/);
+    await expect(roundtrip([{ ...law('L1', 'draft'), expect: [{ value: '1', shown: '2' }] }])).rejects.toThrow(/expect/);
+  });
+
   it('relation: evidence is saved and read; an empty evidence is an error', async () => {
     const l = rel('L1', 'draft', { source: 'docs/hours.md', evidence: 'Hours are shown as h:mm.' });
     expect(await roundtrip([l])).toEqual({ area: 'a', laws: [l] });

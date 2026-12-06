@@ -23,6 +23,8 @@ export interface Law {
   output?: string;
   probes?: Probe[];
   examples?: string[];
+  /** Expected output per input value (relations): the text that must be visible after saving. */
+  expect?: { value: string; shown: string }[];
   /** Verbatim quote from `source` that states the rule (relations). */
   evidence?: string;
   stories?: string[];
@@ -69,6 +71,7 @@ const law = z
     output: z.string().optional(),
     probes: z.array(probe).optional(),
     examples: z.array(str).optional(),
+    expect: z.array(z.object({ value: str, shown: str }).strict()).optional(),
     evidence: z.string().min(1).optional(),
     stories: z.array(str).optional(),
     conflicts: z.array(str).optional(),
@@ -92,6 +95,7 @@ const lawsFile = z
         if (!l.rule?.trim()) bad(['rule'], 'у закона relation обязателен непустой rule');
         if (!l.output?.trim()) bad(['output'], 'у закона relation обязателен непустой output');
       }
+      if (l.kind !== 'relation' && l.expect) bad(['expect'], 'expect допустим только у закона relation');
       l.endpoints.forEach((e, j) => {
         if (!NET_RE.test(e)) bad(['endpoints', j], 'должно быть вида "METHOD /path" (без ? и #)');
       });

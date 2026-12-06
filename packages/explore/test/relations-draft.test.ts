@@ -29,18 +29,28 @@ function rec(id: string, value: string, withSave = true, agent?: string, locator
   };
 }
 
-const rel = (o: Record<string, unknown> = {}) => ({
-  text: 'Введённое время показывается как ч:мм',
-  input: { story: 'S1', step: 1 },
-  rule: 'десятичные часы в ч:мм',
-  output: 'столбец времени в списке',
-  probes: [{ same: ['3.40', '3:24'] }, { values: ['0', '0.1'] }],
-  examples: ['2.5 → 2:30'],
-  source: 'docs/hours.md',
-  evidence: 'Hours are entered as decimal hours (2.5) or as h:mm.',
-  conflicts: [],
-  ...o,
-});
+// Fake expected outputs: every probe value (one `shown` per `same` group) plus the story value 3.4.
+const expectFor = (probes: { same?: string[]; values?: string[] }[]) => [
+  { value: '3.4', shown: '3:24' },
+  ...probes.flatMap((p, i) => [...(p.same ?? []).map((v) => ({ value: v, shown: `g${i}` })), ...(p.values ?? []).map((v) => ({ value: v, shown: `v${v}` }))]),
+].filter((e, i, all) => all.findIndex((x) => x.value === e.value) === i);
+
+const rel = (o: Record<string, unknown> = {}) => {
+  const probes = (o.probes as { same?: string[]; values?: string[] }[] | undefined) ?? [{ same: ['3.40', '3:24'] }, { values: ['0', '0.1'] }];
+  return {
+    text: 'Введённое время показывается как ч:мм',
+    input: { story: 'S1', step: 1 },
+    rule: 'десятичные часы в ч:мм',
+    output: 'столбец времени в списке',
+    probes,
+    examples: ['2.5 → 2:30'],
+    expect: expectFor(probes),
+    source: 'docs/hours.md',
+    evidence: 'Hours are entered as decimal hours (2.5) or as h:mm.',
+    conflicts: [],
+    ...o,
+  };
+};
 
 function run(relations: unknown[], played = [rec('S1', '3.4'), rec('S2', '3.4'), rec('S3', 'x', false)], laws: Law[] = [], capture?: { payload?: any; system?: string; purpose?: string; calls?: number }, context: AreaContext = ctx) {
   const model: ModelClient = {
@@ -55,6 +65,21 @@ function run(relations: unknown[], played = [rec('S1', '3.4'), rec('S2', '3.4'),
 }
 
 describe('draftRelations', () => {
+  it('expect: keeps probe and story values, drops others; mismatch and empty tables drop the relation', async () => {
+    const expect_ = [
+      { value: '1.5', shown: '1:30' }, { value: '1,5', shown: '1:30' }, { value: '8.2', shown: '8:12' },
+      { value: '8.20', shown: '8:12' }, { value: '99', shown: '99:00' },
+    ];
+    const probes = [{ same: ['1.5', '1,5'] }, { values: ['8.2'] }];
+    const played = [rec('S1', '8.20'), rec('S2', '8.20')];
+    const ok = await run([rel({ probes, expect: expect_ })], played);
+    expect(ok.drafts[0]!.expect).toEqual(expect_.slice(0, 4));
+    const bad = await run([rel({ probes, expect: [{ value: '1.5', shown: '1:30' }, { value: '1,5', shown: '1:50' }] })], played);
+    expect(bad.drafts).toHaveLength(0);
+    expect(bad.dropped[0]!.reason).toBe('expect-mismatch');
+    const none = await run([rel({ probes, expect: [{ value: '99', shown: '99:00' }] })], played);
+    expect(none.dropped[0]!.reason).toBe('no-expect');
+  });
   it('вход копируется из шага', async () => {
     const { drafts } = await run([rel()]);
     expect(drafts).toHaveLength(1);

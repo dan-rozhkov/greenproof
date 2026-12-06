@@ -52,6 +52,12 @@ export function inputFills(law: Law, rec: Rec): { fills: number[]; save: number 
   return { fills, save };
 }
 
+/** The text a relation law expects on screen after saving `value` (exact match on trimmed values), if its table has one. */
+export function expectedShown(law: Law, value: string): string | undefined {
+  const v = value.trim();
+  return law.expect?.find((e) => e.value.trim() === v)?.shown;
+}
+
 function withValue(steps: Step[], fills: number[], value: string): Step[] {
   const set = new Set(fills);
   return steps.map((s, i) => (set.has(i) && isInput(s) ? { ...s, value } : s));
@@ -97,6 +103,8 @@ export function probeStories(
       cands.push(...(p.same ?? []), ...(p.values ?? []));
     }
     let values = [...new Set(cands)].filter((v) => v !== original);
+    // with an expected-output table only values that have an entry are played
+    if (law.expect) values = values.filter((v) => expectedShown(law, v) !== undefined);
     if (base.kind === 'select') {
       const opts = selectOptions(recorded.observations[found.fills[0]! - 1]?.aria ?? '');
       values = values.filter((v) => opts.has(v));
