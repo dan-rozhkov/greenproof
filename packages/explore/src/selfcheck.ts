@@ -3,7 +3,7 @@ import type { Law, Observe } from './laws.js';
 import { parseObserveNet } from './laws.js';
 import { shifted } from './map.js';
 import type { CompiledOracle, Violation } from './oracle.js';
-import { checkStory } from './oracle.js';
+import { checkStories } from './oracle.js';
 import type { NetEntry, Observation, Step } from './observe.js';
 
 export interface Corruption {
@@ -155,28 +155,34 @@ export const MAX_LOCAL_CORRUPTIONS = 24;
 
 /**
  * Локальные согласованные порчи: порченый массив наблюдений, где испорчены не все шаги.
- * Сначала суффиксы (с шага k до конца, k = 1..n-1), затем одиночные шаги (k = 0..n-1).
- * Берём только шаги, где порча реально меняет наблюдение. Полностью испорченный массив считается один раз, затем склейка.
+ * Суффиксы (с шага k до конца) и одиночные шаги чередуются: суффикс k=1, одиночный k=0, суффикс k=2, одиночный k=1, ...,
+ * чтобы и на длинных записях доходить до одиночных шагов. Берём только шаги, где порча реально меняет наблюдение и которые
+ * оракул вообще выполнит (если передан `steps`: прогон обрывается на первом шаге i >= 1 без `steps[i]`).
+ * Порча, совпадающая с полной (по числу изменённых шагов), не нужна: полная проверяется отдельно.
  */
-export function localCorruptions(law: Law, recorded: Observation[]): Observation[][] {
+export function localCorruptions(law: Law, recorded: Observation[], steps?: Step[]): Observation[][] {
   const full = corruptions(law, recorded).find((c) => c.kind === 'consistent')?.apply(recorded);
   if (!full) return [];
   const n = recorded.length;
-  const changed = recorded.map((o, i) => JSON.stringify(o) !== JSON.stringify(full[i]));
+  let limit = n;
+  if (steps) for (let i = 1; i < n; i++) if (!steps[i]) { limit = i; break; }
+  const changed = recorded.map((o, i) => i < limit && JSON.stringify(o) !== JSON.stringify(full[i]));
+  const changedCount = changed.filter(Boolean).length;
   const out: Observation[][] = [];
   const seen = new Set<string>();
   const add = (idx: number[]): void => {
-    if (idx.length === 0 || idx.length === n) return;
+    if (idx.length === 0 || idx.length === changedCount) return;
     const key = idx.join(',');
     if (seen.has(key)) return;
     seen.add(key);
     const set = new Set(idx);
     out.push(recorded.map((o, i) => (set.has(i) ? full[i]! : o)));
   };
-  for (let k = 1; k < n; k++) {
-    if (changed[k]) add(Array.from({ length: n - k }, (_, j) => k + j).filter((i) => changed[i]));
+  for (let t = 0; t < n && out.length < MAX_LOCAL_CORRUPTIONS; t++) {
+    const k = t + 1;
+    if (k < n && changed[k]) add(Array.from({ length: n - k }, (_, j) => k + j).filter((i) => changed[i]));
+    if (out.length < MAX_LOCAL_CORRUPTIONS && changed[t]) add([t]);
   }
-  for (let k = 0; k < n; k++) if (changed[k]) add([k]);
   return out.slice(0, MAX_LOCAL_CORRUPTIONS);
 }
 
@@ -194,33 +200,69 @@ function isNew(v: Vio, baseline: Map<string, Vio[]>): boolean {
   return old.some((b) => b.expected === v.expected) && !old.some((b) => b.actual === v.actual);
 }
 
+/** Ожидание изменилось вслед за порчей: оракул пересчитал его из порченых данных (прямой признак тавтологии). */
+function expectedChanged(v: Vio, baseline: Map<string, Vio[]>): boolean {
+  const old = baseline.get(slot(v));
+  return old !== undefined && !old.some((b) => b.expected === v.expected);
+}
+
 /**
  * Закон зрячий, если оракул заметил хотя бы одну согласованную порчу (новое нарушение этого закона по сравнению с записью).
- * Законы без `observes` слепые по построению.
+ * Законы без `observes` слепые по построению. Все прогоны оракула идут пакетами в одном процессе: первый пакет — запись и
+ * полная порча каждого закона, второй — локальные порчи законов, которых полная не решила. Результат тот же, что у
+ * последовательной проверки в порядке: полная порча, затем локальные.
  */
 export function selfCheck(
   oracle: CompiledOracle,
   laws: Law[],
   story: { steps: Step[]; observations: Observation[] },
 ): SelfCheckRow[] {
-  const base = checkStory(oracle, story.steps, story.observations);
-  return laws.map((law): SelfCheckRow => {
-    if (law.observes.length === 0) return { lawId: law.id, sighted: false, reason: 'no-observes' };
-    if (base.error !== undefined) return { lawId: law.id, sighted: false, reason: 'oracle-error' };
-    const known = new Map<string, Vio[]>();
-    for (const v of base.violations.filter((x) => x.law === law.id)) known.set(slot(v), [...(known.get(slot(v)) ?? []), v]);
-    for (const c of corruptions(law, story.observations).filter((x) => x.kind === 'consistent')) {
-      const res = checkStory(oracle, story.steps, c.apply(story.observations));
-      if (res.error !== undefined) return { lawId: law.id, sighted: false, reason: 'oracle-error' };
-      if (res.violations.some((v) => v.law === law.id && isNew(v, known))) return { lawId: law.id, sighted: true };
-    }
+  const blind = (lawId: string, reason: BlindReason): SelfCheckRow => ({ lawId, sighted: false, reason });
+  const active = laws.filter((l) => l.observes.length > 0);
+  const fulls = new Map<string, Observation[]>();
+  for (const law of active) {
+    const c = corruptions(law, story.observations).find((x) => x.kind === 'consistent');
+    if (c) fulls.set(law.id, c.apply(story.observations));
+  }
+  const phase1 = [{ steps: story.steps, observations: story.observations }, ...[...fulls.values()].map((observations) => ({ steps: story.steps, observations }))];
+  const res1 = active.length > 0 ? checkStories(oracle, phase1) : [];
+  const base = res1[0];
+  const fullRes = new Map([...fulls.keys()].map((id, i) => [id, res1[i + 1]!]));
+
+  const verdict = new Map<string, SelfCheckRow>();
+  const known = new Map<string, Map<string, Vio[]>>();
+  const localRuns: { law: Law; runs: Observation[][] }[] = [];
+  for (const law of active) {
+    if (base!.error !== undefined) { verdict.set(law.id, blind(law.id, 'oracle-error')); continue; }
+    const k = new Map<string, Vio[]>();
+    for (const v of base!.violations.filter((x) => x.law === law.id)) k.set(slot(v), [...(k.get(slot(v)) ?? []), v]);
+    known.set(law.id, k);
+    const full = fullRes.get(law.id);
+    if (!full) { verdict.set(law.id, blind(law.id, 'no-consistent-detected')); continue; }
+    if (full.error !== undefined) { verdict.set(law.id, blind(law.id, 'oracle-error')); continue; }
+    const own = full.violations.filter((v) => v.law === law.id);
+    if (own.some((v) => isNew(v, k))) { verdict.set(law.id, { lawId: law.id, sighted: true }); continue; }
+    // Прямая тавтология (ожидание поплыло вслед за порчей): локальные порчи её не изменят.
+    if (own.some((v) => expectedChanged(v, k))) { verdict.set(law.id, blind(law.id, 'no-consistent-detected')); continue; }
     // Оракул, который после первого расхождения с наблюдением перестаёт доверять своей модели, полную порчу не заметит:
-    // пробуем порчу только части шагов (суффикс, затем одиночный шаг).
-    for (const obs of localCorruptions(law, story.observations)) {
-      const res = checkStory(oracle, story.steps, obs);
-      if (res.error !== undefined) return { lawId: law.id, sighted: false, reason: 'oracle-error' };
-      if (res.violations.some((v) => v.law === law.id && isNew(v, known))) return { lawId: law.id, sighted: true };
+    // пробуем порчу только части шагов (чередуем суффиксы и одиночные шаги).
+    const runs = localCorruptions(law, story.observations, story.steps);
+    if (runs.length === 0) verdict.set(law.id, blind(law.id, 'no-consistent-detected'));
+    else localRuns.push({ law, runs });
+  }
+
+  if (localRuns.length > 0) {
+    const res2 = checkStories(oracle, localRuns.flatMap((x) => x.runs.map((observations) => ({ steps: story.steps, observations }))));
+    let at = 0;
+    for (const { law, runs } of localRuns) {
+      const mine = res2.slice(at, at + runs.length);
+      at += runs.length;
+      const k = known.get(law.id)!;
+      // Сбой отдельной локальной попытки пропускаем; ошибка закона — только если не отработала ни одна.
+      const ok = mine.filter((r) => r.error === undefined);
+      if (ok.some((r) => r.violations.some((v) => v.law === law.id && isNew(v, k)))) verdict.set(law.id, { lawId: law.id, sighted: true });
+      else verdict.set(law.id, blind(law.id, ok.length === 0 ? 'oracle-error' : 'no-consistent-detected'));
     }
-    return { lawId: law.id, sighted: false, reason: 'no-consistent-detected' };
-  });
+  }
+  return laws.map((law) => (law.observes.length === 0 ? blind(law.id, 'no-observes') : verdict.get(law.id)!));
 }

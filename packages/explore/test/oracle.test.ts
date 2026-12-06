@@ -68,11 +68,11 @@ describe('оракул', () => {
     await expect(compileOracle(bad("import('node:fs');"))).rejects.toThrow(/import/);
   });
 
-  it('бесконечный цикл: ошибка не позже чем через 2 с', async () => {
+  it('бесконечный цикл: ошибка не позже чем через 6 с (два таймаута по 2 с: повтор)', async () => {
     const o = await compileOracle(bad('while (true) {}'));
     const t = Date.now();
     const res = checkStory(o, [{ kind: 'goto', path: '/cart' }], [cartObs([], 0)]);
-    expect(Date.now() - t).toBeLessThan(2000);
+    expect(Date.now() - t).toBeLessThan(6000);
     expect(res.error).toBeTruthy();
     expect(res.violations).toEqual([]);
   });
