@@ -23,10 +23,10 @@ import { ModelAuthError, ModelBudgetError, ModelConfigError, type ModelClient } 
 import type { NetEntry, Observation, Step } from './observe.js';
 import { ORACLE_STEP_FORMAT, OracleError, checkStory, compileOracle, oraclePath, type CompiledOracle, type Violation } from './oracle.js';
 import { OracleReportSchema, stepSchema, type OracleReport, type ReportFinding } from './oracle-report.js';
-import { playStory, type PlayResult, type Story } from './player.js';
+import { playStory, type PlayOptions, type PlayResult, type Story } from './player.js';
 import type { recordGoal } from './recorder.js';
 import { FINAL_SELF_CHECK_BUDGET_MS, selfCheck, type SelfCheckRow } from './selfcheck.js';
-import { checkSuite, type SuiteVerdict } from './suitecheck.js';
+import { checkSuite, type CheckSuiteOptions, type SuiteVerdict } from './suitecheck.js';
 import { walkArea, type WalkResult } from './walk.js';
 
 export interface ExploreRunOptions {
@@ -52,6 +52,10 @@ export interface ExploreRunOptions {
   /** Модель браузерного агента для `explore.stories: agent` (тесты); иначе строится из `explore.model` на общем бюджете. */
   agentModel?: LanguageModel;
   onProgress?: (line: string) => void;
+  /** Проигрыватель историй; по умолчанию браузерный `playStory`. Тесты оркестрации подменяют его записью, чтобы не поднимать браузер. */
+  play?: (o: PlayOptions) => Promise<PlayResult>;
+  /** Проверка набора по находке; по умолчанию `checkSuite` (запускает набор клиента). Подменяется в тестах. */
+  suite?: (o: CheckSuiteOptions) => Promise<SuiteVerdict>;
 }
 
 /** Целей в одном раунде не больше этого (и не больше остатка budget.stories). */
@@ -190,7 +194,7 @@ interface Played {
 /** Проигрывает историю и сверяет с оракулом; шаги после первого неисполненного оракулу не показываются (модель не знает, что они не прошли). */
 async function playAndCheck(c: Ctx, story: Story): Promise<Played> {
   if (c.signal?.aborted) throw new Error('aborted');
-  const play = await playStory(playOpts(c, story));
+  const play = await (c.play ?? playStory)(playOpts(c, story));
   const cut = play.skipped.length > 0 ? Math.min(...play.skipped.map((s) => s.index)) : story.steps.length;
   const res = checkStory(c.oracle, story.steps.slice(0, cut), play.observations.slice(0, cut));
   return {
@@ -323,7 +327,7 @@ async function confirm(c: Ctx, story: Story, f: Finding): Promise<boolean> {
 async function suiteFor(c: Ctx, f: Finding, i: number): Promise<SuiteVerdict> {
   const area = c.area;
   try {
-    return await checkSuite({
+    return await (c.suite ?? checkSuite)({
       dir: c.dir,
       config: c.config,
       area,
