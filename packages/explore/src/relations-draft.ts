@@ -36,7 +36,7 @@ export const RELATIONS_SYSTEM_PROMPT = `Ты помогаешь описать �
 - rule и examples выражают смысл, который задаёт источник, в точной арифметике, а не повторяют способ вычисления: без усечения, приведения к целому и ошибок плавающей точки, если источник прямо не требует округления. Пример: если тест задаёт "1.5" → 5400 секунд (десятичные часы), то 8.2 часа — это 8 ч 12 мин (29520 с), а 0.1 часа — 6 мин.
 - source — имя файла источника из sources (или hints). evidence — дословная цитата (одна или несколько строк, без изменений) из этого источника, где сказано правило; цитата проверяется по тексту источника, пересказ отбрасывается.
 - Если наблюдение после сохранения (after, agent.answer) противоречит источнику, это кандидат в баг, а не повод поменять правило: правило не подгоняется под наблюдение. Не записывай наблюдённое значение как норму.
-- probes — значения для проверки ввода: группы same (один смысл в разных форматах, которые перечисляет источник; каждый перечисленный формат хотя бы раз, например запятая и точка у дробей) и values — значения, которых источник не пробовал: дроби, не представимые точно в двоичном виде (0.1, 0.2, 1.15, 8.2, 3.4), границы округления, ноль. Не больше 8 значений на закон.
+- probes — значения для проверки ввода: группы same (один смысл в разных форматах, которые перечисляет источник; каждый перечисленный формат хотя бы раз, например запятая и точка у дробей) и values — значения, которых источник не пробовал: дроби, не представимые точно в двоичном виде (0.1, 0.2, 1.15, 8.2, 3.4), границы округления. Ноль и пустое значение не предлагай: у многих полей они значат «не задано» и меняют поведение формы, а не результат правила. Не больше 8 значений на закон.
 - expect — для каждого значения из probes и каждого значения, введённого в это поле в stories (fills), текст, который должен появиться на экране результата после сохранения (output), в том формате, в каком такие значения показаны в after; считай по rule точно, без усечения и ошибок плавающей точки. Значение, которое по источнику недопустимо, не включай.
 - examples — примеры для человека вида "2.5 → 2:30", не ожидания.
 - laws — уже известные законы (с id, видом и статусом): существующие отношения любого статуса (принятые, черновые, отклонённые) не предлагай повторно и не перефразируй; поле, по которому уже есть черновое отношение, пропусти. Законы-факты, которым отношение противоречит, перечисли своими id в conflicts (они не отключаются, а показываются как «под вопросом»).
@@ -101,6 +101,9 @@ function pickStories(all: { key: string; value: unknown }[]): unknown[] {
 }
 
 /** Keeps at most MAX_PROBES_PER_LAW values in group order; a `same` group cut below 2 values becomes `values`. */
+/** A zero in any common number or time notation: 0, -0, 0.00, 0,0, 0:00, 00:00:00. */
+export const isZero = (v: string): boolean => /^\s*[-+]?0+(?:[.,:]0+)*\s*$/.test(v);
+
 function limitProbes(probes: Probe[]): Probe[] {
   let left = MAX_PROBES_PER_LAW;
   const out: Probe[] = [];
@@ -111,6 +114,8 @@ function limitProbes(probes: Probe[]): Probe[] {
       if (r.length >= left) break;
       // The laws file schema rejects empty strings, so one blank value would fail the whole save.
       if (x.trim() === '' || used.has(x)) continue;
+      // Zero often means "not set" (e.g. a running timer instead of a 0:00 entry): the rule says nothing about it.
+      if (isZero(x)) continue;
       used.add(x);
       r.push(x);
     }
@@ -298,7 +303,7 @@ export async function draftRelations(
     }
     const expectTable = r.expect
       .map((e) => ({ value: e.value.trim(), shown: e.shown.trim() }))
-      .filter((e) => e.value !== '' && e.shown !== '' && allowed.has(e.value));
+      .filter((e) => e.value !== '' && e.shown !== '' && !isZero(e.value) && allowed.has(e.value));
     const shownOf = new Map(expectTable.map((e) => [e.value, e.shown]));
     const mismatch = r.probes.some((p) => new Set((p.same ?? []).flatMap((v) => shownOf.get(v.trim()) ?? [])).size > 1);
     if (mismatch) {

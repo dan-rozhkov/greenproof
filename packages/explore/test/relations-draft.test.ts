@@ -5,7 +5,7 @@ import type { AreaContext } from '../src/context.js';
 import type { Law } from '../src/laws.js';
 import type { ModelClient } from '../src/model.js';
 import type { Locator, Observation, Step } from '../src/observe.js';
-import { draftRelations, loadSpec, relationFields, RELATIONS_SYSTEM_PROMPT, type PlayedRec } from '../src/relations-draft.js';
+import { draftRelations, isZero, loadSpec, relationFields, RELATIONS_SYSTEM_PROMPT, type PlayedRec } from '../src/relations-draft.js';
 import { MAX_RELATIONS } from '../src/relation.js';
 
 const DOC = 'Hours are entered as decimal hours (2.5) or as h:mm.\nThey are shown in the list as h:mm.';
@@ -64,6 +64,13 @@ function run(relations: unknown[], played = [rec('S1', '3.4'), rec('S2', '3.4'),
   return draftRelations(context, laws, played, model, 'tasks', ['sekret']);
 }
 
+describe('isZero', () => {
+  it('matches zero in number and time notations only', () => {
+    expect(['0', '-0', '0.00', '0,0', '0:00', '00:00:00', ' 0 '].every(isZero)).toBe(true);
+    expect(['0.1', '10', '0:01', '1:00', '', 'zero'].some(isZero)).toBe(false);
+  });
+});
+
 describe('draftRelations', () => {
   it('expect: keeps probe and story values, drops others; mismatch and empty tables drop the relation', async () => {
     const expect_ = [
@@ -79,6 +86,12 @@ describe('draftRelations', () => {
     expect(bad.dropped[0]!.reason).toBe('expect-mismatch');
     const none = await run([rel({ probes, expect: [{ value: '99', shown: '99:00' }] })], played);
     expect(none.dropped[0]!.reason).toBe('no-expect');
+  });
+
+  it('drops zero probes: zero often means "not set", the rule says nothing about it', async () => {
+    const { drafts } = await run([rel({ probes: [{ same: ['0', '0:00'] }, { values: ['0.1', '0,00', '8.2'] }] })]);
+    expect(drafts[0]!.probes).toEqual([{ values: ['0.1', '8.2'] }]);
+    expect(drafts[0]!.expect?.some((e) => e.value === '0' || e.value === '0:00')).toBe(false);
   });
   it('вход копируется из шага', async () => {
     const { drafts } = await run([rel()]);
@@ -235,8 +248,8 @@ describe('draftRelations', () => {
     expect(cut.drafts[0]!.probes).toEqual([{ values: ['a', 'b', 'c', 'd', 'e', 'f', 'g'] }, { values: ['x'] }]);
   });
   it('probes: empty and blank values are dropped, so the laws file stays valid', async () => {
-    const { drafts } = await run([rel({ probes: [{ same: ['1', ''] }, { values: ['', '  ', '0'] }, { values: [''] }] })]);
-    expect(drafts[0]!.probes).toEqual([{ values: ['1'] }, { values: ['0'] }]);
+    const { drafts } = await run([rel({ probes: [{ same: ['1', ''] }, { values: ['', '  ', '7'] }, { values: [''] }] })]);
+    expect(drafts[0]!.probes).toEqual([{ values: ['1'] }, { values: ['7'] }]);
   });
   it('payload: не больше 12 историй, каждое поле представлено; только не-GET ответы; laws без черновых и отклонённых фактов', async () => {
     const mk = (id: string, label: string): PlayedRec => {

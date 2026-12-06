@@ -188,7 +188,7 @@ try {
   const env = {
     ...process.env,
     GREENPROOF_LLM_BASE_URL: process.env.GREENPROOF_LLM_BASE_URL || 'https://openrouter.ai/api/v1',
-    GREENPROOF_LLM_MODEL: process.env.GREENPROOF_LLM_MODEL || 'qwen/qwen4-35b-a3b',
+    GREENPROOF_LLM_MODEL: process.env.GREENPROOF_LLM_MODEL || 'deepseek/deepseek-v4.1-flash',
     GREENPROOF_LLM_API_KEY: apiKey,
     GREENPROOF_MODEL_MODE: 'record',
     GREENPROOF_MODEL_CASSETTE: cassette,
