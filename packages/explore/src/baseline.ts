@@ -5,7 +5,7 @@ import { nameForbidden, pathForbidden, type Story } from './player.js';
 import type { WalkResult } from './walk.js';
 
 /** Опасные по имени элементы: базовые истории их не нажимают (общий «Удалить …» для позиций сюда не входит). */
-const DANGEROUS_RE = /выйти|выход|logout|log out|sign out|удалить аккаунт|delete account|оплат|pay|купить|checkout|заказать/i;
+const DANGEROUS_RE = /выйти|выход|logout|log out|sign out|удалить аккаунт|delete account|оплат|(?<![a-z])pay|купить|checkout|заказать|buy|purchase|place order|order now|оформить|подтвердить заказ|очистить корзину|отправить|send|submit/i;
 
 export interface AriaControl { role: 'button' | 'link'; name: string; href?: string }
 
@@ -17,7 +17,7 @@ export function parseControls(aria: string): AriaControl[] {
   const out: AriaControl[] = [];
   for (let i = 0; i < lines.length; i++) {
     const m = LINE_RE.exec(lines[i]!);
-    if (!m) continue;
+    if (!m || /\[disabled\]/.test(lines[i]!)) continue;
     const role = m[2] as 'button' | 'link';
     const name = m[3]!.replace(/\\(.)/g, '$1');
     const c: AriaControl = { role, name };

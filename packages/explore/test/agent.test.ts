@@ -223,6 +223,8 @@ describe('proposeStories: повтор слабого ответа', () => {
   const goto = { kind: 'goto', path: '/cart' };
   const act = (n: string) => ({ laws: ['L1'], steps: [goto, { kind: 'click', role: 'button', name: n }] });
   const trivial = { laws: ['L1'], steps: [goto] };
+  const trivial2 = { laws: ['L1'], steps: [goto, { kind: 'wait', ms: 1 }] };
+  const trivial3 = { laws: ['L1'], steps: [goto, { kind: 'wait', ms: 2 }] };
 
   it('одна тривиальная история: второй запрос stories-cart-1-retry с previous, результаты объединены без дублей', async () => {
     const { spy, model: m } = client([{ stories: [trivial] }, { stories: [trivial, act('A'), act('B'), act('C')] }]);
@@ -243,6 +245,27 @@ describe('proposeStories: повтор слабого ответа', () => {
     const r2 = client([{ stories: [trivial] }]);
     await proposeStories(laws, honest, walk, r2.model, 'cart', 10, { round: 2 });
     expect(r2.spy.mock.calls[1]![0].purpose).toBe('stories-cart-2-retry');
+  });
+
+  it('бюджет 2 (limit 3): две хорошие истории не вызывают повтор', async () => {
+    const r = client([{ stories: [act('A'), act('B')] }]);
+    const s = await proposeStories(laws, honest, walk, r.model, 'cart', 3);
+    expect(r.spy).toHaveBeenCalledTimes(1);
+    expect(s).toHaveLength(2);
+  });
+
+  it('повтор не даёт переполнения: объединённый список режется до реального бюджета (limit - 1)', async () => {
+    const r = client([{ stories: [trivial] }, { stories: [act('A'), act('B'), act('C'), act('D')] }]);
+    const s = await proposeStories(laws, honest, walk, r.model, 'cart', 4);
+    expect(r.spy).toHaveBeenCalledTimes(2);
+    expect(s).toHaveLength(3);
+  });
+
+  it('переполнение первым ответом сохраняется (длина больше бюджета), повтора нет', async () => {
+    const r = client([{ stories: [trivial, trivial2, trivial3] }]);
+    const s = await proposeStories(laws, honest, walk, r.model, 'cart', 3);
+    expect(r.spy).toHaveBeenCalledTimes(1);
+    expect(s).toHaveLength(3);
   });
 
   it('ошибка повтора нефатальна: остаётся первый ответ, причина в onRetryError', async () => {

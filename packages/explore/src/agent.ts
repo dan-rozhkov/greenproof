@@ -42,6 +42,7 @@ export const STORIES_SYSTEM_PROMPT = `Ты предлагаешь истории
 - Придумывай не только «счастливый путь»: пустые и предельные значения, «отмени и повтори», «дважды подряд», «вернись назад (back) и проверь», «перезагрузи (reload) посреди».
 - Если в снимках (walk.pages или screens) видны элементы, которыми можно отменить сделанное (удалить, убрать, очистить), используй их: удали добавленное и проверь итог и счётчики после удаления. Не выдумывай элементов, которых нет в снимках.
 - Не нажимай «удалить аккаунт», оплату, выход из системы.
+- Если в payload есть previous, прочитай previous.problem и предложи НОВЫЕ истории с действиями click/fill, не повторяя previous.stories.
 - Каждая история ссылается на законы (laws) из списка, которые она проверяет. Начинай историю с goto на страницу области.
 - Если у стенда нет сброса состояния, создавай свои данные с уникальными метками.
 Ответ — JSON по схеме.`;
@@ -201,7 +202,10 @@ const hasAction = (s: Story): boolean => s.steps.some((x) => x.kind === 'click' 
 
 /**
  * Просит у модели истории (шаг 5); невалидные и пустые отбрасываются, id `S1…` по порядку. Раунд 2 получает ещё `screens`.
- * Если историй с действиями меньше MIN_ACTION_STORIES, один раз повторяет запрос с `previous` и объединяет ответы (дубли по шагам отброшены).
+ * `limit` = реальный бюджет историй + 1: лишняя история первого ответа даёт вызывающему признак переполнения (длина результата больше бюджета).
+ * Реальный бюджет — `limit - 1`.
+ * Если историй с действиями меньше min(MIN_ACTION_STORIES, бюджет), один раз повторяет запрос с `previous` и объединяет ответы (дубли по шагам отброшены).
+ * Повтор не шлётся, если первый ответ уже превысил бюджет; объединённый список режется до бюджета, так что повтор переполнения не сигналит.
  * Сбой повтора не фатален: остаётся первый ответ, причина уходит в `onRetryError`; отмена и ошибка ключа выходят наружу.
  */
 export async function proposeStories(
@@ -227,12 +231,13 @@ export async function proposeStories(
     }
     return out;
   };
-  const number = (list: Omit<Story, 'id'>[]): Story[] => list.slice(0, limit).map((s, i) => ({ id: `S${i + 1}`, ...s }));
+  const budget = Math.max(0, limit - 1);
+  const number = (list: Omit<Story, 'id'>[], cap: number): Story[] => list.slice(0, cap).map((s, i) => ({ id: `S${i + 1}`, ...s }));
 
   const first = await model.generate({ purpose: `stories-${area}-${round}`, system: STORIES_SYSTEM_PROMPT, payload: base, schema: storiesSchema, maxTokens: AGENT_MAX_TOKENS });
   const got = parse(first);
-  const firstOut = number(got);
-  if (firstOut.filter(hasAction).length >= MIN_ACTION_STORIES) return firstOut;
+  const firstOut = number(got, limit);
+  if (firstOut.length > budget || firstOut.filter(hasAction).length >= Math.min(MIN_ACTION_STORIES, budget)) return firstOut;
 
   try {
     const retry = await model.generate({
@@ -244,7 +249,7 @@ export async function proposeStories(
     });
     const merged = [...got];
     for (const s of parse(retry)) if (!merged.some((x) => JSON.stringify(x.steps) === JSON.stringify(s.steps))) merged.push(s);
-    return number(merged);
+    return number(merged, budget);
   } catch (e) {
     if (opts.signal?.aborted || (e instanceof ModelAuthError && !(e instanceof ModelConfigError))) throw e;
     opts.onRetryError?.(e);

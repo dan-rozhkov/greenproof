@@ -549,15 +549,18 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     };
 
     /** Сбой повтора слабого ответа не фатален: остаются истории первого ответа; исчерпанный бюджет модели помечается. */
-    const retryFailed = (e: unknown): void => {
-      if (e instanceof ModelBudgetError) c.degraded.add('model-budget');
+    const retryFailed = (round: 1 | 2) => (e: unknown): void => {
+      if (e instanceof ModelBudgetError) {
+        if (round === 1) c.partial = true;
+        c.degraded.add('model-budget');
+      }
       progress(`Предупреждение: повтор слабого ответа модели не удался (${firstLine(e)})`);
     };
     let proposed: Story[] = [];
     if (sighted.size > 0) {
       try {
         progress('Истории: модель предлагает');
-        proposed = await proposeStories(sightedLaws, source, walk, model, o.area, limit + 1, { signal: c.signal, onRetryError: retryFailed });
+        proposed = await proposeStories(sightedLaws, source, walk, model, o.area, limit + 1, { signal: c.signal, onRetryError: retryFailed(1) });
       } catch (e) {
         if (!(e instanceof ModelBudgetError)) throw e;
         c.partial = true;
@@ -635,7 +638,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
             let proposed2: Story[] = [];
             try {
               progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
-              proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2, signal: c.signal, onRetryError: retryFailed });
+              proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2, signal: c.signal, onRetryError: retryFailed(2) });
             } catch (e) {
               if (c.signal?.aborted || isFatalModelError(e)) throw e;
               if (e instanceof ModelBudgetError) {

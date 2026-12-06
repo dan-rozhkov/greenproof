@@ -76,4 +76,21 @@ describe('baselineStories', () => {
     ]);
     expect(baselineStories(walk, '/cart', screens, [], 1)).toHaveLength(1);
   });
+
+  it('опасные имена: покупка, заказ, отправка и очистка не нажимаются; Display и Replay безопасны', () => {
+    const names = ['Buy now', 'Purchase', 'Place order', 'Order now', 'Оформить', 'Подтвердить заказ', 'Очистить корзину', 'Отправить', 'Send', 'Submit', 'Pay', 'Display', 'Replay'];
+    const w: WalkResult = { pages: [{ path: '/cart', aria: names.map((n) => `- button "${n}"`).join('\n') }], responses: [] };
+    const text = JSON.stringify(baselineStories(w, '/cart', undefined, [], 100));
+    for (const n of names.slice(0, 11)) expect(text).not.toContain(`"${n}"`);
+    expect(text).toContain('"Display"');
+    expect(text).toContain('"Replay"');
+  });
+
+  it('отключённая кнопка ([disabled]) не даёт базовых историй', () => {
+    const w: WalkResult = { pages: [{ path: '/cart', aria: '- button "Закрыто" [disabled]\n- button "Открыто"' }], responses: [] };
+    const text = JSON.stringify(baselineStories(w, '/cart', undefined, [], 100));
+    expect(text).not.toContain('Закрыто');
+    expect(text).toContain('Открыто');
+    expect(parseControls('- button "X" [disabled]\n- button "Y"')).toEqual([{ role: 'button', name: 'Y' }]);
+  });
 });

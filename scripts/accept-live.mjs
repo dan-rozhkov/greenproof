@@ -69,7 +69,14 @@ function classify(finding, steps) {
   // в сети ($.items, $.count, $.total) или на экране («Позиций», «Итог»; «Позиций» не считается, если было «назад»: там баг 3).
   // «Удалить …» в префиксе допустимо: после него корзина не пуста (остался дубль), итог больше.
   const backAny = prefix.some((s) => s.kind === 'back');
-  const more = (x) => { const e = toNum(x.expected); const a = toNum(x.actual); return e !== null && a !== null && a > e; };
+  // после удаления избыток итога ровно на скидку — баг 1 (скидка после удаления), а не следствие бага 2
+  const isTotal = (x) => (x.kind === 'screen' && x.name === 'Итог') || (x.kind === 'net' && /^\$\.total/.test(String(x.json)));
+  const more = (x) => {
+    const e = toNum(x.expected);
+    const a = toNum(x.actual);
+    if (e === null || a === null || a <= e) return false;
+    return !(removed && isTotal(x) && a - e === DISCOUNT);
+  };
   const netKey = (x) => x.kind === 'net' && /^\$\.(items|count|total)/.test(String(x.json));
   const screenKey = (x) => x.kind === 'screen' && (x.name === 'Итог' || (x.name === 'Позиций' && !backAny));
   if (doubleAdd && facts.some((x) => (netKey(x) || screenKey(x)) && more(x))) out.push(2);
