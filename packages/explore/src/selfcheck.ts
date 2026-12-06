@@ -150,6 +150,36 @@ export function corruptions(law: Law, recorded: Observation[]): Corruption[] {
   return out;
 }
 
+/** Сколько локальных порч пробуем на закон и запись (после полной согласованной). */
+export const MAX_LOCAL_CORRUPTIONS = 24;
+
+/**
+ * Локальные согласованные порчи: порченый массив наблюдений, где испорчены не все шаги.
+ * Сначала суффиксы (с шага k до конца, k = 1..n-1), затем одиночные шаги (k = 0..n-1).
+ * Берём только шаги, где порча реально меняет наблюдение. Полностью испорченный массив считается один раз, затем склейка.
+ */
+export function localCorruptions(law: Law, recorded: Observation[]): Observation[][] {
+  const full = corruptions(law, recorded).find((c) => c.kind === 'consistent')?.apply(recorded);
+  if (!full) return [];
+  const n = recorded.length;
+  const changed = recorded.map((o, i) => JSON.stringify(o) !== JSON.stringify(full[i]));
+  const out: Observation[][] = [];
+  const seen = new Set<string>();
+  const add = (idx: number[]): void => {
+    if (idx.length === 0 || idx.length === n) return;
+    const key = idx.join(',');
+    if (seen.has(key)) return;
+    seen.add(key);
+    const set = new Set(idx);
+    out.push(recorded.map((o, i) => (set.has(i) ? full[i]! : o)));
+  };
+  for (let k = 1; k < n; k++) {
+    if (changed[k]) add(Array.from({ length: n - k }, (_, j) => k + j).filter((i) => changed[i]));
+  }
+  for (let k = 0; k < n; k++) if (changed[k]) add([k]);
+  return out.slice(0, MAX_LOCAL_CORRUPTIONS);
+}
+
 type Vio = Violation & { step: number };
 const slot = (v: Vio): string => `${v.step}|${v.law}`;
 
@@ -181,6 +211,13 @@ export function selfCheck(
     for (const v of base.violations.filter((x) => x.law === law.id)) known.set(slot(v), [...(known.get(slot(v)) ?? []), v]);
     for (const c of corruptions(law, story.observations).filter((x) => x.kind === 'consistent')) {
       const res = checkStory(oracle, story.steps, c.apply(story.observations));
+      if (res.error !== undefined) return { lawId: law.id, sighted: false, reason: 'oracle-error' };
+      if (res.violations.some((v) => v.law === law.id && isNew(v, known))) return { lawId: law.id, sighted: true };
+    }
+    // Оракул, который после первого расхождения с наблюдением перестаёт доверять своей модели, полную порчу не заметит:
+    // пробуем порчу только части шагов (суффикс, затем одиночный шаг).
+    for (const obs of localCorruptions(law, story.observations)) {
+      const res = checkStory(oracle, story.steps, obs);
       if (res.error !== undefined) return { lawId: law.id, sighted: false, reason: 'oracle-error' };
       if (res.violations.some((v) => v.law === law.id && isNew(v, known))) return { lawId: law.id, sighted: true };
     }
