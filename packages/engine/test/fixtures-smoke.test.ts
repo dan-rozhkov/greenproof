@@ -1,7 +1,11 @@
 import { execFile } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.js';
+import { copySuite } from './suite-copy.js';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 // @ts-expect-error plain ESM without types
 import { startDemoApp } from '../../../fixtures/demo-app/server.mjs';
@@ -52,7 +56,9 @@ test('fixture configs load', async () => {
 
 test('фикстура «два порта»: сама по себе зелёная', async () => {
   const demo: { front: string; api: string; stop(): Promise<void> } = await startSplitDemo();
+  const copy = await mkdtemp(join(tmpdir(), 'greenproof-smoke-'));
   try {
+    await copySuite('suite-split', join(copy, 'suite'));
     expect(new URL(demo.front).port).not.toBe(new URL(demo.api).port);
     // CORS только для origin фронта
     const pre = await fetch(`${demo.api}/plan`, { headers: { origin: demo.front } });
@@ -64,11 +70,12 @@ test('фикстура «два порта»: сама по себе зелён�
 
     // асинхронный запуск: серверы фикстуры живут в этом же процессе, синхронный spawn их заблокирует
     const r = await run('npx', ['playwright', 'test', '--reporter=line'], {
-      cwd: fixtureDir('suite-split'),
+      cwd: join(copy, 'suite'),
       env: { ...process.env, FRONT_PORT: new URL(demo.front).port, API_PORT: new URL(demo.api).port },
     });
     expect(r.stdout).toContain('2 passed');
   } finally {
     await demo.stop();
+    await rm(copy, { recursive: true, force: true });
   }
 }, 120_000);

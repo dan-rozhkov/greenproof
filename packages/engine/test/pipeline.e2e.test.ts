@@ -9,6 +9,7 @@ import { runSensitivity } from '../src/pipeline/run.js';
 import { writeReport } from '../src/report/html.js';
 import { ReportSchema, type Report } from '../src/report/model.js';
 import { stripVolatile } from '../src/report/verdict.js';
+import { copySuite } from './suite-copy.js';
 // @ts-expect-error plain ESM without types
 import { startDemoApp } from '../../../fixtures/demo-app/server.mjs';
 // @ts-expect-error plain ESM without types
@@ -154,18 +155,20 @@ describe('два порта (фронт и API на разных origin)', () =>
     vi.stubEnv('FRONT_PORT', new URL(demo.front).port);
     vi.stubEnv('API_PORT', new URL(demo.api).port);
   };
+  let splitN = 0;
   const loadSplit = async () => {
     stubPorts();
-    const cfg = await loadConfig(fixtureDir('suite-split'));
+    const dir = await copySuite('suite-split', join(work, `split-${++splitN}`));
+    const cfg = await loadConfig(dir);
     cfg.env = { ...cfg.env, FRONT_PORT: new URL(demo.front).port, API_PORT: new URL(demo.api).port };
-    return cfg;
+    return { cfg, dir };
   };
 
   it('browser: прокси в браузере, origin и cookie целы, ловится поломка API', { timeout: 600_000 }, async () => {
-    const cfg = await loadSplit();
+    const { cfg, dir } = await loadSplit();
     expect(cfg.proxy.mode).toBe('browser');
     cfg.corruptions = splitRules;
-    const r = await runSensitivity({ dir: fixtureDir('suite-split'), config: cfg, workDir: join(work, 'split-browser') });
+    const r = await runSensitivity({ dir, config: cfg, workDir: join(work, 'split-browser') });
     expect(ReportSchema.safeParse(r).success).toBe(true);
     expect(r.config.mode).toBe('browser');
     const plan = r.tests.find((t) => t.name === 'показывает план')!;
@@ -176,21 +179,21 @@ describe('два порта (фронт и API на разных origin)', () =>
   });
 
   it('browser, origins: []: API-хост сторонний — попадает в loopback_third_party_hosts', { timeout: 600_000 }, async () => {
-    const cfg = await loadSplit();
+    const { cfg, dir } = await loadSplit();
     cfg.app.origins = [];
     cfg.corruptions = splitRules;
-    const r = await runSensitivity({ dir: fixtureDir('suite-split'), config: cfg, workDir: join(work, 'split-browser-noorigins') });
+    const r = await runSensitivity({ dir, config: cfg, workDir: join(work, 'split-browser-noorigins') });
     expect(r.degraded).toContain('loopback-third-party');
     expect(r.loopback_third_party_hosts).toEqual([`localhost:${new URL(demo.api).port}`]);
     expect(ReportSchema.safeParse(r).success).toBe(true);
   });
 
   it('base_url, origins: []: подмена origin ломает страницу, вердикт не strong', { timeout: 600_000 }, async () => {
-    const cfg = await loadSplit();
+    const { cfg, dir } = await loadSplit();
     cfg.proxy.mode = 'base_url';
     cfg.app.origins = [];
     cfg.corruptions = splitRules;
-    const r = await runSensitivity({ dir: fixtureDir('suite-split'), config: cfg, workDir: join(work, 'split-base-url') });
+    const r = await runSensitivity({ dir, config: cfg, workDir: join(work, 'split-base-url') });
     const plan = r.tests.find((t) => t.name === 'показывает план')!;
     expect(plan.verdict).not.toBe('strong');
     // Наблюдаемая ветка: baseURL зашит в конфиге клиента, подмена BASE_URL ни на что не влияет, браузер ходит
