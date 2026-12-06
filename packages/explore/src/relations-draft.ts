@@ -293,8 +293,10 @@ export async function draftRelations(
       const f = inputFills(tmp, p.recorded);
       for (const i of f?.fills ?? []) allowed.add((p.recorded.steps[i] as InputStep).value.trim());
     }
-    const expectTable = r.expect.filter((e) => e.value.trim() !== '' && e.shown.trim() !== '' && allowed.has(e.value.trim()));
-    const shownOf = new Map(expectTable.map((e) => [e.value.trim(), e.shown.trim()]));
+    const expectTable = r.expect
+      .map((e) => ({ value: e.value.trim(), shown: e.shown.trim() }))
+      .filter((e) => e.value !== '' && e.shown !== '' && allowed.has(e.value));
+    const shownOf = new Map(expectTable.map((e) => [e.value, e.shown]));
     const mismatch = r.probes.some((p) => new Set((p.same ?? []).flatMap((v) => shownOf.get(v.trim()) ?? [])).size > 1);
     if (mismatch) {
       drop('expect-mismatch');
