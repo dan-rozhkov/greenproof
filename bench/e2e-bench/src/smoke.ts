@@ -69,8 +69,8 @@ export async function smoke(root: string, cases: ManifestCase[], opts: SmokeOpti
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
+/** Entry point shared with `cli.ts smoke`: `args` are the flags after the command name. */
+export async function main(args: string[] = process.argv.slice(2)): Promise<void> {
   const opt = (name: string): string | undefined => {
     const i = args.indexOf(`--${name}`);
     return i >= 0 ? args[i + 1] : undefined;
