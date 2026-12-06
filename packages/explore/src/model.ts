@@ -40,6 +40,8 @@ export type Transport = (body: {
 
 export interface ModelClient {
   generate<T>(req: { purpose: string; system: string; payload: unknown; schema: z.ZodType<T>; maxTokens?: number }): Promise<T>;
+  /** Списывает чужой вызов (например, агента на AI SDK) с общего бюджета; бросает `ModelBudgetError`, если бюджет превышен. */
+  charge(usage: { inputTokens: number; outputTokens: number; costUsd?: number }): void;
   /** Потрачено $ (только по вызовам, где стоимость известна). */
   readonly spentUsd: number;
   readonly spentTokens?: number;
@@ -309,7 +311,25 @@ export function createModelClient(opts: {
   let tokens = 0;
   let costKnown = false;
 
+  const account = (i: number, o: number, costUsd: number | undefined): void => {
+    tokens += i + o;
+    const c = costUsd ?? (price ? (i * price.input + o * price.output) / 1_000_000 : undefined);
+    if (c !== undefined) {
+      spent += c;
+      costKnown = true;
+    }
+  };
+
   return {
+    charge(u) {
+      account(u.inputTokens, u.outputTokens, u.costUsd);
+      if (costKnown && spent > opts.budgetUsd) {
+        throw new ModelBudgetError(`Бюджет модели исчерпан: потрачено $${spent.toFixed(4)} из $${opts.budgetUsd}`);
+      }
+      if (tokens > budgetTokens) {
+        throw new ModelBudgetError(`Лимит токенов модели исчерпан: потрачено ${tokens} из ${budgetTokens}`);
+      }
+    },
     get spentUsd() {
       return spent;
     },
@@ -336,14 +356,6 @@ export function createModelClient(opts: {
       const cassetteDir = process.env.GREENPROOF_MODEL_CASSETTE;
       const file = cassetteDir ? join(cassetteDir, `${req.purpose}.json`) : undefined;
       if (mode && !file) throw new Error('GREENPROOF_MODEL_CASSETTE не задан для режима кассеты');
-      const account = (i: number, o: number, costUsd: number | undefined): void => {
-        tokens += i + o;
-        const c = costUsd ?? (price ? (i * price.input + o * price.output) / 1_000_000 : undefined);
-        if (c !== undefined) {
-          spent += c;
-          costKnown = true;
-        }
-      };
 
       let value: unknown;
       if (mode === 'replay') {

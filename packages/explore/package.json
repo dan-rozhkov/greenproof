@@ -15,7 +15,10 @@
     }
   },
   "dependencies": {
+    "@ai-sdk/openai-compatible": "^3.0.100",
     "@greenproof/engine": "*",
+    "@sideform/browser-agent": "github:dan-rozhkov/browser-agent#v0.4.12",
+    "ai": "^7.1.1",
     "openai": "^7.71.0",
     "playwright": "^1.65.2",
     "yaml": "^2.9.1",
