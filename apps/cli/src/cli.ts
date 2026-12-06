@@ -334,6 +334,7 @@ program
       const report = await runSensitivity({ dir, config, workDir, signal: ac.signal, ...(proxyPort !== undefined ? { proxyPort } : {}), ...(egressProxy ? { egressProxy } : {}), ...(targetFiles !== undefined ? { targetFiles } : {}), ...(standAuth ? { standAuth } : {}) });
       const out = await writeReport(resolve(o.out), report);
       console.log(o.json ? JSON.stringify(report, null, 2) : summary(report, out.html));
+      if (report.sensitivity.reason === 'reset-failed') { console.error('Команда run.reset упала или превысила reset_timeout_sec (отчёт записан)'); process.exitCode = 2; }
       if (o.gate && policy && !killedBy) {
         const changed = targetFiles ?? [];
         const baseSources: Record<string, string | null> = {};
@@ -442,7 +443,7 @@ program
     if (o.insecureTls) config.app.insecure_tls = true;
     let cfg;
     try {
-      cfg = loadExploreConfig(config.explore);
+      cfg = loadExploreConfig(config.explore, { reset: config.run.reset });
     } catch (e) {
       throw new UserError((e as Error).message);
     }

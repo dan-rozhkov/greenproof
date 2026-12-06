@@ -11,7 +11,7 @@ export interface StandExpect { path: string; status?: number; contains?: string 
 
 export interface GreenproofConfig {
   app: { base_url: string; base_url_env: string; insecure_tls: boolean; expect?: StandExpect; origins: 'auto' | string[] };
-  run: { install?: string; command: string; single?: string; junit?: string; timeout_minutes: number; args?: Record<string, string> };
+  run: { install?: string; command: string; single?: string; junit?: string; timeout_minutes: number; reset?: string; reset_timeout_sec: number; inherit_env: boolean; args?: Record<string, string> };
   env: Record<string, string>;
   corruptions?: CorruptionRule[];
   budget: { max_corruptions_per_area: number; max_tests_per_corruption: number; browser_minutes: number; workers: number };
@@ -43,6 +43,9 @@ const schema = z.object({
     single: z.string().optional(),
     junit: z.string().optional(),
     timeout_minutes: z.number().positive().default(20),
+    reset: z.string().min(1).optional(),
+    reset_timeout_sec: z.number().positive().default(120),
+    inherit_env: z.boolean().optional(),
     args: z.record(z.string(), scalar).optional(),
   }).strict(),
   env: z.record(z.string(), z.union([scalar, secretRef])).default({}),
@@ -126,6 +129,7 @@ export async function loadConfig(dir: string, overrides: { base_url?: string } =
   });
   const out: GreenproofConfig = {
     ...c,
+    run: { ...c.run, inherit_env: c.run.inherit_env ?? isLoopbackUrl(base_url) },
     app: { ...c.app, base_url, origins: c.app.origins === 'auto' ? 'auto' : c.app.origins !== undefined ? origins : isLoopbackUrl(base_url) ? 'auto' : [] },
     env,
     proxy: { mode: c.proxy.mode ?? (isLoopbackUrl(base_url) && c.run.command.includes('playwright') ? 'browser' : 'both') },

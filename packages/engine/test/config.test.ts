@@ -11,6 +11,29 @@ afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
 const MIN = 'app:\n  base_url: http://localhost:3000\nrun:\n  command: npx playwright test\n';
 
 describe('loadConfig', () => {
+  it('run.reset и run.reset_timeout_sec', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), MIN);
+    const d = await loadConfig(dir);
+    expect(d.run.reset).toBeUndefined();
+    expect(d.run.reset_timeout_sec).toBe(120);
+    await writeFile(join(dir, 'greenproof.yml'), `${MIN}  reset: npm run db:reset\n  reset_timeout_sec: 30\n`);
+    const c = await loadConfig(dir);
+    expect(c.run.reset).toBe('npm run db:reset');
+    expect(c.run.reset_timeout_sec).toBe(30);
+  });
+
+  it('run.inherit_env: loopback → true, иначе false, явное значение сильнее', async () => {
+    const remote = MIN.replace('http://localhost:3000', 'https://staging.example.com');
+    await writeFile(join(dir, 'greenproof.yml'), MIN);
+    expect((await loadConfig(dir)).run.inherit_env).toBe(true);
+    await writeFile(join(dir, 'greenproof.yml'), remote);
+    expect((await loadConfig(dir)).run.inherit_env).toBe(false);
+    await writeFile(join(dir, 'greenproof.yml'), `${remote}  inherit_env: true\n`);
+    expect((await loadConfig(dir)).run.inherit_env).toBe(true);
+    await writeFile(join(dir, 'greenproof.yml'), `${MIN}  inherit_env: false\n`);
+    expect((await loadConfig(dir)).run.inherit_env).toBe(false);
+  });
+
   it('proxy.mode по умолчанию: localhost + playwright → browser, иной раннер → both, явный сохраняется', async () => {
     await writeFile(join(dir, 'greenproof.yml'), MIN);
     expect((await loadConfig(dir)).proxy.mode).toBe('browser');

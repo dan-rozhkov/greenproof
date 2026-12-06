@@ -105,12 +105,14 @@ const schema = z
   .strict();
 
 /** Проверяет сырой блок `explore` из greenproof.yml (движок отдаёт его как есть). */
-export function loadExploreConfig(raw: unknown): ExploreConfig {
+/** `defaults.reset` — run.reset из конфига движка: берётся, если explore.reset не задан. */
+export function loadExploreConfig(raw: unknown, defaults: { reset?: string | undefined } = {}): ExploreConfig {
   const res = schema.safeParse(raw);
   if (!res.success) {
     const msg = res.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ');
     throw new Error(`Некорректный блок explore: ${msg}`);
   }
   const rawBudget = (raw as { budget?: { model_usd?: unknown } } | undefined)?.budget;
-  return { ...res.data, model_usd_explicit: rawBudget?.model_usd !== undefined } as ExploreConfig;
+  const reset = res.data.reset ?? defaults.reset;
+  return { ...res.data, ...(reset !== undefined ? { reset } : {}), model_usd_explicit: rawBudget?.model_usd !== undefined } as ExploreConfig;
 }

@@ -15,7 +15,7 @@ import { maskReport, buildCorruptionRows, buildSummary, buildVerdicts, defaultSi
 import { runBaseline } from './baseline.js';
 import { Budget } from './budget.js';
 import { runSeries, singleCommandFor } from './series.js';
-import { runCommand, targetResult, type RunCtx } from './single-run.js';
+import { ResetFailedError, runCommand, targetResult, type RunCtx } from './single-run.js';
 import { targetPairs } from './targeting.js';
 
 export interface RunOptions {
@@ -132,11 +132,18 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
         env: buildEnv(cfg, proxy, {}),
         timeoutMs: cfg.run.timeout_minutes * 60_000,
         secrets: secretValues,
+        inheritEnv: cfg.run.inherit_env,
       });
       if (r.timedOut || r.exitCode !== 0) return unavailable('install-failed');
     }
 
-    const base = await runBaseline(ctx, proxy);
+    let base;
+    try {
+      base = await runBaseline(ctx, proxy);
+    } catch (e) {
+      if (e instanceof ResetFailedError) return unavailable('reset-failed');
+      throw e;
+    }
     budget.add(base.outcome.durationMs); // baseline — браузерное время; install в минуты не входит
     if (base.degraded) degraded.add(base.degraded);
     if (cfg.app.expect === undefined) {
@@ -187,7 +194,15 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
         rep.partial = true;
         continue;
       }
-      const o = await runCommand(ctx, proxy, cmd, null);
+      let o;
+      try {
+        o = await runCommand(ctx, proxy, cmd, null);
+      } catch (e) {
+        if (!(e instanceof ResetFailedError)) throw e;
+        t.verdict = 'indeterminate';
+        t.reason = 'reset-failed';
+        continue;
+      }
       budget.addSample(o.durationMs);
       const tr = targetResult(o, t.id);
       if (tr.state === 'absent') {

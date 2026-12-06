@@ -3,7 +3,7 @@ import { renderSingleCommand } from '../runner/single.js';
 import type { Attempt } from '../report/model.js';
 import { explainAttempt } from './attribution.js';
 import type { Budget } from './budget.js';
-import { runCommand, targetResult, WHOLE_SUITE_ID, type RunCtx } from './single-run.js';
+import { ResetFailedError, runCommand, targetResult, WHOLE_SUITE_ID, type RunCtx } from './single-run.js';
 import type { Pair } from './targeting.js';
 
 export function singleCommandFor(ctx: RunCtx, template: string | undefined, t: { id: string; file: string; name: string }): string | undefined {
@@ -16,7 +16,13 @@ const OUTPUT_TAIL = 4000;
 async function attempt(ctx: RunCtx, proxy: GreenproofProxy, template: string | undefined, pair: Pair, budget: Budget): Promise<Attempt> {
   const { rule, test } = pair;
   const cmd = singleCommandFor(ctx, template, test)!;
-  const o = await runCommand(ctx, proxy, cmd, rule);
+  let o;
+  try {
+    o = await runCommand(ctx, proxy, cmd, rule);
+  } catch (e) {
+    if (!(e instanceof ResetFailedError)) throw e;
+    return { testId: test.id, corruptionId: rule.id, status: 'indeterminate', reason: 'reset-failed', durationMs: 0, evidence: { requests: [], output: e.message } };
+  }
   budget.add(o.durationMs);
   const requests = o.log.filter((e) => !e.thirdParty);
   const base = { testId: test.id, corruptionId: rule.id, durationMs: o.durationMs };
@@ -31,7 +37,13 @@ async function attempt(ctx: RunCtx, proxy: GreenproofProxy, template: string | u
     if (!budget.canAfford()) {
       return { ...base, status: 'skipped_budget', reason: 'clean-rerun-skipped', evidence: { requests, ...(tr.failureMessage !== undefined ? { failureMessage: tr.failureMessage } : {}), output: o.output.slice(-OUTPUT_TAIL) } };
     }
-    const c = await runCommand(ctx, proxy, cmd, null);
+    let c;
+    try {
+      c = await runCommand(ctx, proxy, cmd, null);
+    } catch (e) {
+      if (!(e instanceof ResetFailedError)) throw e;
+      return { ...base, status: 'indeterminate', reason: 'reset-failed', evidence: { requests, output: e.message } };
+    }
     budget.add(c.durationMs);
     const cr = targetResult(c, test.id);
     if (cr.state === 'absent') {

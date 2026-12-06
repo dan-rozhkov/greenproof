@@ -9,6 +9,14 @@ import { execCommand } from '../runner/exec.js';
 import { buildEnv } from '../runner/env.js';
 import { findUserConfig, rewritePlaywrightCommand, writePlaywrightWrapper } from '../runner/playwright-wrap.js';
 
+/** run.reset упал или не уложился в reset_timeout_sec: прогон после него не имеет смысла. */
+export class ResetFailedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ResetFailedError';
+  }
+}
+
 export const WHOLE_SUITE_ID = 'suite::(whole suite)';
 
 export interface RunCtx {
@@ -49,6 +57,23 @@ export async function runCommand(
   if (ctx.signal?.aborted) throw new Error('aborted');
   const junit = ctx.cfg.run.junit ? resolve(ctx.dir, ctx.cfg.run.junit) : undefined;
   if (junit) await rm(junit, { force: true });
+  // reset идёт как есть (без подмены команды), до основной команды; его время входит в durationMs и бюджет
+  let resetMs = 0;
+  if (ctx.cfg.run.reset) {
+    const r = await execCommand(ctx.cfg.run.reset, {
+      cwd: ctx.dir,
+      env: buildEnv(ctx.cfg, proxy, {}),
+      timeoutMs: ctx.cfg.run.reset_timeout_sec * 1000,
+      secrets: ctx.secretValues,
+      inheritEnv: ctx.cfg.run.inherit_env,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+    });
+    resetMs = r.durationMs;
+    if (ctx.signal?.aborted) throw new Error('aborted');
+    if (r.timedOut || r.exitCode !== 0) {
+      throw new ResetFailedError(r.timedOut ? 'run.reset: таймаут' : `run.reset: код выхода ${r.exitCode}`);
+    }
+  }
   if (ctx.cfg.proxy.mode === 'browser' && command.includes('playwright test')) command = await browserCommand(ctx, command);
   proxy.takeLog();
   proxy.setActive(rule);
@@ -60,6 +85,7 @@ export async function runCommand(
       env: buildEnv(ctx.cfg, proxy, {}),
       timeoutMs: ctx.cfg.run.timeout_minutes * 60_000,
       secrets: ctx.secretValues,
+      inheritEnv: ctx.cfg.run.inherit_env,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
     });
   } finally {
@@ -76,7 +102,7 @@ export async function runCommand(
       tests = undefined;
     }
   }
-  const out: RunOutcome = { ...res, log };
+  const out: RunOutcome = { ...res, durationMs: res.durationMs + resetMs, log };
   if (tests) out.tests = tests;
   return out;
 }
