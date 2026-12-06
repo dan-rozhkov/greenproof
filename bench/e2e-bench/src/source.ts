@@ -16,7 +16,7 @@ export const BENCH_COMMIT = '4fcb6522f094eb9bbd86bfed1e548b9156b8ebb2';
 export type Exec = (cmd: string, args: string[]) => Promise<string>;
 
 const execFileAsync = promisify(execFile);
-const defaultExec: Exec = async (cmd, args) => (await execFileAsync(cmd, args, { maxBuffer: 64 * 1024 * 1024 })).stdout;
+export const defaultExec: Exec = async (cmd, args) => (await execFileAsync(cmd, args, { maxBuffer: 64 * 1024 * 1024 })).stdout;
 
 /** Клонирует e2e-bench в `dir` (если клона нет), ставит BENCH_COMMIT и проверяет HEAD. Возвращает `dir`. */
 export async function fetchBench(dir: string, exec: Exec = defaultExec): Promise<string> {
@@ -101,6 +101,14 @@ const ManifestCaseSchema = z
     split: z.enum(['dev', 'heldout']),
     status: z.enum(['ok', 'unbootable']),
     note: z.string().optional(),
+    /** The app's own public repository and the release of each variant: explore reads its tests and docs (`explore.repo`). */
+    repo: z
+      .object({
+        url: z.string().url(),
+        refs: z.object({ buggy: z.string().min(1), clean: z.string().min(1), decoy: z.string().min(1) }).strict(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 

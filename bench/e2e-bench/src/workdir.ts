@@ -33,7 +33,7 @@ function buildLogin(c: ManifestCase, repoRoot: string): Record<string, unknown> 
 
 export async function writeWorkdir(
   dir: string,
-  o: { c: ManifestCase; url: string; level: Level; hints?: string; repoRoot: string },
+  o: { c: ManifestCase; url: string; level: Level; hints?: string; repoRoot: string; appRepo?: string },
 ): Promise<void> {
   const { entry, original } = splitEntry(o.c.entry);
   const area: Record<string, unknown> = { entry };
@@ -49,6 +49,8 @@ export async function writeWorkdir(
     run: { command: 'true' },
     explore: {
       areas: { [AREA]: area },
+      // The app's own repository at the release under test: what a real user has, so it is set at every level.
+      ...(o.appRepo !== undefined ? { repo: o.appRepo } : {}),
       login: buildLogin(o.c, o.repoRoot),
       // The $1 cap is the intended limit; the default 300k token cap cut attempts off after two stories.
       budget: { model_usd: 1, model_tokens: 20_000_000 },

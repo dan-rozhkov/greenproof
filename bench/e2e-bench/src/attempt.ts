@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { OracleReport } from '@greenproof/explore';
 import { readOracle as realReadOracle, startCase as realStartCase, type OracleResult, type SpawnFn, type Variant } from './host.ts';
+import { ensureAppRepo } from './apprepo.ts';
 import type { ManifestCase } from './source.ts';
 import { AREA, acceptAllDrafts, setBaseUrl, writeWorkdir, type Level, type Mode } from './workdir.ts';
 import { spawn as nodeSpawn } from 'node:child_process';
@@ -13,6 +14,7 @@ export type { Level, Mode } from './workdir.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(here, '../../..');
+const defaultAppRepo = (c: ManifestCase, v: Variant): Promise<string | undefined> => ensureAppRepo(resolve(here, '../.cache'), c, v);
 
 export type AttemptRecord = {
   key: string;
@@ -59,6 +61,8 @@ export type AttemptDeps = {
   repoRoot?: string;
   cli?: string;
   env?: NodeJS.ProcessEnv;
+  /** Path of the app's own repository for the variant (`explore.repo`); default: shallow clone into `.cache/apps/`. */
+  appRepo?: (c: ManifestCase, v: Variant) => Promise<string | undefined>;
   /** Per `explore` run; default 45 min. */
   exploreTimeoutMs?: number;
   killGraceMs?: number;
@@ -276,12 +280,14 @@ async function hunt(x: Ctx, v: Variant, mode: Mode, dir: string): Promise<Attemp
   try {
     // A leftover folder from an interrupted attempt must not leak laws, stories or findings into this one.
     await rm(dir, { recursive: true, force: true });
+    const appRepo = await (x.deps.appRepo ?? defaultAppRepo)(x.c, v);
     await writeWorkdir(dir, {
       c: x.c,
       url: host.url,
       level: x.level,
       ...(x.deps.hints !== undefined ? { hints: x.deps.hints } : {}),
       repoRoot: x.deps.repoRoot ?? REPO_ROOT,
+      ...(appRepo !== undefined ? { appRepo } : {}),
     });
     const ex = exploreOpts(x.deps);
     let r = await runExplore(dir, ex);

@@ -156,6 +156,17 @@ describe('runHunt', () => {
     expect(readFileSync(join(dir, 'out/logs/explore.log'), 'utf8')).toMatch(/===== .* explore case /);
   });
 
+  it('points explore.repo at the app repository of the hunted variant', async () => {
+    const log: string[] = [];
+    const f = fakeSpawn({ log });
+    const asked: string[] = [];
+    const d = deps(log, f.spawn, { appRepo: async (_c, v) => (asked.push(v), `/cache/apps/xapp-${v}`) });
+    const r = await runHunt('/bench', c, 'decoy', 'blind', 1, d);
+    expect(asked).toEqual(['decoy']);
+    const cfg = parse(readFileSync(join(d.workRoot, workdirName(r.key), 'greenproof.yml'), 'utf8')) as { explore: { repo?: string } };
+    expect(cfg.explore.repo).toBe('/cache/apps/xapp-decoy');
+  });
+
   it('marks the attempt invalid on explore exit 2 and still stops the host', async () => {
     const log: string[] = [];
     const f = fakeSpawn({ log, exits: [2] });
@@ -330,6 +341,15 @@ describe('workdir', () => {
     expect(cfg.run.command).toBe('true');
     expect(cfg.explore.budget.model_usd).toBe(1);
     expect(cfg.explore.login).toEqual({ form: { url: '/login', user: 'u', password: 'p' } });
+  });
+
+  it('writes explore.repo when the app repository is given, at any level', async () => {
+    const dir = join(tmp, 'r');
+    await writeWorkdir(dir, { c, url: 'http://h:1', level: 'blind', repoRoot: '/repo', appRepo: '/cache/apps/xapp-1.0' });
+    expect((read(dir).explore as unknown as { repo?: string }).repo).toBe('/cache/apps/xapp-1.0');
+    const none = join(tmp, 'r0');
+    await writeWorkdir(none, { c, url: 'http://h:1', level: 'blind', repoRoot: '/repo' });
+    expect('repo' in read(none).explore).toBe(false);
   });
 
   it('hinted level writes hints', async () => {

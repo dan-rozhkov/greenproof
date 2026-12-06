@@ -73,6 +73,9 @@
   status: ok
 - id: kimai-decimal-duration
   app: kimai
+  repo:
+    url: https://github.com/kimai/kimai.git
+    refs: { buggy: "2.63.0", clean: "2.64.0", decoy: "2.64.0" }
   entry: /en/timesheet/
   login:
     form:
@@ -83,6 +86,9 @@
   status: ok
 - id: kimai-invoice-rounding
   app: kimai
+  repo:
+    url: https://github.com/kimai/kimai.git
+    refs: { buggy: "2.71.0", clean: "2.72.0", decoy: "2.72.0" }
   entry: /en/invoice/
   login:
     form:
