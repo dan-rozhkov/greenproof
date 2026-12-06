@@ -69,7 +69,8 @@ export function snapshotLiterals(text: string, walkText: string, otherText: stri
   for (const m of text.matchAll(LITERAL_RE)) {
     const lit = m[0];
     if (lit.replace(/\D/g, '').length < 2 || out.includes(lit)) continue;
-    if (walkText.includes(lit) && !otherText.includes(lit)) out.push(lit);
+    const re = new RegExp(`(?<!\\d)${lit.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&')}(?!\\d)`);
+    if (re.test(walkText) && !re.test(otherText)) out.push(lit);
   }
   return out;
 }
