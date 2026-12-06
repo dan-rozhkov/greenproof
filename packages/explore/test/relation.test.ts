@@ -1,4 +1,8 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { loadStories, saveStory } from '../src/explore.js';
 import type { Law } from '../src/laws.js';
 import type { Observation, Step } from '../src/observe.js';
 import type { Story } from '../src/player.js';
@@ -108,5 +112,21 @@ describe('relation helpers', () => {
     expect(a.length).toBeLessThanOrEqual(3);
     const b = inputCorruptions(law([]), r);
     expect((b[0]![1] as { value: string }).value).toBe('4.40');
+  });
+});
+
+describe('story with agent and probe', () => {
+  it('saveStory -> loadStories keeps agent and probe', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'gp-story-'));
+    try {
+      const s: Story = {
+        id: 'S1', laws: ['L1'], steps: [{ kind: 'goto', path: '/hours' }],
+        agent: { answer: 'saved 3:24' }, probe: { law: 'L1', of: 'S2', value: '1.5' },
+      };
+      await saveStory(dir, 'hours', s);
+      expect(await loadStories(dir, 'hours')).toEqual([s]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

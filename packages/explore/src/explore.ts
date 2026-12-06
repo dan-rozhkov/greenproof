@@ -647,7 +647,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
           timeoutMs: o.stepTimeoutMs ?? 60_000,
         });
         if ('steps' in r) {
-          const [story] = adopt([{ id: '', laws: [...g.laws].sort(cmp), steps: r.steps }]);
+          const [story] = adopt([{ id: '', laws: [...g.laws].sort(cmp), steps: r.steps, ...(r.agent ? { agent: r.agent } : {}) }]);
           if (story) {
             adopted.push(story);
             progress(`История ${story.id}: записана (${r.steps.length} шагов)${r.cut ? `, обрыв: ${r.cut}` : ''}`);
