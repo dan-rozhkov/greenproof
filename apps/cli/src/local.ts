@@ -1,7 +1,8 @@
 import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
 import { ProxyAgent } from 'undici';
-import { checkStand, isLoopbackUrl, killAllActive, type Report, type StandCheck, type loadConfig } from '@greenproof/engine';
+import type { WalkOptions } from '@greenproof/explore';
+import { checkStand, isLoopbackUrl, killAllActive, proxyAppOptions, type GreenproofConfig, type Report, type StandCheck, type loadConfig } from '@greenproof/engine';
 
 /** Ошибка конфигурации или использования: код выхода 2. */
 export class UserError extends Error {}
@@ -215,4 +216,26 @@ export async function assertStandReachable(
   if (probe.code === 'stand_mismatch') throw new UserError(probe.message);
   if (probe.tls !== undefined) throw new UserError(`Сертификат стенда не принят: ${probe.tls}. Если это тестовый стенд, добавьте --insecure-tls`);
   throw new UserError(`Стенд недоступен: ${safeUrl}. Укажите доступный base_url или запустите агента в CI (модель B)`);
+}
+
+/** Опции обхода области для `explore`: вызов `walkArea` из CLI собирает их здесь, чтобы адреса API приложения не терялись. */
+export function exploreWalkOptions(
+  config: Pick<GreenproofConfig, 'app' | 'env' | 'run'>,
+  a: Pick<WalkOptions, 'dir' | 'entry' | 'forbid' | 'secrets'> & { baseUrl: string; login?: WalkOptions['login']; egressProxy?: string },
+): WalkOptions {
+  return {
+    dir: a.dir,
+    baseUrl: a.baseUrl,
+    entry: a.entry,
+    ...(a.login ? { login: a.login } : {}),
+    forbid: a.forbid,
+    secrets: a.secrets,
+    env: config.env,
+    insecureTls: config.app.insecure_tls,
+    ...(config.run.inherit_env ? { inheritEnv: true } : {}),
+    // ответы API на втором loopback-порту (или из app.origins) тоже попадают в наблюдения; хостед — пусто
+    app: proxyAppOptions(config.app.origins),
+    timeoutMs: 60_000,
+    ...(a.egressProxy ? { egressProxy: a.egressProxy } : {}),
+  };
 }

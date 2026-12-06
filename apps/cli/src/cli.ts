@@ -34,7 +34,7 @@ import {
 } from '@greenproof/engine';
 import { runCheck } from './check.js';
 import { runInit } from './init.js';
-import { UserError, changedTestFiles, confirmEstimate, defaultBaseRef, gitBase, installStopHandlers, localSummaryLines, openReport, probeStand, shouldOpenReport, softStopAllowed, stopExitCode } from './local.js';
+import { UserError, changedTestFiles, exploreWalkOptions, confirmEstimate, defaultBaseRef, gitBase, installStopHandlers, localSummaryLines, openReport, probeStand, shouldOpenReport, softStopAllowed, stopExitCode } from './local.js';
 import {
   LoginError,
   ModelAuthError,
@@ -550,19 +550,7 @@ program
     let sharedModel: ReturnType<typeof createModelClient> | undefined;
     const modelClient = () => (sharedModel ??= createModelClient({ model: cfg.model, budgetUsd: cfg.budget.model_usd, budgetTokens: cfg.budget.model_tokens, budgetUsdExplicit: cfg.model_usd_explicit, secrets }));
     try {
-      const walk: WalkResult | undefined = o.replay ? undefined : await walkArea({
-        dir,
-        baseUrl: url,
-        entry: areaCfg.entry,
-        ...(cfg.login ? { login: cfg.login } : {}),
-        forbid: cfg.forbid,
-        secrets,
-        env: config.env,
-        insecureTls: config.app.insecure_tls,
-        ...(config.run.inherit_env ? { inheritEnv: true } : {}),
-        timeoutMs: 60_000,
-        ...(egressProxy ? { egressProxy } : {}),
-      }).catch((e: unknown) => {
+      const walk: WalkResult | undefined = o.replay ? undefined : await walkArea(exploreWalkOptions(config, { dir, baseUrl: url, entry: areaCfg.entry, ...(cfg.login ? { login: cfg.login } : {}), forbid: cfg.forbid, secrets, ...(egressProxy ? { egressProxy } : {}) })).catch((e: unknown) => {
         if (e instanceof LoginError) throw e;
         throw new UserError(`Не удалось обойти область ${area}: ${String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 300)}. Если не установлен браузер: npx playwright install chromium`);
       });

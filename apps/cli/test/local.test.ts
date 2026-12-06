@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { GreenproofConfig, ProbeResult, Report } from '@greenproof/engine';
 import { noTrafficReasons } from '../src/check.js';
-import { installStopHandlers, changedTestFiles, defaultBaseRef, localSummaryLines, shouldOpenReport, softStopAllowed, stopExitCode } from '../src/local.js';
+import { exploreWalkOptions, installStopHandlers, changedTestFiles, defaultBaseRef, localSummaryLines, shouldOpenReport, softStopAllowed, stopExitCode } from '../src/local.js';
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, stdio: 'pipe' }).toString();
 function repo(branch: string | null): string {
@@ -167,5 +167,21 @@ describe('noTrafficReasons: loopback', () => {
   it('0.0.0.0 — loopback: нет подсказки про «не на loopback»', () => {
     expect(noTrafficReasons(cfg('http://0.0.0.0:3000'), probe).join('|')).not.toContain('не на loopback');
     expect(noTrafficReasons(cfg('https://staging.example.com'), probe).join('|')).toContain('не на loopback');
+  });
+});
+
+describe('exploreWalkOptions', () => {
+  const cfg = (origins: 'auto' | string[]) =>
+    ({ app: { insecure_tls: false, origins }, env: {}, run: { inherit_env: false } }) as unknown as Parameters<typeof exploreWalkOptions>[0];
+  const args = { dir: '/d', baseUrl: 'http://localhost:3000', entry: '/', forbid: [], secrets: [] } as unknown as Parameters<typeof exploreWalkOptions>[1];
+
+  it('loopback (auto): обход видит API на втором порту', () => {
+    expect(exploreWalkOptions(cfg('auto'), args).app).toEqual({ loopbackIsApp: true });
+  });
+  it('явные app.origins передаются в обход', () => {
+    expect(exploreWalkOptions(cfg(['http://localhost:4000']), args).app).toEqual({ appOrigins: ['http://localhost:4000'] });
+  });
+  it('хостед ([]): адресов приложения нет', () => {
+    expect(exploreWalkOptions(cfg([]), args).app).toEqual({});
   });
 });
