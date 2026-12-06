@@ -1,5 +1,5 @@
 // One explore attempt on an e2e-bench case: hunt (model builds and accepts laws) and regress (replay on other variants).
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { cp, mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +29,8 @@ export type AttemptRecord = {
   /** e2e-bench's own oracle looks at the last created entry only: informational, never used for the verdict. */
   benchOracle?: { reached: boolean; oracleHolds: boolean };
   benchOracleNote?: 'last-entry-only';
+  /** Regress only: all three records of one runRegress call share it, so retries never mix law sets. */
+  unitId?: string;
   laws: number;
   blindLaws: number;
   spentUsd: number;
@@ -349,7 +351,8 @@ export async function runRegress(root: string, c: ManifestCase, level: Level, re
         await host.stop().catch(() => undefined);
       }
     }
-    return records;
+    const unitId = randomUUID();
+    return records.map((r) => ({ ...r, unitId }));
   } finally {
     for (const d of dirs) await cleanWorkdir(d);
   }

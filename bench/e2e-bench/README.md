@@ -29,7 +29,7 @@ npm run bench -- score --mode hunt|regress --level blind|hinted [--split dev|hel
 - `smoke`: boots every case on `buggy` and `clean`, logs in and walks the area. No model. Mark cases that cannot boot (arm64, seeding over 15 minutes) as `status: unbootable` in `cases.yml`; `run` skips them.
 - `run`: needs Docker. Skips `unbootable` cases and every key already valid in `results/attempts.jsonl`, so a re-run after Ctrl-C or laptop sleep resumes. Each record is appended as soon as the attempt ends. Prints one line per attempt: `[12/69] firefly-running-balance buggy #2 ok findings buggy:1 7m12s $0.14`. In `regress` mode one unit is a `clean` hunt plus two replays (`--variants` is ignored). Exit 1 if an attempt is still invalid after the retries.
 - `judge`: judges counted findings of `buggy` against the bug and of `decoy` against the decoy. Results go to `results/judgements.jsonl`; judged findings are not judged again, `error` ones are. Human lines in `results/overrides.jsonl` win. Prints the judge spend.
-- `score`: prints the Markdown summary and writes `results/summary-<level>-<mode>-<split|all>.md`. `--model` defaults to `GREENPROOF_LLM_MODEL`.
+- `score`: prints the Markdown summary and writes `results/summary-<level>-<mode>-<split|all>-<model>.md`. `--model` defaults to `GREENPROOF_LLM_MODEL`.
 
 Examples:
 

@@ -68,7 +68,7 @@ function verdict(r: AttemptRecord, byKey: Map<string, Judgement>): Verdict {
   return { state: counted.length === 0 ? 'correct' : 'wrong', counted: counted.length, decoyHits };
 }
 
-export function score(records: AttemptRecord[], judgements: Judgement[], manifest: ManifestCase[], filter: ScoreFilter): Score {
+export function score(records: AttemptRecord[], judgements: Judgement[], manifest: ManifestCase[], filter: ScoreFilter, allRecords: AttemptRecord[] = records): Score {
   const split = new Map(manifest.map((m) => [m.id, m.split]));
   const byKey = new Map<string, Judgement>();
   // Append-only journal: the last model entry wins ('error' first, real answer later); a human entry always wins.
@@ -78,13 +78,19 @@ export function score(records: AttemptRecord[], judgements: Judgement[], manifes
     byKey.set(k, j);
   }
   const groups = new Map<string, { caseId: string; variant: Variant; rs: AttemptRecord[] }>();
+  // Cost covers every attempt ever made (superseded and invalid ones too); verdicts use the deduped records.
   let costUsd = 0;
+  for (const r of allRecords) {
+    if (r.level !== filter.level || r.mode !== filter.mode || r.model !== filter.model) continue;
+    const sp = split.get(r.caseId);
+    if (!sp || (filter.split && sp !== filter.split)) continue;
+    costUsd += r.spentUsd;
+  }
   let countedCostUsd = 0;
   for (const r of records) {
     if (r.level !== filter.level || r.mode !== filter.mode || r.model !== filter.model) continue;
     const sp = split.get(r.caseId);
     if (!sp || (filter.split && sp !== filter.split)) continue;
-    costUsd += r.spentUsd;
     if (!r.valid) continue;
     countedCostUsd += r.spentUsd;
     const k = `${r.caseId}|${r.variant}`;

@@ -102,9 +102,9 @@ const JudgementLine = z.object({
   why: z.string().default(''),
   source: z.enum(['model', 'human']).default('model'),
 });
-const OverrideLine = JudgementLine.extend({ match: z.boolean() });
+export const OverrideLine = JudgementLine.extend({ match: z.boolean() });
 
-function readJsonl(path: string, schema: z.ZodTypeAny = JudgementLine): Judgement[] {
+export function readJsonl(path: string, schema: z.ZodTypeAny = JudgementLine): Judgement[] {
   if (!existsSync(path)) return [];
   const out: Judgement[] = [];
   readFileSync(path, 'utf8')

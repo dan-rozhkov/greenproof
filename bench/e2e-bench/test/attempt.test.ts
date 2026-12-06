@@ -379,6 +379,16 @@ describe('ledger dedupe', () => {
     expect(out.map((r) => [r.key, r.valid, r.spentUsd])).toEqual([['k', true, 2], ['j', false, 6]]);
   });
 
+  it('regress units: the latest complete unit wins; with none complete nothing of the latest counts', () => {
+    const u = (id: string, bad: string[] = [], spent = 0): AttemptRecord[] =>
+      ['clean', 'buggy', 'decoy'].map((v) => ({ ...rec(`a|${v}`, !bad.includes(v), spent), variant: v as AttemptRecord['variant'], unitId: id }));
+    const mixed = latestValid([...u('u1', ['buggy']), ...u('u2', ['decoy'])]);
+    expect(mixed).toHaveLength(3);
+    expect(mixed.every((r) => !r.valid)).toBe(true);
+    const ok = latestValid([...u('u1', ['buggy']), ...u('u2', [], 7), ...u('u3', ['clean'])]);
+    expect(ok.map((r) => [r.unitId, r.valid])).toEqual([['u2', true], ['u2', true], ['u2', true]]);
+  });
+
   it('readRecords dedupes and skips unreadable lines with a warning', () => {
     const p = join(tmp, 'dup.jsonl');
     appendRecord(p, rec('k', true, 1));
