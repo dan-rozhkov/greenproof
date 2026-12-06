@@ -19,6 +19,12 @@ export interface AreaContext {
   spec?: SpecExcerpt[];
   /** Absolute root of the app's repository (`explore.repo`) where specs are searched. */
   repoRoot?: string;
+  /** Fields the cached `spec` was searched for (a later request for other fields searches again). */
+  specFields?: { key: string; keywords: string[] }[];
+  /** Absolute paths inside the repository that spec search skips (greenproof's own output). */
+  specExclude?: string[];
+  /** Absolute path of the login storage_state file: never read as a spec. */
+  specStateFile?: string;
 }
 
 export const MAX_FILE_CHARS = 8_000;
@@ -30,7 +36,18 @@ const SKIP_DIRS = new Set(['node_modules', '.git', 'dist']);
 const TEST_RE = /\.(spec|test)\.(ts|js|mjs)$/;
 const OPENAPI_RE = /^openapi\.(json|ya?ml)$/;
 /** Файлы с учётными данными в модель не уходят. */
-export const SECRET_GLOBS = ['**/.auth/**', '**/.env*', '**/*.pem', '**/*.key'];
+export const SECRET_GLOBS = [
+  '**/.auth/**', '**/.env*', '**/*.env', '**/*.pem', '**/*.key', '**/*.p12', '**/id_rsa*', '**/credentials*.json',
+  '**/secrets.*', '**/*.secret*', '**/.npmrc', '**/.pypirc', '**/docker-compose*', '**/compose.y*ml',
+];
+/** Any file whose name says it holds secrets or credentials. */
+export const SECRET_NAME_RE = /secret|credential/i;
+
+/** A file that must never reach the model: credential globs, secret-looking names and the login storage_state file. */
+export function isSecretFile(rel: string, stateFile?: string): boolean {
+  const base = rel.split('/').pop()!;
+  return rel === stateFile || SECRET_NAME_RE.test(base) || SECRET_GLOBS.some((g) => matchGlob(g, rel));
+}
 
 async function listFiles(root: string, maxDepth = Infinity): Promise<string[]> {
   const out: string[] = [];
@@ -85,7 +102,7 @@ export async function collectContext(opts: {
   const all = await listFiles(dir);
 
   const stateFile = opts.login && !('form' in opts.login) ? stripDot(opts.login.storage_state) : undefined;
-  const isSecret = (f: string): boolean => f === stateFile || SECRET_GLOBS.some((g) => matchGlob(g, f));
+  const isSecret = (f: string): boolean => isSecretFile(f, stateFile);
 
   const read = async (file: string): Promise<string | null> => {
     if (isSecret(file)) return null;

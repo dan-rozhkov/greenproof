@@ -60,6 +60,12 @@ describe('отчёт оракула', () => {
     expect(html).toContain('новый — проверьте');
   });
 
+  it('a relation law shows its evidence quote next to the source', () => {
+    const laws = [{ id: 'L1', text: 'Часы как ч:мм', status: 'draft' as const, endpoints: [], observes: [], source: 'docs/hours.md', kind: 'relation' as const, rule: 'r', evidence: 'Hours <b>are</b> entered' }];
+    const html = renderOracleHtml(report({ laws, findings: [finding] }));
+    expect(html).toContain('Цитата: Hours &lt;b&gt;are&lt;/b&gt; entered');
+  });
+
   it('слепые законы и сомнительные находки — в свёрнутых блоках, а не в «Багах»', () => {
     const html = renderOracleHtml(report({ blindLaws: [{ lawId: 'L1', reason: 'no-consistent-detected' }], findings: [{ ...finding, repeat: 'doubtful' }] }));
     const bugs = html.slice(html.indexOf('id="h-bugs"'), html.indexOf('id="h-laws"'));

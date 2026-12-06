@@ -20,6 +20,7 @@ const law = z.object({
   kind: z.literal('relation').optional(),
   conflicts: z.array(z.string()).optional(),
   rule: z.string().optional(),
+  evidence: z.string().optional(),
   output: z.string().optional(),
 });
 
@@ -180,7 +181,7 @@ function factText(f: ReportFinding['facts'][number]): string {
 function findingHtml(f: ReportFinding, laws: z.input<typeof law>[]): string {
   const l = laws.find((x) => x.id === f.law);
   const lawInfo = l
-    ? `<p class="mut">Закон ${esc(l.id)}: ${esc(l.text)}${l.rule ? `<br>Правило: ${esc(l.rule)}` : ''}<br>Источник: ${esc(l.source)}</p>`
+    ? `<p class="mut">Закон ${esc(l.id)}: ${esc(l.text)}${l.rule ? `<br>Правило: ${esc(l.rule)}` : ''}<br>Источник: ${esc(l.source)}${l.evidence ? `<br>Цитата: ${esc(l.evidence)}` : ''}</p>`
     : '';
   const prov = f.provisional ? ' · <span class="mut">закон не принят</span>' : '';
   const steps = f.steps.map((s, i) => `<li${i === f.step ? ' aria-current="step"' : ''}>${esc(stepText(s))}${i === f.step ? ' <strong>← здесь расхождение</strong>' : ''}</li>`).join('');

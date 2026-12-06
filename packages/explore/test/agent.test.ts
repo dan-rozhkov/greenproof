@@ -347,6 +347,14 @@ describe('relation laws in prompts', () => {
     expect(user).not.toContain('"probes"');
   });
 
+  it('writeOracle sends source and evidence of a relation so the oracle can follow them', async () => {
+    const { spy, model: m } = client([{ source: honest }]);
+    await writeOracle(ctx, [{ ...rel, source: 'docs/hours.md', evidence: 'Hours are entered as h:mm' }], [obs(0)], m, 'cart', {});
+    const user = spy.mock.calls[0]![0].user;
+    expect(user).toMatch(/"source": ?"docs\/hours.md"/);
+    expect(user).toMatch(/"evidence": ?"Hours are entered as h:mm"/);
+  });
+
   it('relationExcerpts: срез от заполнения до наблюдения после сохранения', () => {
     const ex = relationExcerpts([rel, laws[0]!], played);
     expect(ex).toHaveLength(1);

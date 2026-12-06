@@ -143,6 +143,10 @@ describe('отпечаток оракула', () => {
     expect(oracleFingerprint([...base].reverse(), [])).toBe(fp);
     expect(oracleFingerprint(base.map((l) => (l.id === 'L2' ? { ...l, text: `${l.text}!` } : l)), [])).not.toBe(fp);
     expect(oracleFingerprint(base.map((l) => (l.id === 'L2' ? { ...l, observes: [] } : l)), [])).not.toBe(fp);
+    const relation: Law = { id: 'L9', text: 't', status: 'draft', endpoints: [], observes: [], source: 'docs/a.md', evidence: 'quote one', kind: 'relation', rule: 'r' };
+    const rfp = oracleFingerprint([relation], []);
+    expect(oracleFingerprint([{ ...relation, evidence: 'quote two' }], [])).not.toBe(rfp);
+    expect(oracleFingerprint([{ ...relation, source: 'docs/b.md' }], [])).not.toBe(rfp);
     const fa = { law: 'L1', expected: 'a', actual: 'b', reason: 'r' };
     expect(oracleFingerprint(base, [fa])).not.toBe(fp);
     expect(oracleFingerprint(base, [{ ...fa, reason: 'r2' }])).not.toBe(oracleFingerprint(base, [fa]));

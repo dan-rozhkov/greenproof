@@ -5,7 +5,7 @@ import type { AreaContext } from '../src/context.js';
 import type { Law } from '../src/laws.js';
 import type { ModelClient } from '../src/model.js';
 import type { Locator, Observation, Step } from '../src/observe.js';
-import { draftRelations, RELATIONS_SYSTEM_PROMPT, type PlayedRec } from '../src/relations-draft.js';
+import { draftRelations, loadSpec, relationFields, RELATIONS_SYSTEM_PROMPT, type PlayedRec } from '../src/relations-draft.js';
 import { MAX_RELATIONS } from '../src/relation.js';
 
 const DOC = 'Hours are entered as decimal hours (2.5) or as h:mm.\nThey are shown in the list as h:mm.';
@@ -97,6 +97,42 @@ describe('draftRelations', () => {
     r.recorded.observations[0]!.aria = '- main:\n  - textbox "Duration":\n    - /placeholder: 0:00';
     await run([], [r], [], {}, c);
     expect(c.spec!.map((e) => e.file)).toContain('tests/Utils/DurationTest.php');
+  });
+  it('rejects thin evidence: shorter than 12 characters or a single token', async () => {
+    const c: AreaContext = { ...ctx, spec: [{ file: 'docs/hours.md', kind: 'doc', fields: [], text: 'Hours are entered as decimal hours.\nRoundingModeDefaultValue' }] };
+    const r = await run([rel({ evidence: 'Hours' }), rel({ text: 'b', evidence: 'RoundingModeDefaultValue' }), rel({ text: 'c', evidence: 'Hours are entered as decimal hours.' })], undefined, [], {}, c);
+    expect(r.dropped.map((d) => d.reason)).toEqual(['evidence-not-in-source', 'evidence-not-in-source']);
+    expect(r.drafts).toHaveLength(1);
+  });
+  it('a placeholder takes its name from the parent control only', async () => {
+    const root = fileURLToPath(new URL('./fixtures/spec-repo', import.meta.url));
+    const c: AreaContext = { ...ctx, spec: undefined, repoRoot: root };
+    const r = rec('S1', '1.5', true, undefined, { kind: 'placeholder', value: '0:00' });
+    // the nearest line above with smaller indentation is the unnamed generic: the sibling "Duration" must not leak in
+    r.recorded.observations[0]!.aria = '- main:\n  - textbox "Duration":\n  - generic:\n    - /placeholder: 0:00';
+    await run([], [r], [], {}, c);
+    expect(c.spec).toEqual([]);
+  });
+  it('openapi is sent and can be cited as a source', async () => {
+    const c: AreaContext = { ...ctx, spec: [], openapi: 'paths:\n  /api/t:\n    description: seconds are stored as integers' };
+    const cap: { payload?: any } = {};
+    const r = await run([rel({ source: 'openapi', evidence: 'seconds are stored as integers' })], undefined, [], cap, c);
+    expect(r.drafts).toHaveLength(1);
+    expect(cap.payload.openapi).toContain('seconds are stored');
+    expect(cap.payload.sources).toContain('openapi');
+  });
+  it('relationFields and loadSpec: relation laws alone (no drafting) fill ctx.spec, and a new field searches again', async () => {
+    const root = fileURLToPath(new URL('./fixtures/spec-repo', import.meta.url));
+    const law: Law = { id: 'L1', text: 't', status: 'draft', endpoints: [], observes: [], source: 's', kind: 'relation', rule: 'r', input: { page: '/', locator: { kind: 'role', role: 'textbox', name: 'Duration' } } };
+    const c: AreaContext = { ...ctx, spec: undefined, repoRoot: root, truncated: [] };
+    await loadSpec(c, relationFields([law], []));
+    expect(c.spec!.map((e) => e.file)).toContain('tests/Utils/DurationTest.php');
+    const before = c.spec;
+    await loadSpec(c, relationFields([law], []));
+    expect(c.spec).toBe(before);
+    await loadSpec(c, [{ key: 'other', keywords: ['format'] }]);
+    expect(c.spec).not.toBe(before);
+    expect(c.specFields!.map((f) => f.key)).toContain('other');
   });
   it('no spec, tests, sources or hints: the model is not called', async () => {
     const cap: { calls?: number } = {};

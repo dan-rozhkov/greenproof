@@ -102,3 +102,78 @@ describe('findSpecs', () => {
     }
   });
 });
+
+describe('findSpecs safety and scale', () => {
+  async function repo(files: Record<string, string>): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), 'spec-'));
+    for (const [f, text] of Object.entries(files)) {
+      await mkdir(join(dir, f.split('/').slice(0, -1).join('/') || '.'), { recursive: true });
+      await writeFile(join(dir, f), text);
+    }
+    return dir;
+  }
+  const widget = [{ key: 'w', keywords: ['widget'] }];
+  const text = 'the widget rounds up to the next minute\n';
+
+  it('skips excluded paths (greenproof output) and generated directories', async () => {
+    const dir = await repo({
+      'greenproof/laws/a.md': text, 'out-dir/report.md': text, '.greenproof/x.md': text, '.venv/lib/x.md': text,
+      '.next/x.md': text, 'target/x.md': text, 'public/assets/x.md': text, 'docs/widget.md': text,
+    });
+    try {
+      const { excerpts } = await findSpecs({ root: dir, fields: widget, exclude: [join(dir, 'greenproof'), join(dir, 'out-dir')] });
+      expect(excerpts.map((e) => e.file)).toEqual(['docs/widget.md']);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never reads credential files nor the login storage_state', async () => {
+    const dir = await repo({
+      'docs/widget.md': text, 'id_rsa': text, 'keys/a.p12': text, 'credentials.prod.json': text, 'secrets.yml': text,
+      'a.secret.txt': text, '.npmrc': text, 'docker-compose.yml': text, 'config/my-Credential-widget.md': text,
+      'auth/state.json': text, '.env.local': text,
+    });
+    try {
+      const { excerpts } = await findSpecs({ root: dir, fields: widget, stateFile: join(dir, 'auth/state.json') });
+      expect(excerpts.map((e) => e.file)).toEqual(['docs/widget.md']);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('masks lines that assign a literal secret value', async () => {
+    const dir = await repo({ 'docs/widget.md': 'widget setup\napi_key = abc123\nPASSWORD: hunter2\nwidget token=\"xyz\"\nwidget stays\n' });
+    try {
+      const { excerpts } = await findSpecs({ root: dir, fields: widget });
+      expect(excerpts[0]!.text).not.toMatch(/abc123|hunter2|xyz/);
+      expect(excerpts[0]!.text).toContain('<masked>');
+      expect(excerpts[0]!.text).toContain('widget stays');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('caps the scanned files and says so', async () => {
+    const dir = await repo({ 'a.md': text, 'b.md': text, 'c.md': text });
+    try {
+      const r = await findSpecs({ root: dir, fields: widget, maxFiles: 2 });
+      expect(r.truncated.join('\n')).toContain('first 2 files');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('searches non-Latin words and still splits ASCII camelCase', async () => {
+    expect(fieldKeywords({ kind: 'role', role: 'textbox', name: 'Длительность работы' })).toEqual(['длительность', 'работы']);
+    expect(fieldKeywords({ kind: 'role', role: 'textbox', name: 'ÜberStunden' })).toEqual(['über', 'stunden']);
+    expect(fieldKeywords({ kind: 'placeholder', value: 'unitPrice' })).toEqual(['unit', 'price']);
+    const dir = await repo({ 'docs/длительность.md': 'Длительность округляется вверх до минуты\n' });
+    try {
+      const { excerpts } = await findSpecs({ root: dir, fields: [{ key: 'd', keywords: ['длительность'] }] });
+      expect(excerpts[0]!.text).toContain('Длительность округляется');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

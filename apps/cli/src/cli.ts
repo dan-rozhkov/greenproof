@@ -615,7 +615,7 @@ program
             if (mode && !process.env.GREENPROOF_MODEL_CASSETTE) throw new UserError('GREENPROOF_MODEL_CASSETTE не задан для режима кассеты');
             const model = modelClient();
             const ctx = await collectContext({ dir, area, areaCfg, walk: walk!, ...(cfg.login ? { login: cfg.login } : {}) });
-            oracleReport = await runExplore({ ...common, model, walk: walk!, context: ctx });
+            oracleReport = await runExplore({ ...common, model, walk: walk!, context: ctx, outDir: resolve(o.out) });
           }
         } catch (e) {
           if (killedBy) {

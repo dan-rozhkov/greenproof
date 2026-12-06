@@ -27,7 +27,7 @@ import { OracleReportSchema, stepSchema, type OracleReport, type ReportFinding }
 import { playStory, type PlayOptions, type PlayResult, type Story } from './player.js';
 import type { recordGoal } from './recorder.js';
 import { MAX_PROBES_PER_RUN, MAX_RELATIONS, probeSeqSeed, probeStories, saveIndex } from './relation.js';
-import { draftRelations, type PlayedRec } from './relations-draft.js';
+import { draftRelations, loadSpec, relationFields, type PlayedRec } from './relations-draft.js';
 import { FINAL_SELF_CHECK_BUDGET_MS, selfCheck, type BlindReason, type SelfCheckRow } from './selfcheck.js';
 import { checkSuite, type CheckSuiteOptions, type SuiteVerdict } from './suitecheck.js';
 import { walkArea, type WalkResult } from './walk.js';
@@ -49,6 +49,8 @@ export interface ExploreRunOptions {
   context?: AreaContext;
   /** Каталог для временных файлов движка (по умолчанию создаётся и удаляется). */
   workDir?: string;
+  /** Report output directory (`--out`); spec search skips it when it lies inside the repository. */
+  outDir?: string;
   proxyPort?: number;
   /** Секунды на шаг проигрывателя (по умолчанию 60). */
   stepTimeoutMs?: number;
@@ -428,7 +430,7 @@ export function oracleFingerprint(laws: Law[], falseAlarms: { law: string; expec
   const data = {
     stepFormat: ORACLE_STEP_FORMAT,
     laws: laws
-      .map((l) => ({ id: l.id, status: l.status, kind: l.kind ?? 'fact', text: l.text, observes: l.observes, input: l.input ?? null, rule: l.rule ?? null, output: l.output ?? null, examples: l.examples ?? null }))
+      .map((l) => ({ id: l.id, status: l.status, kind: l.kind ?? 'fact', text: l.text, observes: l.observes, input: l.input ?? null, rule: l.rule ?? null, output: l.output ?? null, examples: l.examples ?? null, ...(isRelation(l) ? { source: l.source, evidence: l.evidence ?? null } : {}) }))
       .sort((a, b) => cmp(a.id, b.id)),
     falseAlarms: falseAlarms.map((f) => [f.law, f.expected, f.actual, f.reason ?? '']).sort((a, b) => cmp(JSON.stringify(a), JSON.stringify(b))),
   };
@@ -486,6 +488,9 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     const walk = await ensureWalk(o);
     const context = o.context ?? (await collectContext({ dir: o.dir, area: o.area, areaCfg: o.areaCfg, walk, ...(o.cfg.login ? { login: o.cfg.login } : {}) }));
     context.repoRoot ??= resolve(o.dir, o.cfg.repo ?? '.');
+    // greenproof's own output (laws, oracles, stories, findings, reports) is not the app's specification
+    context.specExclude ??= [join(o.dir, 'greenproof'), join(o.dir, '.greenproof'), ...(o.outDir ? [resolve(o.outDir)] : [])];
+    if (o.cfg.login && !('form' in o.cfg.login)) context.specStateFile ??= resolve(o.dir, o.cfg.login.storage_state);
     if (context.truncated.length > 0) degraded.add('context-truncated');
     const recorded = walkObservations(walk);
 
@@ -558,6 +563,8 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
         }
       }
       if (!built) {
+        // the oracle follows the rule sources of active relation laws: they need the spec excerpts too
+        if (laws.some(isRelation)) await loadSpec(context, relationFields(laws, []));
         const res = await writeOracle(context, laws, recorded.observations, model, o.area, {
           ...(currentSource ? { current: currentSource } : {}),
           ...(falseAlarms.length ? { falseAlarms } : {}),
@@ -873,6 +880,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     if (sighted.size > 0 && budgetOk && !c.signal?.aborted && remaining > 0 && !c.degraded.has('model-budget')) {
       screens = newScreens(walk, played.map((p) => ({ story: p.story, recorded: p.res.recorded })), o.secrets);
       const excerpts = relationExcerpts(laws, playedRecs());
+      if (laws.some(isRelation)) await loadSpec(context, relationFields(laws, playedRecs()));
       const relHash = relationsHash(laws);
       // relations need a rewrite unless the oracle file was reused and already written with excerpts for this relation set
       const relNeedsRefresh = excerpts.length > 0 && !(reused && currentRelations === relHash);

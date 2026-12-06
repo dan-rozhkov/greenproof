@@ -71,7 +71,7 @@ const oneLine = (e: unknown): string => String((e as Error)?.message ?? e).split
 
 const lawView = (l: Law) =>
   isRelation(l)
-    ? { id: l.id, text: l.text, endpoints: l.endpoints, observes: l.observes, kind: l.kind, input: l.input, rule: l.rule, output: l.output, examples: l.examples }
+    ? { id: l.id, text: l.text, endpoints: l.endpoints, observes: l.observes, kind: l.kind, input: l.input, rule: l.rule, output: l.output, examples: l.examples, source: l.source, evidence: l.evidence }
     : { id: l.id, text: l.text, endpoints: l.endpoints, observes: l.observes };
 
 export const MAX_EXCERPTS_PER_LAW = 3;

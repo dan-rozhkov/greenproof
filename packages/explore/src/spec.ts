@@ -1,7 +1,6 @@
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { join } from 'node:path';
-import { matchGlob } from '@greenproof/engine';
-import { SECRET_GLOBS } from './context.js';
+import { join, sep } from 'node:path';
+import { isSecretFile } from './context.js';
 import type { Locator } from './observe.js';
 
 export interface SpecExcerpt {
@@ -19,8 +18,15 @@ const CONTEXT_LINES = 6;
 const MAX_FILE_BYTES = 1_000_000;
 const MAX_CONTENT_SCORE = 10;
 const GAP_LINE = '...';
+export const MAX_SCANNED_FILES = 20_000;
+const MASKED = '<masked>';
+const SECRET_LINE = /(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+/i;
 
-const SKIP_DIRS = new Set(['node_modules', 'vendor', '.git', 'dist', 'build', 'var', 'cache', '.cache', 'coverage']);
+const SKIP_DIRS = new Set([
+  'node_modules', 'vendor', '.git', 'dist', 'build', 'var', 'cache', '.cache', 'coverage', '.venv', 'venv', '__pycache__',
+  '.next', '.nuxt', 'target', 'out', 'storage', '.idea', '.gradle', '.greenproof',
+]);
+const SKIP_PATHS = ['public/build', 'public/assets'];
 const SKIP_FILES = /(^|\/)(package-lock\.json|composer\.lock|yarn\.lock|pnpm-lock\.yaml)$|\.(lock|map)$/;
 const STOP_WORDS = new Set([
   'form', 'edit', 'input', 'field', 'name', 'select', 'textbox', 'combobox', 'button', 'create', 'new', 'save',
@@ -33,8 +39,8 @@ const KIND_BONUS: Record<SpecExcerpt['kind'], number> = { test: 6, schema: 4, do
 export function fieldKeywords(locator: Locator): string[] {
   const raw = locator.kind === 'role' ? (locator.name ?? '') : locator.value;
   const words = raw
-    .replace(/([a-z])([A-Z])/g, '$1 $2')
-    .split(/[^A-Za-z]+/)
+    .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
+    .split(/[^\p{L}]+/u)
     .map((w) => w.toLowerCase())
     .filter((w) => w.length >= 3 && !STOP_WORDS.has(w));
   return [...new Set(words)];
@@ -55,12 +61,18 @@ function kindOf(file: string): SpecExcerpt['kind'] {
   return 'code';
 }
 
+/** Lines that assign a literal value to a password, secret, token or API key never leave the machine. */
+function maskSecrets(text: string): string {
+  return text.split('\n').map((l) => (SECRET_LINE.test(l) ? MASKED : l)).join('\n');
+}
+
 function looksMinified(text: string): boolean {
   return text.slice(0, 8192).split('\n').some((l) => l.length > 1000);
 }
 
-async function listFiles(root: string): Promise<string[]> {
+async function listFiles(root: string, exclude: Set<string>, stateFile: string | undefined, max: number): Promise<{ files: string[]; capped: boolean }> {
   const out: string[] = [];
+  let capped = false;
   async function go(rel: string): Promise<void> {
     let entries;
     try {
@@ -68,26 +80,32 @@ async function listFiles(root: string): Promise<string[]> {
     } catch {
       return;
     }
-    for (const e of entries) {
+    for (const e of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      if (out.length >= max) {
+        capped = true;
+        return;
+      }
       const r = rel ? `${rel}/${e.name}` : e.name;
+      const abs = join(root, r);
+      if (exclude.has(abs)) continue;
       if (e.isDirectory()) {
-        if (!SKIP_DIRS.has(e.name) && r !== 'public/build' && !r.endsWith('/public/build')) await go(r);
-      } else if (e.isFile() && !SKIP_FILES.test(r) && !SECRET_GLOBS.some((g) => matchGlob(g, r))) out.push(r);
+        if (!SKIP_DIRS.has(e.name) && !SKIP_PATHS.some((p) => r === p || r.endsWith(`/${p}`))) await go(r);
+      } else if (e.isFile() && !SKIP_FILES.test(r) && !isSecretFile(r, stateFile)) out.push(r);
     }
   }
   await go('');
-  return out.sort();
+  return { files: out.sort(), capped };
 }
 
-const isLetter = (c: string | undefined): boolean => c !== undefined && /[A-Za-z]/.test(c);
+const isLetter = (c: string | undefined): boolean => c !== undefined && /\p{L}/u.test(c);
 
 /** Whole-word, case-insensitive hit of `kw` at `i`; camelCase boundaries (parseDuration, DurationTest) count. */
 function isWordAt(text: string, i: number, len: number): boolean {
   const prev = text[i - 1];
   const next = text[i + len];
   const first = text[i]!;
-  const prevOk = !isLetter(prev) || (prev !== undefined && /[a-z]/.test(prev) && /[A-Z]/.test(first));
-  const nextOk = !(next !== undefined && /[a-z]/.test(next));
+  const prevOk = !isLetter(prev) || (prev !== undefined && /\p{Ll}/u.test(prev) && /\p{Lu}/u.test(first));
+  const nextOk = !(next !== undefined && /\p{Ll}/u.test(next));
   return prevOk && nextOk;
 }
 
@@ -185,14 +203,23 @@ export async function findSpecs(opts: {
   root: string;
   fields: { key: string; keywords: string[] }[];
   budgetChars?: number;
+  /** Absolute paths (files or folders) to skip: greenproof's own output must not become evidence. */
+  exclude?: string[];
+  /** Absolute path of the login storage_state file. */
+  stateFile?: string;
+  /** Scan cap (default MAX_SCANNED_FILES). */
+  maxFiles?: number;
 }): Promise<{ excerpts: SpecExcerpt[]; truncated: string[] }> {
   const budget = opts.budgetChars ?? SPEC_TOTAL_CHARS;
   const fields = opts.fields.filter((f) => f.keywords.length > 0);
   if (!fields.length) return { excerpts: [], truncated: [] };
-  const files = await listFiles(opts.root);
+  const exclude = new Set((opts.exclude ?? []).map((p) => (p.endsWith(sep) ? p.slice(0, -1) : p)));
+  const state = opts.stateFile && opts.stateFile.startsWith(opts.root + sep) ? opts.stateFile.slice(opts.root.length + 1).split(sep).join('/') : undefined;
+  const listed = await listFiles(opts.root, exclude, state, opts.maxFiles ?? MAX_SCANNED_FILES);
+  const files = listed.files;
+  const notes: string[] = listed.capped ? [`spec search: scanned only the first ${opts.maxFiles ?? MAX_SCANNED_FILES} files of the repository`] : [];
 
-  // One pass over the repository: a candidate per file and field.
-  const texts = new Map<string, string>();
+  // One pass over the repository: a candidate per file and field. Texts are not kept: selected files are re-read.
   const perField: Candidate[][] = fields.map(() => []);
   const BATCH = 64;
   for (let b = 0; b < files.length; b += BATCH) {
@@ -223,7 +250,6 @@ export async function findSpecs(opts: {
           });
           if (perKw.every((x) => x === 0)) return;
           perField[i]!.push({ file, kind, perKw, score: 0 });
-          texts.set(file, text);
         });
       }),
     );
@@ -253,12 +279,18 @@ export async function findSpecs(opts: {
   });
 
   const excerpts: SpecExcerpt[] = [];
-  const truncated: string[] = [];
+  const truncated: string[] = [...notes];
   let used = 0;
   const byKey = new Map(fields.map((f) => [f.key, f.keywords]));
   for (const [file, e] of chosen) {
     const keywords = [...new Set(e.fields.flatMap((k) => byKey.get(k) ?? []))];
-    const text = excerptOf(texts.get(file)!, keywords);
+    let full: string;
+    try {
+      full = (await readFile(join(opts.root, file))).toString('utf8');
+    } catch {
+      continue;
+    }
+    const text = maskSecrets(excerptOf(full, keywords));
     if (!text) continue;
     if (used + text.length > budget) {
       truncated.push(`${file}: spec excerpt for ${e.fields.join(', ')} did not fit (limit ${budget} characters)`);

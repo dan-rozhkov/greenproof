@@ -124,14 +124,26 @@ function limitProbes(probes: Probe[]): Probe[] {
 }
 
 const collapse = (s: string): string => s.replace(/\s+/g, ' ').trim();
+const MIN_EVIDENCE_CHARS = 12;
+const MIN_EVIDENCE_TOKENS = 2;
+
+/** A quote too short or too thin to count as evidence ("hours", "5") would match any source. */
+function thinEvidence(evidence: string): boolean {
+  const c = collapse(evidence);
+  return c.length < MIN_EVIDENCE_CHARS || (c.match(/[\p{L}\p{N}]+/gu) ?? []).length < MIN_EVIDENCE_TOKENS;
+}
 
 /** Accessible name of the control whose placeholder is `value`: `- textbox "Hours":` followed by `- /placeholder: 0:00`. */
 function nameByPlaceholder(aria: string, value: string): string | undefined {
   const lines = aria.split('\n');
   const at = lines.findIndex((l) => /^\s*-\s*\/placeholder:/.test(l) && l.slice(l.indexOf(':') + 1).trim().replace(/^"|"$/g, '') === value);
-  for (let i = at - 1; at >= 0 && i >= 0 && i >= at - 4; i--) {
-    const m = /^\s*-\s*[a-z]+\s+"([^"]+)"/.exec(lines[i]!);
-    if (m) return m[1];
+  if (at < 0) return undefined;
+  const indent = (l: string): number => l.length - l.trimStart().length;
+  const own = indent(lines[at]!);
+  // only the parent control (the nearest line above with a smaller indentation) names the placeholder
+  for (let i = at - 1; i >= 0; i--) {
+    if (lines[i]!.trim() === '' || indent(lines[i]!) >= own) continue;
+    return /^\s*-\s*[a-z]+\s+"([^"]+)"/.exec(lines[i]!)?.[1];
   }
   return undefined;
 }
@@ -162,6 +174,40 @@ function inputFields(played: PlayedRec[]): { key: string; keywords: string[] }[]
   return [...out].map(([key, keywords]) => ({ key, keywords }));
 }
 
+/** Searches the app's repository for the fields and caches the excerpts on the context; searches again only for fields not covered yet. */
+export async function loadSpec(ctx: AreaContext, fields: { key: string; keywords: string[] }[]): Promise<void> {
+  if (!ctx.repoRoot) {
+    ctx.spec ??= [];
+    return;
+  }
+  // a spec set from outside (no recorded fields) is used as is
+  if (ctx.spec !== undefined && !ctx.specFields) return;
+  const have = new Map((ctx.specFields ?? []).map((f) => [f.key, f]));
+  if (ctx.spec !== undefined && fields.every((f) => have.has(f.key))) return;
+  for (const f of fields) have.set(f.key, f);
+  const all = [...have.values()];
+  const found = await findSpecs({
+    root: ctx.repoRoot,
+    fields: all,
+    ...(ctx.specExclude ? { exclude: ctx.specExclude } : {}),
+    ...(ctx.specStateFile ? { stateFile: ctx.specStateFile } : {}),
+  });
+  ctx.spec = found.excerpts;
+  ctx.specFields = all;
+  for (const t of found.truncated) if (!ctx.truncated.includes(t)) ctx.truncated.push(t);
+}
+
+/** Fields of the relation laws: their input locators plus the played fills. */
+export function relationFields(laws: Law[], played: PlayedRec[]): { key: string; keywords: string[] }[] {
+  const out = new Map(inputFields(played).map((f) => [f.key, f.keywords]));
+  for (const l of laws) {
+    if (!isRelation(l) || !l.input) continue;
+    const key = locatorKey({ kind: 'fill', locator: l.input.locator, value: '' });
+    if (key && !out.has(key)) out.set(key, fieldKeywords(l.input.locator));
+  }
+  return [...out].map(([key, keywords]) => ({ key, keywords }));
+}
+
 export async function draftRelations(
   ctx: AreaContext,
   laws: Law[],
@@ -170,20 +216,15 @@ export async function draftRelations(
   area: string,
   secrets: string[],
 ): Promise<{ drafts: Draft[]; dropped: { text: string; reason: string }[]; skipped?: 'no-spec' }> {
-  if (ctx.spec === undefined) {
-    if (ctx.repoRoot) {
-      const found = await findSpecs({ root: ctx.repoRoot, fields: inputFields(played) });
-      ctx.spec = found.excerpts;
-      ctx.truncated.push(...found.truncated);
-    } else ctx.spec = [];
-  }
+  await loadSpec(ctx, inputFields(played));
   // the text each named source can be quoted from
   const texts = new Map<string, string>();
   const addText = (file: string, text: string): void => void texts.set(file, `${texts.get(file) ?? ''}\n${text}`);
-  for (const e of ctx.spec) addText(e.file, e.text);
+  for (const e of ctx.spec ?? []) addText(e.file, e.text);
   for (const t of ctx.tests) addText(t.file, t.text);
   for (const t of ctx.source) addText(t.file, t.text);
   if (ctx.hints) addText('hints', ctx.hints);
+  if (ctx.openapi) addText('openapi', ctx.openapi);
   if (texts.size === 0) return { drafts: [], dropped: [], skipped: 'no-spec' };
   const stories = pickStories(played.flatMap((p) => {
     const s = storyPayload(p, secrets);
@@ -199,6 +240,7 @@ export async function draftRelations(
         id: l.id, kind: isRelation(l) ? 'relation' : 'fact', status: l.status, text: l.text, ...(l.rule ? { rule: l.rule } : {}),
       })),
       spec: ctx.spec,
+      openapi: ctx.openapi,
       hints: ctx.hints,
       tests: ctx.tests,
       source: ctx.source,
@@ -236,7 +278,7 @@ export async function draftRelations(
       drop('source-not-in-context');
       continue;
     }
-    if (!collapse(sourceText).includes(collapse(r.evidence))) {
+    if (thinEvidence(r.evidence) || !collapse(sourceText).includes(collapse(r.evidence))) {
       drop('evidence-not-in-source');
       continue;
     }
