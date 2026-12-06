@@ -150,7 +150,7 @@ explore:
   budget: { stories: 120, browser_minutes: 60, model_usd: 5, model_tokens: 300000 }
   model:                               # план 3, сделано; пример для проверки (код не привязан к провайдеру)
     base_url: https://openrouter.ai/api/v1
-    id: deepseek/deepseek-v4.1-flash
+    id: qwen/qwen4-35b-a3b
     api_key_env: OPENROUTER_API_KEY    # по умолчанию GREENPROOF_LLM_API_KEY
     structured: json_schema            # json_schema | json_object | prompt (по умолчанию json_schema)
     # reasoning_effort: low|medium|high
@@ -298,7 +298,7 @@ export type Fact =
 - Нужна в шагах 2 (сделано), 3, 5. Не нужна в 6–9 и в `--replay`.
 - **Решение владельца 2026-12-05:** формат OpenAI Chat Completions, любой провайдер (OpenRouter, Ollama, свой шлюз),
   пакет `openai`, без Anthropic SDK. **Модели по умолчанию в коде нет.** Для примеров, ручной проверки и оценки
-  стоимости берём OpenRouter, `deepseek/deepseek-v4.1-flash`, `base_url: https://openrouter.ai/api/v1`, ключ в `OPENROUTER_API_KEY`
+  стоимости берём OpenRouter, `qwen/qwen4-35b-a3b`, `base_url: https://openrouter.ai/api/v1`, ключ в `OPENROUTER_API_KEY`
   (`explore.model.api_key_env`). Настройки: `explore.model` (`base_url`, `id`, `api_key_env`, `structured`,
   `reasoning_effort`, `price`, `headers`, `extra_body`, `max_tokens_param`) и env `GREENPROOF_LLM_BASE_URL|MODEL|API_KEY`;
   не задано → `ModelConfigError`, код 2.
@@ -317,7 +317,7 @@ export type Fact =
   `<purpose>.json`, поэтому у каждого вызова модели свой `purpose` (`^[A-Za-z0-9][A-Za-z0-9_-]*$`). В `replay` ключ и модель не нужны;
   несовпадение `promptHash` даёт предупреждение, а не ошибку. Автотесты, включая приёмку на демо-корзине, идут на кассете:
   офлайн, бесплатно, стабильно. Прогон на живой модели — ручной, перед релизом, `npm run accept:live` (по умолчанию OpenRouter и
-  `deepseek/deepseek-v4.1-flash`; нужен ключ `GREENPROOF_LLM_API_KEY` или `OPENROUTER_API_KEY`).
+  `qwen/qwen4-35b-a3b`; нужен ключ `GREENPROOF_LLM_API_KEY` или `OPENROUTER_API_KEY`).
 
 ### Что меняется в движке
 

@@ -123,7 +123,7 @@ explore:
   budget: { model_usd: 5, model_tokens: 300000 }
   model:                           # см. «Модель» ниже
     base_url: https://openrouter.ai/api/v1
-    id: deepseek/deepseek-v4.1-flash
+    id: qwen/qwen4-35b-a3b
 ```
 
 ```bash
@@ -164,7 +164,7 @@ OpenRouter:
 explore:
   model:
     base_url: https://openrouter.ai/api/v1
-    id: deepseek/deepseek-v4.1-flash
+    id: qwen/qwen4-35b-a3b
     api_key_env: OPENROUTER_API_KEY
     headers: { HTTP-Referer: https://example.com, X-Title: greenproof }
 ```
@@ -291,3 +291,7 @@ TypeScript; исполняется только в дочернем процес
 отчёт частичный (`partial: true`), а не обрыв. Проверка на живой модели вручную:
 `OPENROUTER_API_KEY=... npm run accept:live` (в конце три прогона по демо-корзине с тремя
 посеянными багами; печатает токены, стоимость, найденные и подозрительные находки).
+Модель по умолчанию — `qwen/qwen4-35b-a3b` (перекрывается `GREENPROOF_LLM_MODEL`); правила корзины
+передаются в `hints` области (`GREENPROOF_ACCEPT_HINTS=0` — без них). Приёмка проходит, если каждый
+баг найден хотя бы в одном из трёх прогонов и ложных кандидатов не больше одного на прогон.
+`GREENPROOF_ACCEPT_KEEP=1` оставляет каталоги прогонов для разбора.

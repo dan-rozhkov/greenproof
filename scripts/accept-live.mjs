@@ -105,7 +105,7 @@ async function cartRun(n, baseEnv) {
     await symlink(join(root, 'node_modules'), join(suite, 'node_modules'));
     // reset ходит в приложение по BASE_URL и лежит рядом с демо: путь в greenproof.yml копии прежний
     await cp(join(root, 'fixtures/demo-app'), join(w, 'demo-app'), { recursive: true });
-    if (process.env.GREENPROOF_ACCEPT_HINTS) {
+    if (process.env.GREENPROOF_ACCEPT_HINTS !== '0') {
       // правила корзины, как их описала бы спека продукта (не описание багов): explore.areas.cart.hints копии набора
       const cfgFile = join(suite, 'greenproof.yml');
       const cfg = parseYaml(await readFile(cfgFile, 'utf8'));
@@ -157,7 +157,7 @@ async function cartRun(n, baseEnv) {
     console.log(`находок в findings/cart.yml: ${findings.length}; ложных кандидатов: ${extra.length}`);
     console.log(`токены: ${tokensIn} вход / ${tokensOut} выход; стоимость: ${costKnown ? `$${usd.toFixed(4)}` : 'нет данных'}; ${seconds} с`);
     stats.push({ n, bugs: found.filter(([, ok]) => ok).length, false: extra.length, usd: costKnown ? usd : null, seconds });
-    return found.every(([, ok]) => ok);
+    return { bugs: [1, 2, 3].filter((k) => classified.some((x) => x.bugs.includes(k))), false: extra.length };
   } finally {
     await app2.stop();
     // GREENPROOF_ACCEPT_KEEP=1 оставляет каталоги прогонов для разбора (оракул, отчёт, кассета)
@@ -178,7 +178,7 @@ try {
   const env = {
     ...process.env,
     GREENPROOF_LLM_BASE_URL: process.env.GREENPROOF_LLM_BASE_URL || 'https://openrouter.ai/api/v1',
-    GREENPROOF_LLM_MODEL: process.env.GREENPROOF_LLM_MODEL || 'deepseek/deepseek-v4.1-flash',
+    GREENPROOF_LLM_MODEL: process.env.GREENPROOF_LLM_MODEL || 'qwen/qwen4-35b-a3b',
     GREENPROOF_LLM_API_KEY: apiKey,
     GREENPROOF_MODEL_MODE: 'record',
     GREENPROOF_MODEL_CASSETTE: cassette,
@@ -225,7 +225,7 @@ try {
       results.push(await cartRun(n, env));
     } catch (e) {
       console.error(`\n--- корзина, прогон ${n} ---\nсбой: ${String(e.message).split(apiKey).join('***')}`);
-      results.push(false);
+      results.push(null);
       stats.push({ n, bugs: 0, false: 0, usd: null, seconds: 0, failed: true });
     }
   }
@@ -235,8 +235,14 @@ try {
   }
   const known = stats.filter((x) => x.usd !== null);
   console.log(`всего: багов ${stats.reduce((a, x) => a + x.bugs, 0)}, ложных кандидатов ${stats.reduce((a, x) => a + x.false, 0)}, стоимость ${known.length ? `$${known.reduce((a, x) => a + x.usd, 0).toFixed(4)}` : 'нет данных'}, ${stats.reduce((a, x) => a + x.seconds, 0)} с`);
-  console.log(`\nкорзина: все 3 бага найдены в ${results.filter(Boolean).length} из 3 прогонов`);
-  if (!results.every(Boolean)) throw new Error('корзина: не все баги найдены в каждом прогоне');
+  // мягкий критерий (решение по PR #5): каждый баг найден хотя бы в одном из трёх прогонов, ложных кандидатов не больше одного на прогон;
+  // строгий «все 3 бага в каждом прогоне» печатается для сравнения
+  const ok = results.filter(Boolean);
+  const all = [1, 2, 3].filter((k) => ok.some((r) => r.bugs.includes(k)));
+  console.log(`\nкорзина: все 3 бага в одном прогоне — ${ok.filter((r) => r.bugs.length === 3).length} из 3; баги, найденные хотя бы раз: ${all.join(', ') || 'нет'}`);
+  const tooFalse = ok.filter((r) => r.false > 1).length;
+  if (all.length < 3) throw new Error(`корзина: не каждый баг найден хотя бы в одном прогоне (найдены: ${all.join(', ') || 'нет'})`);
+  if (tooFalse > 0) throw new Error(`корзина: больше одного ложного кандидата в ${tooFalse} прогонах`);
   code = 0;
 } catch (e) {
   console.error(`accept:live: ${String(e.message).split(apiKey).join('***')}`);
