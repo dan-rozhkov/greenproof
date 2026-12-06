@@ -1,0 +1,45 @@
+# Полный набор тестов на каждый PR и push в main. Локально гоняем быстрый набор (npm run test:fast),
+# полный — здесь: на ноутбуке не хватает памяти на браузеры, Docker и e2e одновременно.
+# Безопасность публичного репозитория: только pull_request (не pull_request_target), без секретов
+# (модель в тестах идёт через кассеты), только раннеры GitHub, права токена — на чтение.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.project }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [unit, service]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - name: Chromium для Playwright
+        if: matrix.project == 'unit'
+        run: npx playwright install --with-deps chromium
+      - run: npm run build
+      - run: npm run typecheck
+        if: matrix.project == 'unit'
+      - name: git для тестов, которые делают коммиты
+        run: |
+          git config --global user.name "CI"
+          git config --global user.email "ci@example.invalid"
+      - run: npx vitest run --project ${{ matrix.project }}
