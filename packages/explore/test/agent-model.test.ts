@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateText } from 'ai';
 import { z } from 'zod';
 import { MockLanguageModelV3 } from 'ai/test';
+import type { LanguageModelV3GenerateResult } from '@ai-sdk/provider';
 import { createAgentModel } from '../src/agent-model.js';
 import { ModelBudgetError, ModelConfigError, createModelClient } from '../src/model.js';
 
@@ -12,9 +13,9 @@ const usage = (input: number, output: number) => ({
   outputTokens: { total: output, text: output, reasoning: undefined },
 });
 
-const mock = (input: number, output: number, providerMetadata?: Record<string, Record<string, unknown>>) =>
+const mock = (input: number, output: number, providerMetadata?: Record<string, Record<string, number | string | Record<string, number>>>) =>
   new MockLanguageModelV3({
-    doGenerate: async () => ({
+    doGenerate: async (): Promise<LanguageModelV3GenerateResult> => ({
       content: [{ type: 'text' as const, text: 'ok' }],
       finishReason: { unified: 'stop' as const, raw: undefined },
       usage: usage(input, output),
@@ -71,7 +72,7 @@ describe('createAgentModel', () => {
     const model = createAgentModel({ model: cfg, client, secrets: ['pw-secret-777'], baseModel: base });
     const data = new Uint8Array([1, 2, 3]);
     await generateText({ model, messages: [{ role: 'user', content: [{ type: 'text', text: 'x' }, { type: 'file', data, mediaType: 'image/png' }] }] });
-    const parts = base.doGenerateCalls[0]!.prompt.flatMap((m) => (Array.isArray(m.content) ? m.content : [])) as { type: string; data?: unknown }[];
+    const parts = base.doGenerateCalls[0]!.prompt.flatMap((m) => (Array.isArray(m.content) ? (m.content as unknown[]) : [])) as { type: string; data?: unknown }[];
     expect(parts.find((p) => p.type === 'file')!.data).toBe(data);
   });
 
