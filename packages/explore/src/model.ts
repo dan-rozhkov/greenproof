@@ -275,6 +275,37 @@ const cassetteSchema = z.object({
 
 type Cassette = z.infer<typeof cassetteSchema>;
 
+/** Провайдер модели из `explore.model` и окружения: общий для `ModelClient` и модели агента. */
+export interface ModelEnv {
+  baseUrl?: string;
+  modelId?: string;
+  /** Ключ из `api_key_env`; локальному провайдеру (Ollama, LM Studio) ключ не нужен. */
+  apiKey?: string;
+  /** Поля тела запроса: для OpenRouter — `usage.include` (стоимость в ответе) и `require_parameters`, затем `extra_body`. */
+  extraBody: Record<string, unknown>;
+}
+
+export function readModelEnv(model: ExploreConfig['model']): ModelEnv {
+  const baseUrl = model.base_url || process.env.GREENPROOF_LLM_BASE_URL || undefined;
+  const modelId = model.id || process.env.GREENPROOF_LLM_MODEL || undefined;
+  const apiKey = model.api_key_env ? process.env[model.api_key_env] || undefined : undefined;
+  const extraBody = {
+    ...(isOpenRouter(hostOf(baseUrl)) ? { provider: { require_parameters: true }, usage: { include: true } } : {}),
+    ...(model.extra_body ?? {}),
+  };
+  return { baseUrl, modelId, ...(apiKey ? { apiKey } : {}), extraBody };
+}
+
+/** Модель и адрес заданы, адрес корректен; иначе `ModelConfigError`. */
+export function checkModelEnv(env: ModelEnv): asserts env is ModelEnv & { baseUrl: string; modelId: string } {
+  if (!env.baseUrl || !env.modelId) throw new ModelConfigError(NO_MODEL_MESSAGE);
+  try {
+    new URL(env.baseUrl);
+  } catch (e) {
+    throw new ModelConfigError(`Некорректный explore.model.base_url: ${safeUrl(env.baseUrl)}`, { cause: e });
+  }
+}
+
 export function createModelClient(opts: {
   model: ExploreConfig['model'];
   budgetUsd: number;
@@ -288,25 +319,14 @@ export function createModelClient(opts: {
   if (mode !== undefined && mode !== 'replay' && mode !== 'record') {
     throw new Error(`Неизвестный GREENPROOF_MODEL_MODE "${mode}": допустимо replay или record`);
   }
-  const baseUrl = opts.model.base_url || process.env.GREENPROOF_LLM_BASE_URL || undefined;
-  const modelId = opts.model.id || process.env.GREENPROOF_LLM_MODEL || undefined;
+  const env = readModelEnv(opts.model);
   // Кассета в режиме replay модель не зовёт: настройки модели ей не нужны.
-  if (mode !== 'replay') {
-    if (!baseUrl || !modelId) throw new ModelConfigError(NO_MODEL_MESSAGE);
-    try {
-      new URL(baseUrl);
-    } catch (e) {
-      throw new ModelConfigError(`Некорректный explore.model.base_url: ${safeUrl(baseUrl)}`, { cause: e });
-    }
-  }
+  if (mode !== 'replay') checkModelEnv(env);
+  const { baseUrl, modelId, extraBody } = env;
   const budgetTokens = opts.budgetTokens ?? 300_000;
   const price = opts.model.price;
   const host = hostOf(baseUrl);
   const maxTokensParam = opts.model.max_tokens_param ?? (host === 'api.openai.com' ? 'max_completion_tokens' : 'max_tokens');
-  const extraBody = {
-    ...(isOpenRouter(host) ? { provider: { require_parameters: true }, usage: { include: true } } : {}),
-    ...(opts.model.extra_body ?? {}),
-  };
   const warnings: string[] = [];
   const transport = opts.transport ?? createOpenAITransport();
   let spent = 0;

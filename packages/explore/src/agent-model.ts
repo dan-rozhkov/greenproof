@@ -1,46 +1,82 @@
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { wrapLanguageModel, type LanguageModel } from 'ai';
 import type { ExploreConfig } from './config.js';
-import { ModelBudgetError, ModelConfigError, type ModelClient } from './model.js';
+import { ModelBudgetError, checkModelEnv, readModelEnv, type ModelClient } from './model.js';
 import { maskSecretValues } from './redact.js';
+import { applyTextBudget } from './text-budget.js';
 
 type Usage = { inputTokens: { total: number | undefined }; outputTokens: { total: number | undefined } };
 
-const NO_MODEL_MESSAGE =
-  'Не указана модель: задайте explore.model.id и explore.model.base_url (или GREENPROOF_LLM_MODEL и GREENPROOF_LLM_BASE_URL)';
+/** Имя провайдера AI SDK: под ним в `providerMetadata` лежит стоимость вызова. */
+const PROVIDER = 'greenproof';
 
-/** Стоимость вызова, если провайдер (OpenRouter) её сообщил. */
-function costOf(meta: unknown): number | undefined {
-  const cost = (meta as { openrouter?: { usage?: { cost?: unknown } } } | undefined)?.openrouter?.usage?.cost;
+/**
+ * С какого размера истории (оценка токенов, символы / 4) старые снимки страниц заменяются заглушкой.
+ * В Sideform 64000; у нас ниже: каждая цель короткая, а стоимость важнее.
+ */
+export const AGENT_TEXT_BUDGET_START_TOKENS = 16_000;
+
+/** Стоимость из тела ответа: OpenRouter кладёт её в `usage.cost` (при `usage: { include: true }` в запросе). */
+function usageCost(body: unknown): number | undefined {
+  const cost = (body as { usage?: { cost?: unknown } } | undefined)?.usage?.cost;
   return typeof cost === 'number' ? cost : undefined;
 }
 
+/** Стоимость вызова, которую положил `metadataExtractor` провайдера. */
+function costOf(meta: unknown): number | undefined {
+  const cost = (meta as Record<string, { costUsd?: unknown } | undefined> | undefined)?.[PROVIDER]?.costUsd;
+  return typeof cost === 'number' ? cost : undefined;
+}
+
+/** Переносит `usage.cost` ответа (обычного и потокового) в `providerMetadata.greenproof.costUsd`. */
+const costExtractor = {
+  extractMetadata: async ({ parsedBody }: { parsedBody: unknown }) => {
+    const c = usageCost(parsedBody);
+    return c === undefined ? undefined : { [PROVIDER]: { costUsd: c } };
+  },
+  createStreamExtractor: () => {
+    let c: number | undefined;
+    return {
+      processChunk: (chunk: unknown) => {
+        c = usageCost(chunk) ?? c;
+      },
+      buildMetadata: () => (c === undefined ? undefined : { [PROVIDER]: { costUsd: c } }),
+    };
+  },
+};
+
 /**
  * Модель для браузерного агента (AI SDK) на том же OpenAI-совместимом провайдере, что и `ModelClient`:
- * расход каждого вызова списывается с его общего бюджета, секреты маскируются в запросе.
- * `baseModel` — подмена внутренней модели (тесты).
+ * те же адрес, ключ (необязателен: локальный провайдер работает без него) и поля тела запроса (для OpenRouter —
+ * `usage.include`, поэтому стоимость видна в долларах). `GREENPROOF_AGENT_MODEL` подменяет только id модели.
+ * Расход каждого вызова списывается с общего бюджета, секреты маскируются в запросе, старые снимки страниц
+ * в истории заменяются заглушкой. `baseModel` — подмена внутренней модели, `fetch` — подмена сети (тесты).
  */
 export function createAgentModel(opts: {
   model: ExploreConfig['model'];
   client: ModelClient;
   secrets: string[];
   baseModel?: Parameters<typeof wrapLanguageModel>[0]['model'];
+  fetch?: typeof globalThis.fetch;
 }): LanguageModel {
-  const baseUrl = opts.model.base_url || process.env.GREENPROOF_LLM_BASE_URL || undefined;
-  const modelId = opts.model.id || process.env.GREENPROOF_LLM_MODEL || undefined;
-  if (!baseUrl || !modelId) throw new ModelConfigError(NO_MODEL_MESSAGE);
-  try {
-    new URL(baseUrl);
-  } catch (e) {
-    throw new ModelConfigError('Некорректный explore.model.base_url', { cause: e });
-  }
-  const apiKeyEnv = opts.model.api_key_env;
-  const apiKey = apiKeyEnv ? process.env[apiKeyEnv] || undefined : undefined;
-  if (!apiKey) throw new ModelConfigError(`Нет ключа модели: задайте переменную ${apiKeyEnv ?? 'GREENPROOF_LLM_API_KEY'}`);
+  const env = readModelEnv(opts.model);
+  checkModelEnv(env);
+  const modelId = process.env.GREENPROOF_AGENT_MODEL || env.modelId;
+  const extraBody = env.extraBody;
 
   const inner =
     opts.baseModel ??
-    createOpenAICompatible({ name: 'greenproof', baseURL: baseUrl, apiKey, headers: opts.model.headers }).chatModel(modelId);
+    createOpenAICompatible({
+      name: PROVIDER,
+      baseURL: env.baseUrl,
+      ...(env.apiKey ? { apiKey: env.apiKey } : {}),
+      ...(opts.model.headers ? { headers: opts.model.headers } : {}),
+      includeUsage: true,
+      // как в ModelClient: поля модели и сообщения важнее extra_body
+      transformRequestBody: (args) => ({ ...extraBody, ...args }),
+      metadataExtractor: costExtractor,
+      ...(opts.fetch ? { fetch: opts.fetch } : {}),
+    }).chatModel(modelId);
 
   const charge = (usage: Usage, meta: unknown): void => {
     opts.client.charge({
@@ -56,7 +92,8 @@ export function createAgentModel(opts: {
       specificationVersion: 'v4',
       transformParams: async ({ params }) => {
         if (opts.client.exhausted()) throw new ModelBudgetError('Бюджет модели исчерпан: вызов агента не отправлен');
-        return { ...params, prompt: maskSecretValues(params.prompt, opts.secrets) };
+        const { messages } = applyTextBudget(params.prompt, { startTokens: AGENT_TEXT_BUDGET_START_TOKENS });
+        return { ...params, prompt: maskSecretValues(messages, opts.secrets) };
       },
       wrapGenerate: async ({ doGenerate }) => {
         const r = await doGenerate();
