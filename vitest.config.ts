@@ -11,6 +11,8 @@ export default defineConfig({
           include: ['apps/api/test/**/*.test.ts', 'apps/worker/test/**/*.test.ts'],
           globalSetup: ['apps/api/test/globalSetup.ts'],
           hookTimeout: 120_000,
+          // Integration tests run real git, Docker and Postgres; 5 s is too tight on a loaded CI runner.
+          testTimeout: 30_000,
         },
       },
     ],
