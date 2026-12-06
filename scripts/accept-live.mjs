@@ -85,6 +85,13 @@ async function loadSteps(suite, f) {
 
 const stats = [];
 
+const CART_HINTS = [
+  'У каждого товара в корзине не больше одной позиции: повторное «Добавить» того же товара новую позицию не создаёт.',
+  'Скидка 10 на непустую корзину и 0 на пустую.',
+  'Итог (total в GET /api/cart и статус «Итог» на экране) равен сумме цен позиций минус скидка, но не меньше 0.',
+  'Статус «Позиций» равен числу позиций. «Удалить …» убирает позицию, итог и счётчик пересчитываются.',
+].join('\n');
+
 async function cartRun(n, baseEnv) {
   const t0 = Date.now();
   const w = await mkdtemp(join(tmpdir(), `gp-accept-cart-${n}-`));
@@ -95,6 +102,13 @@ async function cartRun(n, baseEnv) {
     await symlink(join(root, 'node_modules'), join(suite, 'node_modules'));
     // reset ходит в приложение по BASE_URL и лежит рядом с демо: путь в greenproof.yml копии прежний
     await cp(join(root, 'fixtures/demo-app'), join(w, 'demo-app'), { recursive: true });
+    if (process.env.GREENPROOF_ACCEPT_HINTS) {
+      // правила корзины, как их описала бы спека продукта (не описание багов): explore.areas.cart.hints копии набора
+      const cfgFile = join(suite, 'greenproof.yml');
+      const cfg = parseYaml(await readFile(cfgFile, 'utf8'));
+      cfg.explore.areas.cart.hints = CART_HINTS;
+      await writeFile(cfgFile, stringifyYaml(cfg));
+    }
     const cassette = join(w, 'cassette');
     const out = join(w, 'out');
     const env = { ...baseEnv, GREENPROOF_MODEL_MODE: 'record', GREENPROOF_MODEL_CASSETTE: cassette };
