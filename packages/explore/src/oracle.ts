@@ -349,6 +349,27 @@ function runChunk(script: string, runs: { steps: Step[]; observations: Observati
 }
 
 /**
+ * Версия вида шагов, который видит оракул: входит в отпечаток оракула, поэтому оракулы, сохранённые до шагов
+ * с локаторами (версия 1), один раз переписываются.
+ */
+export const ORACLE_STEP_FORMAT = 2;
+
+/**
+ * Шаги, как их видит оракул. Оракулы, написанные до шагов с локаторами, читают `step.role` и `step.name`; у шага
+ * с локатором их нет. Здесь шаг с `locator` и без `role`/`name` получает `role` из `locator.role` и `name` из
+ * `locator.name ?? locator.value`. Сохранённые истории не меняются: это только вид для оракула и самопроверки.
+ */
+export function oracleSteps(steps: Step[]): Step[] {
+  return steps.map((s) => {
+    if (!('locator' in s) || !s.locator || 'role' in s || 'name' in s) return s;
+    const l = s.locator as { kind: string; role?: string; name?: string; value?: string };
+    // у attr-локатора `name` — имя атрибута (data-test), а имя элемента — `value`
+    const name = l.kind === 'attr' ? l.value : (l.name ?? l.value);
+    return { ...s, ...(l.role !== undefined ? { role: l.role } : {}), ...(name !== undefined ? { name } : {}) } as Step;
+  });
+}
+
+/**
  * Прогоняет оракул по пакету историй (тот же песок: --permission без грантов, пустое окружение, временный cwd, vm без
  * объектов хоста). Пакет режется на порции ≤ MAX_RUNS_PER_CHILD по процессу. Каждая история — свежий контекст vm, свой
  * бюджет RUN_BUDGET_MS и своя строка результата в stdout: сбой одной (исключение, таймаут, неверный ответ, исчерпанный бюджет)
@@ -361,9 +382,10 @@ export function checkStories(
   opts: { hardTimeoutMs?: (runs: number) => number } = {},
 ): CheckResult[] {
   if (runs.length === 0) return [];
+  const viewed = runs.map((r) => ({ steps: oracleSteps(r.steps), observations: r.observations }));
   const replies: RunReply[] = [];
-  for (let at = 0; at < runs.length; at += MAX_RUNS_PER_CHILD) {
-    replies.push(...runChunk(oracle.script, runs.slice(at, at + MAX_RUNS_PER_CHILD), opts.hardTimeoutMs ?? hardTimeoutMs));
+  for (let at = 0; at < viewed.length; at += MAX_RUNS_PER_CHILD) {
+    replies.push(...runChunk(oracle.script, viewed.slice(at, at + MAX_RUNS_PER_CHILD), opts.hardTimeoutMs ?? hardTimeoutMs));
   }
   return replies.map((r): CheckResult => {
     if ('error' in r) return { violations: [], error: oneLine(r.error) };

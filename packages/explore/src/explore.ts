@@ -21,7 +21,7 @@ import {
 import type { Law } from './laws.js';
 import { ModelAuthError, ModelBudgetError, ModelConfigError, type ModelClient } from './model.js';
 import type { NetEntry, Observation, Step } from './observe.js';
-import { OracleError, checkStory, compileOracle, oraclePath, type CompiledOracle, type Violation } from './oracle.js';
+import { ORACLE_STEP_FORMAT, OracleError, checkStory, compileOracle, oraclePath, type CompiledOracle, type Violation } from './oracle.js';
 import { OracleReportSchema, stepSchema, type OracleReport, type ReportFinding } from './oracle-report.js';
 import { playStory, type PlayResult, type Story } from './player.js';
 import type { recordGoal } from './recorder.js';
@@ -344,9 +344,10 @@ export function screensHash(screens: { aria: string }[]): string {
 export const isFatalModelError = (e: unknown): boolean => e instanceof ModelAuthError && !(e instanceof ModelConfigError);
 const firstLine = (e: unknown): string => String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 300);
 
-/** Отпечаток входа, из которого построен оракул: принятые законы (текст и observes) и ложные тревоги с причинами. */
+/** Отпечаток входа, из которого построен оракул: версия вида шагов, принятые законы (текст и observes) и ложные тревоги с причинами. */
 export function oracleFingerprint(laws: Law[], falseAlarms: { law: string; expected: string; actual: string; reason?: string }[]): string {
   const data = {
+    stepFormat: ORACLE_STEP_FORMAT,
     laws: laws.map((l) => ({ id: l.id, text: l.text, observes: l.observes })).sort((a, b) => cmp(a.id, b.id)),
     falseAlarms: falseAlarms.map((f) => [f.law, f.expected, f.actual, f.reason ?? '']).sort((a, b) => cmp(JSON.stringify(a), JSON.stringify(b))),
   };

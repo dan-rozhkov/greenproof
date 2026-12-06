@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
-import { checkStories, checkStory, compileOracle, oraclePath, RUN_BUDGET_MS } from '../src/oracle.js';
+import { createHash } from 'node:crypto';
+import { oracleFingerprint } from '../src/explore.js';
+import { checkStories, checkStory, compileOracle, oraclePath, oracleSteps, RUN_BUDGET_MS } from '../src/oracle.js';
 import type { Observation, Step } from '../src/observe.js';
 
 const honest = await readFile(fileURLToPath(new URL('./fixtures/oracles/cart-honest.ts', import.meta.url)), 'utf8');
@@ -284,5 +286,48 @@ describe('оракул', () => {
   it('oraclePath', () => {
     expect(oraclePath('/r', 'cart')).toBe('/r/greenproof/oracles/cart.ts');
     expect(() => oraclePath('/r', '../x')).toThrow();
+  });
+});
+
+describe('вид шагов для оракула', () => {
+  it('шаг с локатором получает role и name; старый шаг и шаг без локатора не меняются', () => {
+    const src: Step[] = [
+      { kind: 'goto', path: '/' },
+      { kind: 'click', role: 'button', name: 'Старый' },
+      { kind: 'click', locator: { kind: 'role', role: 'button', name: 'Сохранить' } },
+      { kind: 'fill', locator: { kind: 'label', value: 'Название' }, value: 'gp-1' },
+      { kind: 'select', locator: { kind: 'attr', name: 'data-test', value: 'period' }, value: 'week' },
+      { kind: 'press', key: 'Enter' },
+    ];
+    const before = JSON.stringify(src);
+    const v = oracleSteps(src) as unknown as Record<string, unknown>[];
+    expect(JSON.stringify(src)).toBe(before);
+    expect(v[0]).toBe(src[0]);
+    expect(v[1]).toBe(src[1]);
+    expect(v[2]).toMatchObject({ role: 'button', name: 'Сохранить', locator: { kind: 'role' } });
+    expect(v[3]).toMatchObject({ name: 'Название', value: 'gp-1' });
+    expect(v[3]!.role).toBeUndefined();
+    expect(v[4]).toMatchObject({ name: 'period', value: 'week' });
+    expect(v[5]).toBe(src[5]);
+  });
+
+  it('оракул, читающий step.name, видит имя шага с локатором', async () => {
+    const o = await compileOracle(
+      "export default { initial() { return { n: [] }; }, apply(s: any, step: any) { return { n: [...s.n, step.role + ':' + step.name] }; }, check(s: any) { return s.n.length > 0 ? [{ law: 'L1', expected: s.n.join(','), actual: '', facts: [] }] : []; } };",
+    );
+    const obs: Observation = { path: '/', aria: '', net: [] };
+    const res = checkStory(o, [{ kind: 'goto', path: '/' }, { kind: 'click', locator: { kind: 'role', role: 'button', name: 'Сохранить' } }], [obs, obs]);
+    expect(res.error).toBeUndefined();
+    expect(res.violations[0]!.expected).toBe('button:Сохранить');
+  });
+
+  it('отпечаток оракула включает версию вида шагов: оракул со старым отпечатком переписывается', () => {
+    const laws = [{ id: 'L1', text: 'Итог равен сумме', observes: ['net'], status: 'accepted' }] as unknown as Parameters<typeof oracleFingerprint>[0];
+    // формула отпечатка до версии вида шагов
+    const old = createHash('sha256')
+      .update(JSON.stringify({ laws: laws.map((l) => ({ id: l.id, text: l.text, observes: l.observes })), falseAlarms: [] }))
+      .digest('hex')
+      .slice(0, 16);
+    expect(oracleFingerprint(laws, [])).not.toBe(old);
   });
 });
