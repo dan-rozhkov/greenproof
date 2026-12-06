@@ -59,7 +59,7 @@ describe('score', () => {
   it('invalid attempts are not counted, nor their cost', () => {
     const rs = [rec('a', 'clean', 1, [F('F1')], { valid: false }), rec('a', 'clean', 2, [])];
     const s = score(rs, [], [man('a')], flt);
-    expect(pick(s, 'a', 'clean')).toMatchObject({ attempts: 1, strict: true });
+    expect(pick(s, 'a', 'clean')).toMatchObject({ attempts: 1, lenient: true });
     expect(s.costUsd).toBe(0.5);
   });
   it('judge error or missing judgement is pending, not a miss', () => {
