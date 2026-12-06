@@ -159,6 +159,31 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
         return rt;
       })
       .sort((a, b) => cmp(a.id, b.id));
+    // Локальный dev-сервер компилирует страницы при первом запросе: первый тест мог упасть по таймауту
+    // на здоровом приложении. Каждый упавший тест гоняем один раз отдельно; без single повтора нет.
+    if (cfg.run.retry_baseline_failures) {
+      const retryTemplate = cfg.run.single ?? defaultSingleTemplate(cfg.run.command);
+      for (const t of baseTests) {
+        if (t.baseline !== 'failed') continue;
+        const cmd = singleCommandFor(ctx, retryTemplate, t);
+        if (cmd === undefined) continue;
+        if (!budget.canAfford()) break;
+        let o;
+        try {
+          o = await runCommand(ctx, proxy, cmd, null);
+        } catch (e) {
+          // reset не прошёл: повтор не помог, тест остаётся harmful/fails-in-baseline
+          if (e instanceof ResetFailedError) continue;
+          throw e;
+        }
+        budget.addSample(o.durationMs);
+        if (targetResult(o, t.id).state === 'passed') {
+          t.baseline = 'passed';
+          delete t.verdict;
+          t.reason = 'passed-on-retry';
+        }
+      }
+    }
     const tests = base.tests;
     if (tests.length === 0) return unavailable('no-tests-found');
     if (opts.targetFiles !== undefined) {

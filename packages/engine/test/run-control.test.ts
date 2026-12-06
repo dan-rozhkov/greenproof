@@ -15,7 +15,7 @@ afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
 
 const cfg = (over: Partial<GreenproofConfig['run']> & { command: string }): GreenproofConfig => ({
   app: { base_url: 'http://127.0.0.1:9', base_url_env: 'BASE_URL', insecure_tls: false, origins: [] },
-  run: { timeout_minutes: 1, reset_timeout_sec: 120, inherit_env: false, ...over },
+  run: { timeout_minutes: 1, reset_timeout_sec: 120, inherit_env: false, retry_baseline_failures: false, ...over },
   env: {},
   budget: { max_corruptions_per_area: 8, max_tests_per_corruption: 10, browser_minutes: 60, workers: 1 },
   proxy: { mode: 'both' },
@@ -158,5 +158,59 @@ describe('run.reset', () => {
   it('reset дольше reset_timeout_sec → reset-failed', { timeout: 20_000 }, async () => {
     const r = await setup('sleep 5', { reset_timeout_sec: 1 });
     expect(r.sensitivity).toEqual({ status: 'unavailable', reason: 'reset-failed' });
+  });
+});
+
+describe('run.retry_baseline_failures', () => {
+  let srv: Server;
+  let url: string;
+  beforeAll(async () => {
+    srv = createServer((_req, res) => { res.setHeader('content-type', 'application/json'); res.end('{"ok":true}'); });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  });
+  afterAll(() => new Promise<void>((r) => srv.close(() => r())));
+
+  const PASS = '<testsuites><testsuite name="s"><testcase classname="a.spec" name="t1"/><testcase classname="a.spec" name="t2"/></testsuite></testsuites>';
+  const FAIL = '<testsuites><testsuite name="s"><testcase classname="a.spec" name="t1"><failure message="boom"/></testcase><testcase classname="a.spec" name="t2"/></testsuite></testsuites>';
+  // always: t1 падает при каждом вызове; иначе только при первом (файл-флаг)
+  const run = async (retry: boolean, always = false, extra: Partial<GreenproofConfig['run']> = {}) => {
+    const script = always
+      ? `curl -s --noproxy '*' "$BASE_URL/api/x" >/dev/null\ncat > r.xml <<'X'\n${FAIL}\nX\n`
+      : `curl -s --noproxy '*' "$BASE_URL/api/x" >/dev/null\nif [ -f flag ]; then cat > r.xml <<'X'\n${PASS}\nX\nelse touch flag; cat > r.xml <<'X'\n${FAIL}\nX\nfi\n`;
+    await writeFile(join(dir, 'gen.sh'), script);
+    const c = cfg({ command: 'sh gen.sh', single: 'sh gen.sh', junit: 'r.xml', retry_baseline_failures: retry, ...extra });
+    c.app.base_url = url;
+    c.corruptions = [{ id: 'api-500', match: { method: 'GET', path: '/api/x' }, action: { fail: 500 } }];
+    return runSensitivity({ dir, config: c, workDir: join(dir, 'work') });
+  };
+
+  it('упал в baseline, прошёл при повторе → passed, passed-on-retry, без harmful', async () => {
+    const r = await run(true);
+    const t1 = r.tests.find((t) => t.name === 't1')!;
+    expect(t1.baseline).toBe('passed');
+    expect(t1.reason).toBe('passed-on-retry');
+    expect(t1.verdict).not.toBe('harmful');
+    expect(r.summary.harmful).toBe(0);
+  });
+  it('retry_baseline_failures: false → harmful', async () => {
+    const r = await run(false);
+    const t1 = r.tests.find((t) => t.name === 't1')!;
+    expect(t1.verdict).toBe('harmful');
+    expect(t1.reason).toBe('fails-in-baseline');
+  });
+  it('падает всегда → harmful / fails-in-baseline', async () => {
+    const r = await run(true, true);
+    const t1 = r.tests.find((t) => t.name === 't1')!;
+    expect(t1.baseline).toBe('failed');
+    expect(t1.verdict).toBe('harmful');
+    expect(t1.reason).toBe('fails-in-baseline');
+  });
+  it('reset падает при повторе → остаётся harmful', async () => {
+    // reset: проходит на 1-м вызове (baseline), падает на 2-м (повтор)
+    const r = await run(true, false, { reset: 'c=$(cat cnt 2>/dev/null || echo 0); c=$((c+1)); echo $c > cnt; [ $c -ne 2 ]' });
+    const t1 = r.tests.find((t) => t.name === 't1')!;
+    expect(t1.verdict).toBe('harmful');
+    expect(t1.reason).toBe('fails-in-baseline');
   });
 });
