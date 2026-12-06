@@ -331,3 +331,67 @@ describe('самопроверка оракула', () => {
     });
   });
 });
+
+describe('самопроверка законов-отношений', () => {
+  const hoursObs = (cell?: string, seconds?: number): Observation => ({
+    path: '/hours',
+    aria: `- heading "Hours" [level=1]${cell ? `\n- table\n  - row\n    - cell "${cell}"` : ''}`,
+    net: seconds === undefined ? [] : [{ method: 'POST', path: '/api/hours', status: 201, json: { seconds } }],
+  });
+  const fill = (value: string): Step => ({ kind: 'fill', locator: { kind: 'label', value: 'Hours' }, value }) as Step;
+  const save: Step = { kind: 'click', locator: { kind: 'role', role: 'button', name: 'Save' } } as Step;
+  const hoursStory = {
+    steps: [{ kind: 'goto', path: '/hours' } as Step, fill('3.4'), save],
+    observations: [hoursObs(), hoursObs(), hoursObs('3:24', 12240)],
+  };
+  const rel = (over: Partial<Law> = {}): Law => ({
+    id: 'L1',
+    text: 'Hours typed become h:mm',
+    status: 'draft',
+    kind: 'relation',
+    endpoints: ['POST /api/hours'],
+    observes: [],
+    source: 'relation',
+    input: { page: '/hours', locator: { kind: 'label', value: 'Hours' } },
+    probes: [{ same: ['3.4', '3:24'] }, { values: ['2'] }],
+    ...over,
+  });
+
+  it('отношение: честный оракул зрячий', async () => {
+    const o = await compileOracle(await src('hours-honest'));
+    expect(selfCheck(o, [rel()], hoursStory)).toEqual([{ lawId: 'L1', sighted: true }]);
+  });
+
+  it('оракул без опоры на ввод слепой', async () => {
+    const o = await compileOracle(await src('hours-ignores-input'));
+    expect(selfCheck(o, [rel()], hoursStory)).toEqual([{ lawId: 'L1', sighted: false, reason: 'no-consistent-detected' }]);
+  });
+
+  it('история без поля: no-input-story', async () => {
+    const o = await compileOracle(await src('hours-honest'));
+    const noField = { steps: [hoursStory.steps[0]!, save], observations: [hoursObs(), hoursObs('3:24', 12240)] };
+    expect(selfCheck(o, [rel()], noField)).toEqual([{ lawId: 'L1', sighted: false, reason: 'no-input-story' }]);
+  });
+
+  it('unseen-наблюдение не делает факт зрячим на обходе', async () => {
+    const o = await compileOracle(await src('cart-honest'));
+    const l = law({ observes: [{ screen: { role: 'status', name: 'Нет такого' }, unseen: true }] });
+    expect(selfCheck(o, [l], story)).toEqual([{ lawId: 'L1', sighted: false, reason: 'no-consistent-detected' }]);
+  });
+
+  it('смешанный набор: факт корзины и отношение — вердикты независимы', async () => {
+    const o = await compileOracle(await src('hours-ignores-input'));
+    const rows = selfCheck(o, [rel({ id: 'L2' }), law({ id: 'L3', observes: [] })], hoursStory);
+    expect(rows).toEqual([
+      { lawId: 'L2', sighted: false, reason: 'no-consistent-detected' },
+      { lawId: 'L3', sighted: false, reason: 'no-observes' },
+    ]);
+    const honest = await compileOracle(await src('hours-honest'));
+    expect(selfCheck(honest, [rel(), rel({ id: 'L2' })], hoursStory)).toEqual([{ lawId: 'L1', sighted: true }, { lawId: 'L2', sighted: false, reason: 'no-consistent-detected' }]);
+    const cart = await compileOracle(await src('cart-honest'));
+    expect(selfCheck(cart, [law(), rel({ id: 'L2' })], story)).toEqual([
+      { lawId: 'L1', sighted: true },
+      { lawId: 'L2', sighted: false, reason: 'no-input-story' },
+    ]);
+  });
+});

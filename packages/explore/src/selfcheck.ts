@@ -1,17 +1,18 @@
 import { resolveJsonPath } from './draft.js';
 import type { Law, Observe } from './laws.js';
-import { parseObserveNet } from './laws.js';
+import { isRelation, parseObserveNet } from './laws.js';
 import { shifted } from './map.js';
 import type { CompiledOracle, Violation } from './oracle.js';
 import { checkStories } from './oracle.js';
 import type { NetEntry, Observation, Step } from './observe.js';
+import { inputCorruptions } from './relation.js';
 
 export interface Corruption {
   kind: 'single' | 'consistent';
   apply(o: Observation[]): Observation[];
 }
 
-export type BlindReason = 'no-observes' | 'no-consistent-detected' | 'oracle-error';
+export type BlindReason = 'no-observes' | 'no-input-story' | 'no-consistent-detected' | 'oracle-error';
 export interface SelfCheckRow { lawId: string; sighted: boolean; reason?: BlindReason }
 
 const JSON_PATH_PART = /\.(\w+)|\[(\d+)\]/g;
@@ -225,18 +226,39 @@ export function selfCheck(
   opts: { deadline?: number } = {},
 ): SelfCheckRow[] {
   const blind = (lawId: string, reason: BlindReason): SelfCheckRow => ({ lawId, sighted: false, reason });
-  const active = laws.filter((l) => l.observes.length > 0);
+  const relations = laws.filter(isRelation);
+  const active = laws.filter((l) => !isRelation(l) && l.observes.length > 0);
+  // Relation laws: corrupt the input in the steps, keep the recorded observations.
+  const relRuns = relations.map((law) => ({ law, variants: inputCorruptions(law, story) }));
   const fulls = new Map<string, Observation[]>();
   for (const law of active) {
     const c = corruptions(law, story.observations).find((x) => x.kind === 'consistent');
     if (c) fulls.set(law.id, c.apply(story.observations));
   }
-  const phase1 = [{ steps: story.steps, observations: story.observations }, ...[...fulls.values()].map((observations) => ({ steps: story.steps, observations }))];
-  const res1 = active.length > 0 ? checkStories(oracle, phase1, opts) : [];
+  const relFlat = relRuns.flatMap((r) => r.variants.map((steps) => ({ steps, observations: story.observations })));
+  const phase1 = [
+    { steps: story.steps, observations: story.observations },
+    ...[...fulls.values()].map((observations) => ({ steps: story.steps, observations })),
+    ...relFlat,
+  ];
+  const res1 = active.length > 0 || relFlat.length > 0 ? checkStories(oracle, phase1, opts) : [];
   const base = res1[0];
   const fullRes = new Map([...fulls.keys()].map((id, i) => [id, res1[i + 1]!]));
-
+  const relRes = res1.slice(1 + fulls.size);
   const verdict = new Map<string, SelfCheckRow>();
+  let at1 = 0;
+  for (const { law, variants } of relRuns) {
+    const mine = relRes.slice(at1, at1 + variants.length);
+    at1 += variants.length;
+    if (variants.length === 0) { verdict.set(law.id, blind(law.id, 'no-input-story')); continue; }
+    if (base!.error !== undefined) { verdict.set(law.id, blind(law.id, 'oracle-error')); continue; }
+    const k = new Map<string, Vio[]>();
+    for (const v of base!.violations.filter((x) => x.law === law.id)) k.set(slot(v), [...(k.get(slot(v)) ?? []), v]);
+    const ok = mine.filter((r) => r.error === undefined);
+    if (ok.some((r) => r.violations.some((v) => v.law === law.id && isNew(v, k)))) verdict.set(law.id, { lawId: law.id, sighted: true });
+    else verdict.set(law.id, blind(law.id, ok.length === 0 ? 'oracle-error' : 'no-consistent-detected'));
+  }
+
   const known = new Map<string, Map<string, Vio[]>>();
   const localRuns: { law: Law; runs: Observation[][] }[] = [];
   for (const law of active) {
@@ -269,5 +291,5 @@ export function selfCheck(
       else verdict.set(law.id, blind(law.id, ok.length === 0 ? 'oracle-error' : 'no-consistent-detected'));
     }
   }
-  return laws.map((law) => (law.observes.length === 0 ? blind(law.id, 'no-observes') : verdict.get(law.id)!));
+  return laws.map((law) => (!isRelation(law) && law.observes.length === 0 ? blind(law.id, 'no-observes') : verdict.get(law.id)!));
 }
