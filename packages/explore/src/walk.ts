@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { chromium, type BrowserContext, type Page } from 'playwright';
 import { execCommand, matchGlob, secretEnvName } from '@greenproof/engine';
 import type { ExploreConfig, ForbidRule } from './config.js';
-import { attachCollector, type Sample } from './observe.js';
+import { attachCollector, type AppOptions, type Sample } from './observe.js';
 
 export interface WalkPage { path: string; aria: string }
 export interface WalkResponse { method: string; path: string; status: number; contentType: string; json?: unknown }
@@ -21,6 +21,10 @@ export interface WalkOptions {
   /** Окружение команды набора (cfg.env с разрешёнными секретами); для storage_state_command. */
   env?: Record<string, string>;
   insecureTls: boolean;
+  /** Локальный режим: storage_state_command видит окружение процесса. */
+  inheritEnv?: boolean;
+  /** Адреса API помимо фронта (`proxyAppOptions(app.origins)`): их ответы тоже попадают в наблюдения. */
+  app?: AppOptions;
   timeoutMs: number;
   egressProxy?: string;
 }
@@ -33,6 +37,9 @@ export class LoginError extends Error {
 }
 
 const MAX_LINKS = 5;
+/** Предел ожидания networkidle: при SSE или long poll тишины сети не бывает, ждать её весь таймаут шага незачем. */
+const NETWORK_IDLE_MS = 10_000;
+
 const LOGOUT_RE = /logout|sign.?out|выход|выйти|[?&]_method=delete\b/i;
 
 /** Только `secret:<имя>` берётся из секретов, остальное — литерал. */
@@ -79,7 +86,7 @@ export async function doLogin(page: Page, o: Pick<WalkOptions, 'login' | 'timeou
   const button = (await submit.count()) > 0 ? submit.first() : scope.locator('button').first();
   await button.click({ timeout: o.timeoutMs });
   await page.waitForURL((u) => u.pathname !== formPath, { timeout: o.timeoutMs });
-  await page.waitForLoadState('networkidle', { timeout: o.timeoutMs }).catch(() => undefined);
+  await page.waitForLoadState('networkidle', { timeout: Math.min(o.timeoutMs, NETWORK_IDLE_MS) }).catch(() => undefined);
 }
 
 /** Страница входа: при `login.form` — путь формы; иначе форма с паролем и кнопкой отправки (и путь не тот, что запрошен, либо есть поле логина). */
@@ -104,7 +111,7 @@ async function isLoginPage(page: Page, o: WalkOptions, origin: string, expectedP
 }
 
 async function snapshot(page: Page, o: WalkOptions): Promise<WalkPage> {
-  await page.waitForLoadState('networkidle', { timeout: o.timeoutMs }).catch(() => undefined);
+  await page.waitForLoadState('networkidle', { timeout: Math.min(o.timeoutMs, NETWORK_IDLE_MS) }).catch(() => undefined);
   return { path: new URL(page.url()).pathname, aria: await page.locator('body').ariaSnapshot({ timeout: o.timeoutMs }) };
 }
 
@@ -128,7 +135,7 @@ function pickSamples(samples: Sample[]): WalkResponse[] {
 
 /** Для `login.storage_state`: запускает `storage_state_command` (если есть) и возвращает путь к файлу; для формы — `undefined`. */
 export async function resolveStorageState(
-  o: Pick<WalkOptions, 'login' | 'dir' | 'baseUrl' | 'env' | 'timeoutMs' | 'secrets' | 'egressProxy'>,
+  o: Pick<WalkOptions, 'login' | 'dir' | 'baseUrl' | 'env' | 'timeoutMs' | 'secrets' | 'egressProxy' | 'inheritEnv'>,
 ): Promise<string | undefined> {
   if (!o.login || 'form' in o.login) return undefined;
   try {
@@ -141,6 +148,7 @@ export async function resolveStorageState(
         env: { ...o.env, ...proxyEnv, BASE_URL: o.baseUrl },
         timeoutMs: o.timeoutMs,
         secrets: o.secrets,
+        ...(o.inheritEnv ? { inheritEnv: true } : {}),
       });
       if (res.timedOut || res.exitCode !== 0) {
         throw new Error(`storage_state_command завершилась с кодом ${res.exitCode}${res.timedOut ? ' (таймаут)' : ''}\n${res.output}`);
@@ -173,7 +181,7 @@ export async function walkArea(o: WalkOptions): Promise<WalkResult> {
     }
 
     // Трафик входа в результат не попадает: слушатели ставятся после него.
-    const collector = attachCollector(context, origin);
+    const collector = attachCollector(context, origin, o.app);
 
     const entryUrl = new URL(o.entry, origin);
     await page.goto(entryUrl.href, { timeout: o.timeoutMs });

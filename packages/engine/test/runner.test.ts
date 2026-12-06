@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { GreenproofConfig } from '../src/config.js';
 import type { TestCase } from '../src/ids.js';
-import { buildEnv } from '../src/runner/env.js';
+import { buildEnv, maskedSecrets } from '../src/runner/env.js';
 import { execCommand, killAllActive } from '../src/runner/exec.js';
 import { defaultSingleTemplate, renderSingleCommand } from '../src/runner/single.js';
 
@@ -13,6 +13,32 @@ function alive(marker: string): boolean {
     return false;
   }
 }
+
+describe('execCommand: inheritEnv и секреты', () => {
+  it('inheritEnv не отдаёт GREENPROOF_* из process.env, остальное наследует', async () => {
+    vi.stubEnv('GREENPROOF_TOKEN', 'tok-123');
+    vi.stubEnv('GREENPROOF_LLM_API_KEY', 'llm-456');
+    vi.stubEnv('MY_DB_URL', 'db://x');
+    try {
+      const r = await execCommand('echo "[$GREENPROOF_TOKEN][$GREENPROOF_LLM_API_KEY][$MY_DB_URL]"', { cwd: process.cwd(), env: {}, timeoutMs: 5000, secrets: [], inheritEnv: true });
+      expect(r.output.trim()).toBe('[][][db://x]');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('значения GREENPROOF_TOKEN и ключа LLM маскируются в выводе', async () => {
+    vi.stubEnv('GREENPROOF_TOKEN', 'tok-123');
+    vi.stubEnv('GREENPROOF_LLM_API_KEY', 'llm-456');
+    try {
+      expect(maskedSecrets()).toEqual(expect.arrayContaining(['tok-123', 'llm-456']));
+      const r = await execCommand('echo tok-123 llm-456', { cwd: process.cwd(), env: {}, timeoutMs: 5000, secrets: maskedSecrets() });
+      expect(r.output.trim()).toBe('*** ***');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
 
 describe('execCommand', () => {
   it('убивает всё дерево по таймауту', async () => {
@@ -97,8 +123,8 @@ describe('execCommand', () => {
 });
 
 const cfg = (mode: 'base_url' | 'system' | 'both'): GreenproofConfig => ({
-  app: { base_url: 'http://app.test', base_url_env: 'APP_ORIGIN', insecure_tls: false },
-  run: { command: 'x', timeout_minutes: 1 },
+  app: { base_url: 'http://app.test', base_url_env: 'APP_ORIGIN', insecure_tls: false, origins: [] },
+  run: { command: 'x', timeout_minutes: 1, reset_timeout_sec: 120, inherit_env: false, retry_baseline_failures: false },
   env: { TOKEN: 'abc' },
   budget: { max_corruptions_per_area: 8, max_tests_per_corruption: 10, browser_minutes: 60, workers: 1 },
   proxy: { mode },

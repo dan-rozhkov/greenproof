@@ -9,6 +9,7 @@ export type StoredAttemptStatus = z.infer<typeof attemptStatus>;
 const requestLogEntry = z.object({
   method: z.string(),
   host: z.string(),
+  hostKey: z.string().optional(),
   path: z.string(),
   status: z.number(),
   corruptedBy: z.string().optional(),
@@ -67,9 +68,17 @@ export const ReportSchema = z.object({
   startedAt: z.string(),
   finishedAt: z.string(),
   durationMs: z.number(),
-  config: z.object({ command: z.string(), mode: z.enum(['base_url', 'system', 'both']), base_url: z.string() }),
-  degraded: z.array(z.enum(['no-junit', 'no-single', 'workers-clamped', 'stand-suspect'])),
+  config: z.object({ command: z.string(), mode: z.enum(['base_url', 'system', 'both', 'browser']), base_url: z.string() }),
+  degraded: z.array(z.enum(['no-junit', 'no-single', 'workers-clamped', 'stand-suspect', 'loopback-third-party'])),
+  /** Отсортированные `hostname:port` хостов приложения из журнала трассировки. */
+  app_origins_seen: z.array(z.string()).optional(),
+  /** Отсортированные `hostname:port` сторонних loopback-хостов (вероятно, забыли app.origins); есть вместе с degraded `loopback-third-party`. */
+  loopback_third_party_hosts: z.array(z.string()).optional(),
+  /** base_url — loopback: локальный прогон. */
+  local: z.boolean().optional(),
   partial: z.boolean(),
+  /** Почему отчёт частичный: кончился бюджет или пользователь остановил прогон. */
+  partial_reason: z.enum(['budget', 'stopped_by_user']).optional(),
   sensitivity: z.object({ status: z.enum(['available', 'unavailable']), reason: z.string().optional() }),
   budget: z.object({ limitMinutes: z.number(), usedMinutes: z.number() }),
   signals: z.array(z.object({ name: z.string(), status: z.literal('not_in_v1') })),
@@ -89,12 +98,14 @@ export type Report = z.infer<typeof ReportSchema>;
 
 /**
  * Схема приёма отчётов сервисом (API, воркер): строгая во всём, что влияет на вердикты и расчёты
- * (статусы попыток, вердикты, baseline, mode, числа), и снисходительная к перечням, которые более новый CLI
- * может расширить: `degraded` (флаги ограничений), `sensitivity.status` и `signals[].status`.
+ * (статусы попыток, вердикты, baseline, числа), и снисходительная к перечням, которые более новый CLI
+ * может расширить: `config.mode`, `degraded` (флаги ограничений), `partial_reason`, `sensitivity.status` и `signals[].status`.
  * Старый сервис не должен отвечать 400 на отчёт нового CLI из-за нового флага.
  */
 export const UploadReportSchema = ReportSchema.extend({
+  config: z.object({ command: z.string(), mode: z.string(), base_url: z.string() }),
   degraded: z.array(z.string()),
+  partial_reason: z.string().optional(),
   sensitivity: z.object({ status: z.string(), reason: z.string().optional() }),
   signals: z.array(z.object({ name: z.string(), status: z.string() })),
 });

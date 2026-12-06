@@ -11,6 +11,40 @@ afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
 const MIN = 'app:\n  base_url: http://localhost:3000\nrun:\n  command: npx playwright test\n';
 
 describe('loadConfig', () => {
+  it('run.reset и run.reset_timeout_sec', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), MIN);
+    const d = await loadConfig(dir);
+    expect(d.run.reset).toBeUndefined();
+    expect(d.run.reset_timeout_sec).toBe(120);
+    await writeFile(join(dir, 'greenproof.yml'), `${MIN}  reset: npm run db:reset\n  reset_timeout_sec: 30\n`);
+    const c = await loadConfig(dir);
+    expect(c.run.reset).toBe('npm run db:reset');
+    expect(c.run.reset_timeout_sec).toBe(30);
+  });
+
+  it('run.inherit_env: loopback → true, иначе false, явное значение сильнее', async () => {
+    const remote = MIN.replace('http://localhost:3000', 'https://staging.example.com');
+    await writeFile(join(dir, 'greenproof.yml'), MIN);
+    expect((await loadConfig(dir)).run.inherit_env).toBe(true);
+    await writeFile(join(dir, 'greenproof.yml'), remote);
+    expect((await loadConfig(dir)).run.inherit_env).toBe(false);
+    await writeFile(join(dir, 'greenproof.yml'), `${remote}  inherit_env: true\n`);
+    expect((await loadConfig(dir)).run.inherit_env).toBe(true);
+    await writeFile(join(dir, 'greenproof.yml'), `${MIN}  inherit_env: false\n`);
+    expect((await loadConfig(dir)).run.inherit_env).toBe(false);
+  });
+
+  it('proxy.mode по умолчанию: localhost + playwright → browser, иной раннер → both, явный сохраняется', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), MIN);
+    expect((await loadConfig(dir)).proxy.mode).toBe('browser');
+    await writeFile(join(dir, 'greenproof.yml'), MIN.replace('npx playwright test', 'npx cypress run'));
+    expect((await loadConfig(dir)).proxy.mode).toBe('both');
+    await writeFile(join(dir, 'greenproof.yml'), MIN.replace('http://localhost:3000', 'https://staging.example.com'));
+    expect((await loadConfig(dir)).proxy.mode).toBe('both');
+    await writeFile(join(dir, 'greenproof.yml'), `${MIN}proxy:\n  mode: base_url\n`);
+    expect((await loadConfig(dir)).proxy.mode).toBe('base_url');
+  });
+
   it('loads greenproof.yml with defaults', async () => {
     await writeFile(join(dir, 'greenproof.yml'), MIN);
     const c = await loadConfig(dir);
@@ -18,7 +52,7 @@ describe('loadConfig', () => {
     expect(c.app.base_url_env).toBe('BASE_URL');
     expect(c.run.timeout_minutes).toBe(20);
     expect(c.budget).toEqual({ max_corruptions_per_area: 8, max_tests_per_corruption: 10, browser_minutes: 60, workers: 1 });
-    expect(c.proxy.mode).toBe('both');
+    expect(c.proxy.mode).toBe('browser'); // localhost + playwright
     expect(c.env).toEqual({});
   });
 
@@ -154,5 +188,24 @@ describe('app.expect', () => {
   it.each(['health', 'http://evil.test/x', '//evil.test/x', '"/a b"', '"/a#frag"'])('отвергает path %s', async (p) => {
     await writeFile(join(dir, 'greenproof.yml'), withExpect(`{ path: ${p} }`));
     await expect(loadConfig(dir)).rejects.toThrow(/app\.expect\.path/);
+  });
+});
+
+describe('app.origins', () => {
+  it('loopback base_url без origins: auto', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), MIN);
+    expect((await loadConfig(dir)).app.origins).toBe('auto');
+  });
+  it('внешний base_url: пустой список', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), MIN.replace('http://localhost:3000', 'https://stage.example.com'));
+    expect((await loadConfig(dir)).app.origins).toEqual([]);
+  });
+  it('явный список принимается', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), MIN.replace('run:', '  origins: [http://localhost:8080]\nrun:'));
+    expect((await loadConfig(dir)).app.origins).toEqual(['http://localhost:8080']);
+  });
+  it('не http(s) URL: ошибка с индексом', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), MIN.replace('run:', '  origins: [ftp://x]\nrun:'));
+    await expect(loadConfig(dir)).rejects.toThrow('app.origins[0]: не похоже на URL');
   });
 });

@@ -8,7 +8,8 @@ import { ModelBudgetError, ModelConfigError, ModelOutputError, createModelClient
 import { runExplore, runReplay, loadStories, oracleFingerprint } from '../src/explore.js';
 import { findingsPath, loadFindings, saveFindings } from '../src/findings.js';
 import { oraclePath } from '../src/oracle.js';
-import { apps, byLaw, cassetteModel, cassetteWithOracle2, cassettes, copies, env, laws, modelFromDir, noModelEnv, opts, root, start, suiteCopy, useExploreLifecycle } from './explore-helpers.js';
+import type { OracleReport } from '../src/oracle-report.js';
+import { type App, apps, byLaw, cassetteModel, cassetteWithOracle2, cassettes, copies, env, laws, modelFromDir, noModelEnv, opts, root, start, suiteCopy, useExploreLifecycle } from './explore-helpers.js';
 
 useExploreLifecycle();
 

@@ -1,4 +1,8 @@
 import type { BrowserContext, Page, Request } from 'playwright';
+import { hostKey, isLoopbackHost, type proxyAppOptions } from '@greenproof/engine';
+
+/** Какие ещё адреса, кроме фронта, считаются приложением (результат `proxyAppOptions`). */
+export type AppOptions = ReturnType<typeof proxyAppOptions>;
 
 /** Шаг истории. `ms` у `wait` не больше 1000: «дважды подряд» — два `click` с `wait` 0 или 300. */
 export type Step =
@@ -16,6 +20,12 @@ export const MAX_JSON_BYTES = 64 * 1024;
 export const MAX_ARIA_CHARS = 20_000;
 export const TRUNCATED_MARK = '…[обрезано]';
 export const SKIPPED_TYPES = new Set(['image', 'font', 'stylesheet', 'script', 'media']);
+/** Потоки, которые не заканчиваются: тишину сети не ждут. */
+const STREAM_TYPES = new Set(['eventsource', 'websocket']);
+/** Запросы данных: их ждём до таймаута, кроме потока событий (ответ `text/event-stream`). */
+const DATA_TYPES = new Set(['fetch', 'xhr']);
+/** Прочий запрос (скрипт shared worker, документ) в полёте дольше этого тишину сети не держит. */
+export const LONG_REQUEST_MS = 5000;
 
 /** Снимок экрана не длиннее лимита; обрезка помечается маркером. */
 export function truncateAria(aria: string): string {
@@ -30,34 +40,52 @@ export interface Collector {
   mark(): number;
   /** Дожидается разбора тел ответов. */
   settle(): Promise<void>;
-  /** Ждёт, пока нет запросов в полёте и новых запросов не было `quietMs`; не дольше `timeoutMs`. */
+  /**
+   * Ждёт, пока нет запросов в полёте и новых запросов не было `quietMs`; не дольше `timeoutMs`.
+   * Не считаются: потоки (eventsource, websocket, fetch с ответом `text/event-stream`) и запросы не fetch/xhr
+   * старше `LONG_REQUEST_MS`; иначе приложение с уведомлениями по SSE держит каждый шаг до таймаута.
+   * Медленный fetch/xhr ждём до `timeoutMs`: его ответ нужен наблюдению.
+   */
   idle(quietMs: number, timeoutMs: number): Promise<void>;
   since(mark: number): Sample[];
 }
 
-/** Собирает ответы того же origin (JSON до 64 КБ, без картинок, шрифтов, скриптов) в браузере; один код для обхода и проигрывателя. */
-export function attachCollector(context: BrowserContext, origin: string): Collector {
+/**
+ * Запрос к приложению: origin фронта, адрес из `appOrigins` (сравнение по `hostKey`, как в прокси)
+ * или любой loopback при `loopbackIsApp`. Без `app` — только фронт (хостед).
+ */
+export function isAppRequest(url: URL, origin: string, app: AppOptions = {}): boolean {
+  if (url.origin === origin) return true;
+  if (app.appOrigins?.some((o) => hostKey(new URL(o)) === hostKey(url))) return true;
+  return app.loopbackIsApp === true && isLoopbackHost(url.hostname);
+}
+
+/** Собирает ответы приложения (JSON до 64 КБ, без картинок, шрифтов, скриптов) в браузере; один код для обхода и проигрывателя. В локальном режиме приложение включает и API на другом порту. */
+export function attachCollector(context: BrowserContext, origin: string, app: AppOptions = {}): Collector {
   const samples: Sample[] = [];
   const byReq = new Map<Request, Sample>();
   const pending: Promise<void>[] = [];
-  let inflight = 0;
+  /** Запрос в полёте → время начала; `long` — может висеть вечно (не fetch/xhr). */
+  const inflight = new Map<Request, { started: number; long: boolean }>();
   let lastActivity = Date.now();
   context.on('request', (req) => {
-    inflight++;
+    const type = req.resourceType();
+    if (!STREAM_TYPES.has(type)) inflight.set(req, { started: Date.now(), long: !DATA_TYPES.has(type) });
     lastActivity = Date.now();
     const url = new URL(req.url());
-    if (url.origin !== origin || SKIPPED_TYPES.has(req.resourceType())) return;
+    if (!isAppRequest(url, origin, app) || SKIPPED_TYPES.has(req.resourceType())) return;
     const s: Sample = { seq: samples.length, method: req.method(), path: url.pathname, contentType: '' };
     samples.push(s);
     byReq.set(req, s);
   });
-  const finished = (): void => {
-    inflight = Math.max(0, inflight - 1);
-    lastActivity = Date.now();
+  const finished = (req: Request): void => {
+    if (inflight.delete(req)) lastActivity = Date.now();
   };
   context.on('requestfinished', finished);
   context.on('requestfailed', finished);
   context.on('response', (resp) => {
+    // Поток событий через fetch: заголовки пришли, тело не кончится — тишину сети не держит.
+    if ((resp.headers()['content-type'] ?? '').includes('text/event-stream')) inflight.delete(resp.request());
     const s = byReq.get(resp.request());
     if (!s) return;
     s.status = resp.status();
@@ -82,7 +110,16 @@ export function attachCollector(context: BrowserContext, origin: string): Collec
     },
     idle: async (quietMs, timeoutMs) => {
       const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline && (inflight > 0 || Date.now() - lastActivity < quietMs)) await new Promise((r) => setTimeout(r, 25));
+      const busy = (now: number): boolean => {
+        if (now - lastActivity < quietMs) return true;
+        let wait = false;
+        for (const [req, r] of inflight) {
+          if (!r.long || now - r.started < LONG_REQUEST_MS) wait = true;
+          else inflight.delete(req); // висящий скрипт или документ больше не ждём и не храним
+        }
+        return wait;
+      };
+      while (Date.now() < deadline && busy(Date.now())) await new Promise((r) => setTimeout(r, 25));
     },
     since: (mark) => samples.slice(mark),
   };

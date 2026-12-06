@@ -131,3 +131,30 @@ describe('playStory', () => {
     expect(truncateAria('коротко')).toBe('коротко');
   });
 });
+
+describe('playStory: локальный режим', () => {
+  const story: Story = { id: 'S1', laws: [], steps: [{ kind: 'goto', path: '/cart' }] };
+  const probeCmd = (file: string) => `node -e "require('fs').writeFileSync(process.argv[1], process.env.GP_LOCAL_PROBE ?? 'ABSENT')" ${file}`;
+
+  it('inheritEnv=true: reset видит переменную окружения процесса', { timeout: 120_000 }, async () => {
+    process.env.GP_LOCAL_PROBE = 'visible-42';
+    try {
+      const f = join(tmp, 'env-on.txt');
+      await playStory(opts(story, { login: undefined, reset: probeCmd(f), inheritEnv: true }));
+      expect(await readFile(f, 'utf8')).toBe('visible-42');
+    } finally {
+      delete process.env.GP_LOCAL_PROBE;
+    }
+  });
+
+  it('inheritEnv не задан: reset окружение процесса не видит (хостед как в main)', { timeout: 120_000 }, async () => {
+    process.env.GP_LOCAL_PROBE = 'visible-42';
+    try {
+      const f = join(tmp, 'env-off.txt');
+      await playStory(opts(story, { login: undefined, reset: probeCmd(f) }));
+      expect(await readFile(f, 'utf8')).toBe('ABSENT');
+    } finally {
+      delete process.env.GP_LOCAL_PROBE;
+    }
+  });
+});

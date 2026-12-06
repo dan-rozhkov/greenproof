@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { matchRule, normalizeUrlPath, areaOf } from '../src/corruptions/match.js';
 import { applyAction, type ResponseLike } from '../src/corruptions/apply.js';
 import { deriveCatalog } from '../src/corruptions/derive.js';
-import { DEFAULT_TEMPLATES, CATALOG_VERSION } from '../src/corruptions/schema.js';
+import { DEFAULT_TEMPLATES, CATALOG_VERSION, corruptionRuleSchema } from '../src/corruptions/schema.js';
 import type { RequestLogEntry } from '../src/proxy/proxy.js';
 
 const rule = (method: string, path: string) => ({ match: { method, path } });
@@ -130,5 +130,34 @@ describe('deriveCatalog', () => {
   it('exports templates and version', () => {
     expect(DEFAULT_TEMPLATES.length).toBe(6);
     expect(CATALOG_VERSION).toBe('2026-12-05.1');
+  });
+});
+
+describe('host в правилах', () => {
+  it('matchRule: правило с host совпадает только с равным host', () => {
+    const r = { match: { method: 'GET', path: '/plan', host: 'localhost:8080' } };
+    expect(matchRule(r, { method: 'GET', path: '/plan', host: 'localhost:8080' })).toBe(true);
+    expect(matchRule(r, { method: 'GET', path: '/plan', host: 'localhost:3000' })).toBe(false);
+    expect(matchRule(r, { method: 'GET', path: '/plan' })).toBe(false);
+  });
+  it('matchRule: без host совпадает с любым хостом (старый каталог)', () => {
+    const r = rule('GET', '/plan');
+    expect(matchRule(r, { method: 'GET', path: '/plan', host: 'localhost:8080' })).toBe(true);
+    expect(matchRule(r, { method: 'GET', path: '/plan' })).toBe(true);
+  });
+  it('deriveCatalog: непервичный хост получает match.host, id с хостом, любой JSON считается API', () => {
+    const log: RequestLogEntry[] = [
+      { method: 'GET', host: 'localhost:8080', path: '/plan', status: 200, contentType: 'application/json' },
+      { method: 'GET', host: 'localhost:3000', path: '/api/plan', status: 200, contentType: 'application/json' },
+    ];
+    const cat = deriveCatalog(log, { maxPerArea: 8, primaryHost: 'localhost:3000' });
+    const r = cat.find((x) => x.id === 'api-500:GET localhost:8080/plan');
+    expect(r?.match).toEqual({ method: 'GET', path: '/plan', host: 'localhost:8080' });
+    const p = cat.find((x) => x.id === 'api-500:GET /api/plan');
+    expect(p?.match).toEqual({ method: 'GET', path: '/api/plan' });
+  });
+  it('схема правила принимает match.host', () => {
+    expect(corruptionRuleSchema.parse({ id: 'a', match: { method: 'GET', path: '/x', host: 'h:1' }, action: { fail: 500 } }).match.host).toBe('h:1');
+    expect(corruptionRuleSchema.parse({ id: 'a', match: { method: 'GET', path: '/x' }, action: { fail: 500 } }).match).toEqual({ method: 'GET', path: '/x' });
   });
 });

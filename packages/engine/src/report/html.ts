@@ -19,6 +19,7 @@ export const REASON_RU: Record<string, string> = {
   'clean-rerun-skipped': 'контрольный прогон пропущен: бюджет',
   'test-not-selected': 'команда не выбрала этот тест',
   skipped_budget: 'не проверено: бюджет',
+  stopped_by_user: 'остановлено пользователем',
   'skipped-in-baseline': 'пропущен в наборе',
   'fails-in-baseline': 'падает уже без поломок',
   'fails-in-isolation': 'падает при одиночном запуске',
@@ -59,6 +60,7 @@ const DEGRADED_RU: Record<Report['degraded'][number], string> = {
   'no-single': 'нет команды одиночного запуска',
   'workers-clamped': 'параллельность снижена до 1',
   'stand-suspect': 'нет подтверждения, что на стенде нужное приложение',
+  'loopback-third-party': 'запросы к другому локальному хосту сочтены сторонними: добавьте его в app.origins',
 };
 
 export const REPORT_CSS = `
@@ -172,7 +174,7 @@ export function renderHtml(r: Report): string {
   const scored = r.tests.filter((t) => t.verdict === 'strong' || t.verdict === 'partial' || t.verdict === 'catches_nothing');
   const banners: string[] = [];
   if (unavailable) banners.push(`<div class="banner" role="status"><strong>чувствительность недоступна:</strong> ${esc(reasonRu(r.sensitivity.reason ?? 'причина не указана'))}</div>`);
-  if (r.partial) banners.push('<div class="banner" role="status"><strong>проверено частично:</strong> бюджет закончился раньше, чем проверены все пары.</div>');
+  if (r.partial) banners.push(`<div class="banner" role="status"><strong>проверено частично:</strong> ${r.partial_reason === 'stopped_by_user' ? 'прогон остановлен пользователем до проверки всех пар.' : 'бюджет закончился раньше, чем проверены все пары.'}</div>`);
   if (r.degraded.includes('stand-suspect')) {
     banners.push(`<div class="banner" role="alert"><strong>Похоже, на ${esc(r.config.base_url)} отвечает не то приложение.</strong> Базовый прогон не дошёл до стенда или упал целиком; результаты ниже ненадёжны. Проверьте base_url или задайте <code>app.expect</code> в greenproof.yml.</div>`);
   }

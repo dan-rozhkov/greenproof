@@ -2,12 +2,15 @@ import { getLocal, type CompletedRequest } from 'mockttp';
 import { applyAction, type HeaderValue } from '../corruptions/apply.js';
 import { matchRule } from '../corruptions/match.js';
 import type { CorruptionRule } from '../corruptions/schema.js';
+import { hostKey, isLoopbackHost } from '../local.js';
 import { ensureCa } from './ca.js';
 import { installMockttpNoiseFilter } from './mockttp-noise.js';
 
 export interface RequestLogEntry {
   method: string;
   host: string;
+  /** `hostname:port` с портом по умолчанию 80/443 (для различения хостов приложения). */
+  hostKey?: string;
   path: string;
   status: number;
   corruptedBy?: string;
@@ -30,8 +33,6 @@ export interface GreenproofProxy {
   stop(): Promise<void>;
 }
 
-const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1', '0.0.0.0']);
-
 function headerString(v: HeaderValue | undefined): string | undefined {
   return Array.isArray(v) ? v[0] : v;
 }
@@ -49,6 +50,10 @@ export async function startProxy(opts: {
   egressProxy?: string;
   /** Заголовок доступа к стенду (gate.stand_auth): только в запросы к хосту стенда, не на сторонние. */
   standAuth?: { header: string; value: string };
+  /** Дополнительные хосты приложения (app.origins): не сторонние, поломки применяются, stand_auth добавляется. */
+  appOrigins?: string[];
+  /** Любой loopback-хост на порту, отличном от порта прокси, считается приложением (локальный режим). */
+  loopbackIsApp?: boolean;
 }): Promise<GreenproofProxy> {
   const ca = await ensureCa(opts.caDir);
   const server = getLocal({ https: { certPath: ca.certPath, keyPath: ca.keyPath } });
@@ -75,22 +80,26 @@ export async function startProxy(opts: {
   // Состояние запроса между beforeRequest и beforeResponse.
   const inflight = new Map<
     string,
-    { method: string; entryHost: string; path: string; rule: CorruptionRule | null; thirdParty: boolean }
+    { method: string; entryHost: string; entryKey: string; path: string; rule: CorruptionRule | null; thirdParty: boolean }
   >();
 
-  const norm = (u: URL) => `${u.hostname.toLowerCase()}:${u.port || (u.protocol === 'https:' ? '443' : '80')}`;
-  const upstreamKey = norm(upstream);
+  const upstreamKey = hostKey(upstream);
+  const appKeys = new Set((opts.appOrigins ?? []).map((o) => hostKey(new URL(o))));
   const upstreamPrefix = upstream.pathname.replace(/\/+$/, '');
 
   function classify(req: CompletedRequest, proxyPort: number) {
     const absolute = /^https?:/i.test(req.url);
     const u = new URL(req.url, `http://127.0.0.1:${proxyPort}`);
-    const key = norm(u);
+    const key = hostKey(u);
     // origin-form запрос или цель — сам прокси (никогда не пропускаем на себя)
-    const self = !absolute || (LOCAL_HOSTS.has(u.hostname.toLowerCase()) && key.endsWith(`:${proxyPort}`) && u.protocol === 'http:');
+    const self = !absolute || (isLoopbackHost(u.hostname) && key.endsWith(`:${proxyPort}`) && u.protocol === 'http:');
     const direct = self;
-    const thirdParty = !direct && key !== upstreamKey;
-    return { u, direct, thirdParty };
+    const isApp =
+      key === upstreamKey ||
+      appKeys.has(key) ||
+      (opts.loopbackIsApp === true && isLoopbackHost(u.hostname) && !key.endsWith(`:${proxyPort}`));
+    const thirdParty = !direct && !isApp;
+    return { u, direct, thirdParty, key: direct ? upstreamKey : key };
   }
 
   const egress = opts.egressProxy ? new URL(opts.egressProxy) : undefined;
@@ -98,7 +107,7 @@ export async function startProxy(opts: {
     ...(egress ? { proxyConfig: { proxyUrl: opts.egressProxy!, noProxy: [egress.hostname.replace(/^\[|\]$/g, '')] } } : {}),
     ...(opts.insecureUpstream ? { ignoreHostHttpsErrors: true } : {}),
     beforeRequest: async (req) => {
-      const { u, direct, thirdParty } = classify(req, server.port);
+      const { u, direct, thirdParty, key } = classify(req, server.port);
       if (egress) {
         // назначение с egress-хостом на чужом порту ушло бы мимо прокси (noProxy действует на весь хост): отказ
         const dest = direct ? upstream : u;
@@ -110,7 +119,7 @@ export async function startProxy(opts: {
       }
       const path = u.pathname;
       const entryHost = direct ? upstream.host : u.host;
-      const rule = !thirdParty && active && matchRule(active, { method: req.method, path }) ? active : null;
+      const rule = !thirdParty && active && matchRule(active, { method: req.method, path, host: key }) ? active : null;
       const result: { url?: string; headers?: Record<string, HeaderValue>; response?: any } = {};
       const stripName = rule && 'strip_header' in rule.action ? rule.action.strip_header.toLowerCase() : undefined;
       let stripped = false;
@@ -147,7 +156,7 @@ export async function startProxy(opts: {
       // ничего не удалили (или удалённый заголовок stand_auth тут же добавлен заново): поломка не сработала
       const standAuthRestored = addStandAuth && stripName === opts.standAuth!.header.toLowerCase();
       const effective = rule && stripName && (!stripped || standAuthRestored) ? null : rule;
-      inflight.set(req.id, { method: req.method, entryHost, path, rule: effective, thirdParty });
+      inflight.set(req.id, { method: req.method, entryHost, entryKey: key, path, rule: effective, thirdParty });
 
       if (rule) {
         const a = rule.action;
@@ -159,6 +168,7 @@ export async function startProxy(opts: {
             log.push({
               method: req.method,
               host: entryHost,
+              hostKey: key,
               path,
               status: out.status,
               corruptedBy: rule.id,
@@ -178,7 +188,7 @@ export async function startProxy(opts: {
     beforeResponse: async (res, req) => {
       const st = inflight.get(req.id);
       inflight.delete(req.id);
-      const { u, direct, thirdParty } = classify(req, server.port);
+      const { u, direct, thirdParty, key } = classify(req, server.port);
       const entryHost = st?.entryHost ?? (direct ? upstream.host : u.host);
       const path = st?.path ?? u.pathname;
       const rule = st?.rule ?? null;
@@ -213,6 +223,7 @@ export async function startProxy(opts: {
       log.push({
         method: req.method,
         host: entryHost,
+        hostKey: st?.entryKey ?? key,
         path,
         status,
         ...(corrupted && rule ? { corruptedBy: rule.id } : {}),
@@ -225,6 +236,12 @@ export async function startProxy(opts: {
     },
   });
 
+  // WebSocket (HMR dev-сервера) проходит насквозь: без правила mockttp не пропускает upgrade
+  await server.forAnyWebSocket().thenPassThrough({
+    ...(egress ? { proxyConfig: { proxyUrl: opts.egressProxy!, noProxy: [egress.hostname.replace(/^\[|\]$/g, '')] } } : {}),
+    ...(opts.insecureUpstream ? { ignoreHostHttpsErrors: true } : {}),
+  });
+
   // Запросы без ответа от beforeResponse: ошибка upstream (mockttp сам отдаёт 502) или обрыв клиента.
   const flushLeft = (id: string, status: number) => {
     const st = inflight.get(id);
@@ -233,6 +250,7 @@ export async function startProxy(opts: {
     log.push({
       method: st.method,
       host: st.entryHost,
+      hostKey: st.entryKey,
       path: st.path,
       status,
       ...(st.thirdParty ? { thirdParty: true } : {}),

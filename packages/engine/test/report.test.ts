@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { renderHtml, writeReport } from '../src/report/html.js';
 import { safeBaseUrl } from '../src/pipeline/run.js';
-import { ReportSchema, type Attempt, type Report } from '../src/report/model.js';
+import { ReportSchema, UploadReportSchema, type Attempt, type Report } from '../src/report/model.js';
 import { maskReport, buildCorruptionRows, buildSummary, buildVerdicts, defaultSignals, stripVolatile, type BaseTest } from '../src/report/verdict.js';
 
 const test = (id: string, extra: Partial<BaseTest> = {}): BaseTest => ({ id, file: 'f', name: id, baseline: 'passed', visited: [], ...extra });
@@ -228,5 +228,18 @@ describe('review fixes', () => {
     const html = renderHtml(sample());
     expect(html).toContain('⏸ не проверено: бюджет');
     expect(html).not.toContain('(не проверено, бюджет)');
+  });
+});
+
+describe('UploadReportSchema', () => {
+  it('принимает partial_reason, которого этот сервис ещё не знает', () => {
+    const base = {
+      schemaVersion: 1, catalogVersion: 'v', startedAt: 'a', finishedAt: 'b', durationMs: 1,
+      config: { command: 'x', mode: 'browser', base_url: 'http://localhost:1' }, degraded: [], partial: true,
+      sensitivity: { status: 'available' }, budget: { limitMinutes: 1, usedMinutes: 0 }, signals: [], tests: [], corruptions: [], attempts: [],
+      summary: { tests: 0, harmful: 0, catchesNothing: 0, uncaughtCorruptions: [] },
+    };
+    expect(UploadReportSchema.safeParse({ ...base, partial_reason: 'future_reason' }).success).toBe(true);
+    expect(ReportSchema.safeParse({ ...base, partial_reason: 'future_reason' }).success).toBe(false);
   });
 });

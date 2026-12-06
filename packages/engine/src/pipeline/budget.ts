@@ -21,6 +21,10 @@ export class Budget {
   canAfford(): boolean {
     return this.limitMs - this.usedMs >= this.medianMs;
   }
+  /** Остаток бюджета, мс (не меньше нуля). */
+  get remainingMs(): number {
+    return Math.max(0, this.limitMs - this.usedMs);
+  }
   get usedMinutes(): number {
     return Math.round((this.usedMs / 60000) * 100) / 100;
   }

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { GreenproofConfig } from '@greenproof/engine';
+import { proxyAppOptions, type GreenproofConfig } from '@greenproof/engine';
 import { newScreens, proposeStories, writeOracle, type Screen } from './agent.js';
 import { baselineStories } from './baseline.js';
 import { AREA_NAME_RE, type ExploreConfig } from './config.js';
@@ -165,6 +165,8 @@ const playOpts = (c: Ctx, story: Story) => ({
   secrets: c.secrets,
   env: c.config.env,
   insecureTls: c.config.app.insecure_tls,
+  ...(c.config.run.inherit_env ? { inheritEnv: true } : {}),
+  appOrigins: c.config.app.origins,
   timeoutMs: c.stepTimeoutMs ?? 60_000,
   dir: c.dir,
   ...(c.egressProxy ? { egressProxy: c.egressProxy } : {}),
@@ -241,6 +243,8 @@ async function ensureWalk(o: ExploreRunOptions): Promise<WalkResult> {
       secrets: o.secrets,
       env: o.config.env,
       insecureTls: o.config.app.insecure_tls,
+      ...(o.config.run.inherit_env ? { inheritEnv: true } : {}),
+      app: proxyAppOptions(o.config.app.origins),
       timeoutMs: o.stepTimeoutMs ?? 60_000,
       ...(o.egressProxy ? { egressProxy: o.egressProxy } : {}),
     })
