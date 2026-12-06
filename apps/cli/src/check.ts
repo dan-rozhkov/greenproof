@@ -113,6 +113,13 @@ export async function runCheck(dirArg: string, o: CheckOptions): Promise<number>
     for (const h of r.hosts) out(`  ${h.host.padEnd(width)}  ${String(h.requests).padStart(3)}  (${hostNote(h)})`);
   }
   if (appRequests === 0) {
+    const failed = r.run.timedOut || (r.run.exitCode !== 0 && r.test?.status !== 'passed');
+    if (failed) {
+      // команда упала до трафика: это проблема запуска, а не прокси
+      console.error(pc.red(r.run.timedOut ? 'greenproof: команда не уложилась в таймаут' : `greenproof: команда завершилась с кодом ${r.run.exitCode}`));
+      if (r.run.outputTail) console.error(r.run.outputTail.split('\n').map((l) => `  | ${l}`).join('\n'));
+      return 2;
+    }
     console.error(pc.red('greenproof: трафик прошёл мимо greenproof — запросов к хостам приложения 0'));
     for (const why of noTrafficReasons(config, r)) console.error(`  - ${why}`);
     return 6;

@@ -171,3 +171,44 @@ describe('greenproof check', () => {
     expect(r.out).toContain('Стенд недоступен');
   });
 });
+
+describe('greenproof check: сбои запуска', () => {
+  const run = (dir: string) =>
+    new Promise<{ code: number | null; out: string }>((resolve) => {
+      const child = spawn('node', [cli, 'check', dir], { env: { ...process.env, FRONT_PORT: new URL(demo.front).port }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (d: Buffer) => { out += d.toString(); });
+      child.stderr.on('data', (d: Buffer) => { out += d.toString(); });
+      child.on('exit', (code) => resolve({ code, out }));
+    });
+  const mk = async (name: string, yml: string) => {
+    const d = join(tmp, name);
+    await mkdir(d);
+    await writeFile(join(d, 'greenproof.yml'), yml);
+    return d;
+  };
+
+  it('нет playwright.config: код 2 без стека', { timeout: 120_000 }, async () => {
+    const d = await mk('no-pw-config', 'app:\n  base_url: http://localhost:${FRONT_PORT}\nrun:\n  command: npx playwright test\n');
+    const r = await run(d);
+    expect(r.code, r.out).toBe(2);
+    expect(r.out).toContain('playwright.config');
+    expect(r.out).not.toContain('Внутренняя ошибка');
+  });
+
+  it('run.reset упал: код 2', { timeout: 120_000 }, async () => {
+    const d = await mk('bad-reset', 'app:\n  base_url: http://localhost:${FRONT_PORT}\nrun:\n  command: echo hi\n  reset: exit 1\n');
+    const r = await run(d);
+    expect(r.code, r.out).toBe(2);
+    expect(r.out).toContain('run.reset');
+  });
+
+  it('команда упала до трафика: код 2 и код команды', { timeout: 120_000 }, async () => {
+    const d = await mk('cmd-fails', 'app:\n  base_url: http://localhost:${FRONT_PORT}\nrun:\n  command: echo boom; exit 3\n');
+    const r = await run(d);
+    expect(r.code, r.out).toBe(2);
+    expect(r.out).toContain('команда завершилась с кодом 3');
+    expect(r.out).toContain('boom');
+    expect(r.out).not.toContain('мимо greenproof');
+  });
+});

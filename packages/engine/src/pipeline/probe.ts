@@ -9,7 +9,7 @@ import { buildEnv } from '../runner/env.js';
 import { execCommand, killAllActive } from '../runner/exec.js';
 import { defaultSingleTemplate } from '../runner/single.js';
 import { singleCommandFor } from './series.js';
-import { browserCommand, runCommand, targetResult, type RunCtx } from './single-run.js';
+import { ResetFailedError, browserCommand, runCommand, targetResult, type RunCtx } from './single-run.js';
 
 export interface ProbeOptions {
   dir: string;
@@ -30,6 +30,8 @@ export interface ProbeResult {
   rules: number;
   paths: number;
   testsTotal?: number;
+  /** Итог основной команды: нужен, чтобы упавшую команду не выдать за «трафик мимо прокси». */
+  run: { exitCode: number | null; timedOut: boolean; outputTail: string };
 }
 
 /** Ошибка использования (например, `--test` указывает на несуществующий файл): CLI превращает её в код 2. */
@@ -93,7 +95,13 @@ export async function runProbe(opts: ProbeOptions): Promise<ProbeResult> {
     let testsTotal: number | undefined;
     if (command.includes('playwright test')) {
       let list = listCommand(command);
-      if (cfg.proxy.mode === 'browser') list = await browserCommand(ctx, list);
+      if (cfg.proxy.mode === 'browser') {
+        try {
+          list = await browserCommand(ctx, list);
+        } catch (e) {
+          throw new ProbeUsageError((e as Error).message);
+        }
+      }
       const r = await execCommand(list, {
         cwd: opts.dir,
         env: buildEnv(cfg, proxy, {}),
@@ -106,7 +114,7 @@ export async function runProbe(opts: ProbeOptions): Promise<ProbeResult> {
       try {
         tests = parsePlaywrightList(r.output, opts.dir);
       } catch {
-        throw new Error(`не удалось получить список тестов Playwright (код ${r.exitCode}): ${r.output.slice(-300)}`);
+        throw new ProbeUsageError(`не удалось получить список тестов Playwright (код ${r.exitCode}): ${r.output.slice(-300)}`);
       }
       testsTotal = tests.length;
       if (opts.test !== undefined) {
@@ -123,7 +131,14 @@ export async function runProbe(opts: ProbeOptions): Promise<ProbeResult> {
       }
     }
 
-    const o = await runCommand(ctx, proxy, command, null);
+    let o;
+    try {
+      o = await runCommand(ctx, proxy, command, null);
+    } catch (e) {
+      if (e instanceof ResetFailedError) throw new ProbeUsageError(`Команда run.reset упала или превысила reset_timeout_sec: ${e.message}`);
+      if (e instanceof Error && e.message.startsWith('режим proxy.mode')) throw new ProbeUsageError(e.message);
+      throw e;
+    }
     const log: RequestLogEntry[] = o.log.filter((e) => !e.proxyGenerated);
     const byHost = new Map<string, { host: string; requests: number; json: number; app: boolean }>();
     for (const e of log) {
@@ -143,6 +158,7 @@ export async function runProbe(opts: ProbeOptions): Promise<ProbeResult> {
       hosts: [...byHost.values()].sort((a, b) => (a.host < b.host ? -1 : a.host > b.host ? 1 : 0)),
       rules: rules.length,
       paths,
+      run: { exitCode: o.exitCode, timedOut: o.timedOut, outputTail: o.output.split('\n').filter((l) => l.trim() !== '').slice(-8).join('\n') },
     };
     if (target) {
       const tr = targetResult(o, target.id);
