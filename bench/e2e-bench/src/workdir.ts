@@ -50,7 +50,8 @@ export async function writeWorkdir(
     explore: {
       areas: { [AREA]: area },
       login: buildLogin(o.c, o.repoRoot),
-      budget: { model_usd: 1 },
+      // The $1 cap is the intended limit; the default 300k token cap cut attempts off after two stories.
+      budget: { model_usd: 1, model_tokens: 20_000_000 },
     },
   };
   await mkdir(dir, { recursive: true });
