@@ -17,6 +17,8 @@ const law = z.object({
     ]),
   ),
   source: z.string(),
+  kind: z.literal('relation').optional(),
+  conflicts: z.array(z.string()).optional(),
 });
 
 const locator = z.union([
@@ -58,6 +60,8 @@ const finding = z.object({
   reason: z.string().optional(),
   /** Шаги истории: баг = история, ожидание, факт. */
   steps: z.array(stepSchema),
+  /** Found on a draft relation law that is not accepted yet. */
+  provisional: z.literal(true).optional(),
   repeat: z.enum(['confirmed', 'doubtful']),
   /** Только у подтверждённых повтором: сомнительные набор не проверяют. */
   suite: suiteVerdictSchema.optional(),
@@ -170,10 +174,11 @@ function factText(f: ReportFinding['facts'][number]): string {
 }
 
 function findingHtml(f: ReportFinding): string {
+  const prov = f.provisional ? ' · <span class="mut">закон не принят</span>' : '';
   const steps = f.steps.map((s, i) => `<li${i === f.step ? ' aria-current="step"' : ''}>${esc(stepText(s))}${i === f.step ? ' <strong>← здесь расхождение</strong>' : ''}</li>`).join('');
   const facts = f.facts.map((x) => `<li>${esc(factText(x))}</li>`).join('');
   const ev = f.evidence.length ? `<p class="mut">Наблюдения: ${f.evidence.map(esc).join('; ')}</p>` : '';
-  return `<article class="finding"><h3>${esc(f.id)} · закон ${esc(f.law)} · ${esc(STATUS_RU[f.status] ?? f.status)}${f.replay === 'regressed' ? ' · регрессия' : ''}</h3>
+  return `<article class="finding"><h3>${esc(f.id)} · закон ${esc(f.law)} · ${esc(STATUS_RU[f.status] ?? f.status)}${f.replay === 'regressed' ? ' · регрессия' : ''}${prov}</h3>
 <p><strong>Ожидалось:</strong> ${esc(f.expected)}<br><strong>Получено:</strong> ${esc(f.actual)}</p>
 <p><strong>${esc(suiteText(f.suite))}</strong></p>
 <details open><summary>История ${esc(f.story)}</summary><ol>${steps}</ol></details>
@@ -195,7 +200,11 @@ export function renderOracleHtml(r: OracleReport): string {
     .filter((l) => l.status === 'accepted')
     .map((l) => {
       const blind = r.blindLaws.find((b) => b.lawId === l.id);
-      return `<tr><th scope="row">${esc(l.id)}: ${esc(l.text)}</th><td>${blind ? 'слепой' : 'проверен оракулом'}</td></tr>`;
+      const conflicts = r.laws
+        .filter((x) => x.kind === 'relation' && x.conflicts?.includes(l.id))
+        .map((x) => ` <span class="mut">противоречит ${esc(x.id)} (источник ${esc(x.source)})</span>`)
+        .join('');
+      return `<tr><th scope="row">${esc(l.id)}: ${esc(l.text)}${conflicts}</th><td>${blind ? 'слепой' : 'проверен оракулом'}</td></tr>`;
     })
     .join('');
   const list = (title: string, items: string[]): string => (items.length ? `<details><summary>${title}: ${items.length}</summary><ul>${items.join('')}</ul></details>` : '');

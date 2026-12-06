@@ -87,4 +87,17 @@ describe('отчёт оракула', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('HTML: метка «закон не принят»', () => {
+    const html = renderOracleHtml(report({ findings: [{ ...finding, provisional: true }] }));
+    expect(html).toContain('закон не принят');
+    expect(renderOracleHtml(report({ findings: [finding] }))).not.toContain('закон не принят');
+    expect(OracleReportSchema.parse(JSON.parse(JSON.stringify(report({ findings: [{ ...finding, provisional: true }] })))).findings[0]?.provisional).toBe(true);
+  });
+
+  it('HTML: пометка конфликта', () => {
+    const base = report().laws[0]!;
+    const html = renderOracleHtml(report({ laws: [base, { ...base, id: 'L2', status: 'draft', kind: 'relation', conflicts: ['L1'], source: 'user<b>' }] }));
+    expect(html).toContain('противоречит L2 (источник user&lt;b&gt;)');
+  });
 });
