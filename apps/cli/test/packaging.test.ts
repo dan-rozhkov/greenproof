@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startSplitDemo } from '../../../fixtures/demo-split/server.mjs';
 
 const sh = promisify(execFile);
+const AGENT_TGZ = 'sideform-browser-agent-0.4.12.tgz';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 
 interface PackInfo { files: { path: string }[]; filename: string }
@@ -55,7 +56,8 @@ describe('упаковка npm', () => {
     await sh('mkdir', [proj]);
     await writeFile(join(proj, 'package.json'), '{"name":"t","private":true}');
     try {
-      await sh('npm', ['install', '--no-audit', '--no-fund', '--ignore-scripts', join(tmp, e.filename), join(tmp, x.filename), join(tmp, c.filename)], { cwd: proj, timeout: 240_000 });
+      // браузерный агент не в реестре: его собранный архив из vendor/ ставится рядом (как в pack:local)
+      await sh('npm', ['install', '--no-audit', '--no-fund', '--ignore-scripts', join(root, 'vendor', AGENT_TGZ), join(tmp, e.filename), join(tmp, x.filename), join(tmp, c.filename)], { cwd: proj, timeout: 240_000 });
     } catch (err) {
       const msg = String((err as { stderr?: string }).stderr ?? err);
       if (/ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|network/i.test(msg)) ctx.skip('нет доступа к реестру npm');
@@ -65,6 +67,11 @@ describe('упаковка npm', () => {
     expect(stdout).toContain('Отчёт о доверии');
     expect(stdout).toContain('init');
     expect(stdout).toContain('check');
+
+    // агент из архива установлен с собранным dist
+    const agent = join(proj, 'node_modules', '@sideform', 'browser-agent', 'dist');
+    expect((await readdir(join(agent, 'agent'))).includes('index.js')).toBe(true);
+    expect((await readdir(join(agent, 'adapters'))).includes('playwright.js')).toBe(true);
 
     // бинарь именно из установленных tarball-ов, а не из workspace
     const bin = join(proj, 'node_modules', '.bin', 'greenproof');

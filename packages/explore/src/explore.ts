@@ -5,7 +5,6 @@ import { dirname, join } from 'node:path';
 import type { LanguageModel } from 'ai';
 import { proxyAppOptions, type GreenproofConfig } from '@greenproof/engine';
 import { newScreens, proposeGoals, proposeStories, writeOracle, type Screen } from './agent.js';
-import { createAgentModel } from './agent-model.js';
 import { baselineStories } from './baseline.js';
 import { AREA_NAME_RE, type ExploreConfig } from './config.js';
 import { collectContext, type AreaContext } from './context.js';
@@ -25,7 +24,7 @@ import type { NetEntry, Observation, Step } from './observe.js';
 import { OracleError, checkStory, compileOracle, oraclePath, type CompiledOracle, type Violation } from './oracle.js';
 import { OracleReportSchema, stepSchema, type OracleReport, type ReportFinding } from './oracle-report.js';
 import { playStory, type PlayResult, type Story } from './player.js';
-import { recordGoal } from './recorder.js';
+import type { recordGoal } from './recorder.js';
 import { selfCheck, type SelfCheckRow } from './selfcheck.js';
 import { checkSuite, type SuiteVerdict } from './suitecheck.js';
 import { walkArea, type WalkResult } from './walk.js';
@@ -260,17 +259,24 @@ async function ensureWalk(o: ExploreRunOptions): Promise<WalkResult> {
 
 const acceptedLaws = (laws: Law[]): Law[] => laws.filter((l) => l.status === 'accepted');
 
+/** Модуль не установлен (необязательная зависимость `@sideform/browser-agent` или её зависимости). */
+const isMissingModule = (e: unknown): boolean => (e as { code?: string })?.code === 'ERR_MODULE_NOT_FOUND';
+
 /**
- * Модель агента для `explore.stories: agent`: внедрённая, иначе на провайдере области с общим бюджетом.
- * В режиме кассет (`GREENPROOF_MODEL_MODE=replay`) без внедрённой модели и без настроенного провайдера агента нет: истории пишет модель области.
+ * Запись агентом: модель и `recordGoal`. Модули агента (`@sideform/browser-agent`, `ai`) грузятся здесь динамически,
+ * только для `explore.stories: agent`: `run`, `check` и `explore --replay` их не загружают.
+ * Модель внедрённая, иначе на провайдере области с общим бюджетом. В режиме кассет (`GREENPROOF_MODEL_MODE=replay`)
+ * без внедрённой модели, без настроенного провайдера или без установленного агента записи нет: истории пишет модель области.
  */
-function agentModelFor(o: ExploreRunOptions, client: ModelClient): LanguageModel | undefined {
-  if (o.agentModel) return o.agentModel;
-  if (process.env.GREENPROOF_MODEL_MODE === 'replay') return undefined;
+async function agentFor(o: ExploreRunOptions, client: ModelClient): Promise<{ model: LanguageModel; record: typeof recordGoal } | undefined> {
+  if (!o.agentModel && process.env.GREENPROOF_MODEL_MODE === 'replay') return undefined;
   try {
-    return createAgentModel({ model: o.cfg.model, client, secrets: o.secrets });
+    const { recordGoal: record } = await import('./recorder.js');
+    if (o.agentModel) return { model: o.agentModel, record };
+    const { createAgentModel } = await import('./agent-model.js');
+    return { model: createAgentModel({ model: o.cfg.model, client, secrets: o.secrets }), record };
   } catch (e) {
-    if (e instanceof ModelConfigError) return undefined;
+    if (e instanceof ModelConfigError || isMissingModule(e)) return undefined;
     throw e;
   }
 }
@@ -583,7 +589,8 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       progress(`Предупреждение: повтор слабого ответа модели не удался (${firstLine(e)})`);
     };
     // истории пишет пошаговый агент (по целям модели области) или сама модель области шагами
-    const agentModel = o.cfg.stories === 'agent' ? agentModelFor(o, model) : undefined;
+    const agent = o.cfg.stories === 'agent' ? await agentFor(o, model) : undefined;
+    const agentModel = agent?.model;
     if (o.cfg.stories === 'agent' && !agentModel) {
       c.degraded.add('agent-unavailable');
       progress('Предупреждение: модель агента недоступна, истории пишет модель области');
@@ -601,7 +608,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
         }
         const id = `G${++goalNo}`;
         progress(`Цель ${id}: ${g.goal}`);
-        const r = await recordGoal(g.goal, {
+        const r = await agent!.record(g.goal, {
           baseUrl: o.baseUrl,
           entry: o.areaCfg.entry,
           ...(o.cfg.login ? { login: o.cfg.login } : {}),

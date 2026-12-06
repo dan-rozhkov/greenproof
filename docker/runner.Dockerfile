@@ -9,6 +9,8 @@ COPY apps/api/package.json apps/api/
 COPY apps/worker/package.json apps/worker/
 COPY fixtures/suite-node/package.json fixtures/suite-node/
 COPY fixtures/suite-playwright/package.json fixtures/suite-playwright/
+# собранный браузерный агент (необязательная зависимость explore, file: из package-lock)
+COPY vendor vendor
 RUN npm ci --ignore-scripts
 COPY packages/engine packages/engine
 COPY packages/explore packages/explore

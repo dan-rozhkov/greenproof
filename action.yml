@@ -80,6 +80,7 @@ runs:
         echo "bin-dir=${dest}/bin" >> "${GITHUB_OUTPUT}"
 
     # Пакет @greenproof/cli ещё не опубликован: собираем CLI из репозитория action.
+    # Браузерный агент explore ставится из vendor/ этого же репозитория (собранный архив, file: в package-lock).
     - name: Собрать greenproof CLI
       shell: bash
       env:
