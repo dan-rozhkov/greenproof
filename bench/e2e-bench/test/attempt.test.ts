@@ -282,6 +282,9 @@ describe('runRegress', () => {
     }
     // the model run keeps its credentials
     expect(f.calls[0]!.env?.GREENPROOF_LLM_API_KEY).toBe('k');
+    // the hunt turns on elapsed-time progress lines; the replay does not
+    expect(f.calls[0]!.env?.GREENPROOF_PROGRESS_TIMES).toBe('1');
+    for (const x of replays) expect(x.env?.GREENPROOF_PROGRESS_TIMES).toBeUndefined();
     // replay points at the new variant's url
     const buggyCfg = parse(replays[0]!.cfg) as { app: { base_url: string } };
     expect(buggyCfg.app.base_url).toBe('http://127.0.0.1:18081');

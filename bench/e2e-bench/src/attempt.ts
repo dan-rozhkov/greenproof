@@ -107,7 +107,8 @@ export async function runExplore(
   const spawn = opts.spawn ?? defaultSpawn;
   const cli = opts.cli ?? join(REPO_ROOT, 'apps/cli/bin/greenproof.js');
   const baseEnv = opts.env ?? process.env;
-  const env = opts.replay ? replayEnv(baseEnv) : baseEnv;
+  // Hunt runs print elapsed time on progress lines so explore.log shows where the time goes.
+  const env = opts.replay ? replayEnv(baseEnv) : { ...baseEnv, GREENPROOF_PROGRESS_TIMES: '1' };
   const timeoutMs = opts.timeoutMs ?? EXPLORE_TIMEOUT_MS;
   const grace = opts.killGraceMs ?? 10_000;
   const reportFile = join(dir, 'out', 'explore', AREA, 'oracle-report.json');
