@@ -448,6 +448,12 @@ export function createModelClient(opts: {
         }
       }
 
+      const logDir = process.env.GREENPROOF_MODEL_LOG;
+      if (logDir) {
+        // Debug log of every call (already redacted payload and the raw answer), one file per call.
+        await mkdir(logDir, { recursive: true });
+        await writeFile(join(logDir, `${Date.now()}-${req.purpose}.json`), JSON.stringify({ purpose: req.purpose, payload: JSON.parse(user), value }, null, 2) + '\n');
+      }
       const parsed = req.schema.safeParse(value);
       if (!parsed.success) {
         throw new ModelOutputError(`Невалидный ответ модели: ${parsed.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`);
