@@ -41,7 +41,10 @@ export async function defaultBaseRef(dir: string): Promise<string> {
   throw new UserError(NO_BASE);
 }
 
-/** Файлы, изменённые относительно базы: закоммиченные в ветке, незакоммиченные и новые неотслеживаемые. */
+/**
+ * Файлы, изменённые относительно базы: закоммиченные в ветке, незакоммиченные и новые неотслеживаемые.
+ * Пути `diff` — от корня репозитория, `ls-files --others` — от dir: смешение возможно, только если набор лежит не в корне репо.
+ */
 export async function changedTestFiles(dir: string, base: string): Promise<string[]> {
   const runs = await Promise.all([
     git(['diff', '--name-only', '-z', '--diff-filter=d', `${base}...HEAD`], dir),
@@ -84,9 +87,8 @@ export function localSummaryLines(r: Report): string[] {
   const retried = r.tests.filter((t) => t.reason === 'passed-on-retry').length;
   if (retried > 0) lines.push(`${retried} тестов упали в baseline и прошли при повторе — вероятно, холодный dev-сервер`);
   if (r.degraded.includes('loopback-third-party')) {
-    const hosts = new Set<string>();
-    for (const a of r.attempts) for (const q of a.evidence.requests) if (q.thirdParty) hosts.add(q.hostKey ?? q.host);
-    lines.push(`тесты ходят на ${[...hosts].sort().join(', ') || 'другие локальные адреса'}, но они не в app.origins — поломки туда не идут`);
+    const hosts = r.loopback_third_party_hosts ?? [];
+    lines.push(`тесты ходят на ${hosts.join(', ') || 'другие локальные адреса'}, но они не в app.origins — поломки туда не идут`);
   }
   const nothing = r.tests.filter((t) => t.verdict === 'catches_nothing').length;
   lines.push(nothing > 0 ? `Дальше: откройте отчёт: ${nothing} тестов ничего не ловят` : 'Дальше: greenproof explore');

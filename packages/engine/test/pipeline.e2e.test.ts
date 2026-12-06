@@ -175,6 +175,16 @@ describe('два порта (фронт и API на разных origin)', () =>
     expect(r.app_origins_seen).toEqual(expect.arrayContaining([`localhost:${new URL(demo.front).port}`, `localhost:${new URL(demo.api).port}`]));
   });
 
+  it('browser, origins: []: API-хост сторонний — попадает в loopback_third_party_hosts', { timeout: 600_000 }, async () => {
+    const cfg = await loadSplit();
+    cfg.app.origins = [];
+    cfg.corruptions = splitRules;
+    const r = await runSensitivity({ dir: fixtureDir('suite-split'), config: cfg, workDir: join(work, 'split-browser-noorigins') });
+    expect(r.degraded).toContain('loopback-third-party');
+    expect(r.loopback_third_party_hosts).toEqual([`localhost:${new URL(demo.api).port}`]);
+    expect(ReportSchema.safeParse(r).success).toBe(true);
+  });
+
   it('base_url, origins: []: подмена origin ломает страницу, вердикт не strong', { timeout: 600_000 }, async () => {
     const cfg = await loadSplit();
     cfg.proxy.mode = 'base_url';

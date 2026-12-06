@@ -232,6 +232,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     let primaryHost = '';
     try { primaryHost = hostKey(new URL(cfg.app.base_url)); } catch { /* base_url проверен загрузчиком конфига */ }
     const originsSeen = new Set<string>();
+    const loopbackThirdParty = new Set<string>();
     const tokenOf = (e: RequestLogEntry, path: string) =>
       e.hostKey !== undefined && e.hostKey !== primaryHost ? `${e.method.toUpperCase()} ${e.hostKey} ${path}` : `${e.method.toUpperCase()} ${path}`;
     for (const t of green) {
@@ -279,7 +280,12 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
       traceLogs.push(...own);
       for (const e of own) if (e.hostKey !== undefined) originsSeen.add(e.hostKey);
       // loopback-хост вне приложения: вероятно, забыли app.origins
-      if (o.log.some((e) => e.thirdParty && isLoopbackHost((e.hostKey ?? e.host).replace(/:\d+$/, '')))) degraded.add('loopback-third-party');
+      for (const e of o.log) {
+        if (e.thirdParty && isLoopbackHost((e.hostKey ?? e.host).replace(/:\d+$/, ''))) {
+          degraded.add('loopback-third-party');
+          loopbackThirdParty.add(e.hostKey ?? e.host);
+        }
+      }
       rawVisited.set(t.id, [...new Set(own.map((e) => tokenOf(e, e.path)))]);
       t.visited = [...new Set(own.map((e) => tokenOf(e, normalizeUrlPath(e.path))))].sort(cmp);
       if (t.visited.length === 0) {
@@ -292,6 +298,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     const catalog: CorruptionRule[] =
       cfg.corruptions ?? deriveCatalog(traceLogs, { maxPerArea: cfg.budget.max_corruptions_per_area, primaryHost });
     if (originsSeen.size > 0) rep.app_origins_seen = [...originsSeen].sort(cmp);
+    if (loopbackThirdParty.size > 0) rep.loopback_third_party_hosts = [...loopbackThirdParty].sort(cmp);
     rules = catalog;
     const eligible = baseTests.filter((t) => t.baseline === 'passed' && t.verdict === undefined);
     const pairs = targetPairs(catalog, eligible, cfg.budget.max_tests_per_corruption, rawVisited, primaryHost);

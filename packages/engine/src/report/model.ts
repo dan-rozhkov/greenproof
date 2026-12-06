@@ -72,6 +72,8 @@ export const ReportSchema = z.object({
   degraded: z.array(z.enum(['no-junit', 'no-single', 'workers-clamped', 'stand-suspect', 'loopback-third-party'])),
   /** Отсортированные `hostname:port` хостов приложения из журнала трассировки. */
   app_origins_seen: z.array(z.string()).optional(),
+  /** Отсортированные `hostname:port` сторонних loopback-хостов (вероятно, забыли app.origins); есть вместе с degraded `loopback-third-party`. */
+  loopback_third_party_hosts: z.array(z.string()).optional(),
   /** base_url — loopback: локальный прогон. */
   local: z.boolean().optional(),
   partial: z.boolean(),

@@ -80,8 +80,7 @@ describe('localSummaryLines', () => {
     ]);
   });
   it('сторонний loopback и catches_nothing', () => {
-    const req = (hostKey: string, thirdParty: boolean) => ({ method: 'GET', host: hostKey, hostKey, path: '/', status: 200, thirdParty });
-    const lines = localSummaryLines(rep({ degraded: ['loopback-third-party'], attempts: [{ evidence: { requests: [req('localhost:9999', true), req('localhost:3000', false)] } }], tests: [T('catches_nothing'), T('catches_nothing'), T('strong')] }));
+    const lines = localSummaryLines(rep({ degraded: ['loopback-third-party'], loopback_third_party_hosts: ['localhost:9999'], tests: [T('catches_nothing'), T('catches_nothing'), T('strong')] }));
     expect(lines).toContain('тесты ходят на localhost:9999, но они не в app.origins — поломки туда не идут');
     expect(lines.at(-1)).toBe('Дальше: откройте отчёт: 2 тестов ничего не ловят');
   });
