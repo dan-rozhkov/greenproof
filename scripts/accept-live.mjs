@@ -139,7 +139,15 @@ try {
 
   // критерий готовности: все три бага в трёх прогонах подряд
   const results = [];
-  for (let n = 1; n <= 3; n++) results.push(await cartRun(n, env));
+  for (let n = 1; n <= 3; n++) {
+    // сбой одного прогона не отменяет остальные: для сравнения моделей нужны все три
+    try {
+      results.push(await cartRun(n, env));
+    } catch (e) {
+      console.error(`\n--- корзина, прогон ${n} ---\nсбой: ${String(e.message).split(apiKey).join('***')}`);
+      results.push(false);
+    }
+  }
   console.log(`\nкорзина: все 3 бага найдены в ${results.filter(Boolean).length} из 3 прогонов`);
   if (!results.every(Boolean)) throw new Error('корзина: не все баги найдены в каждом прогоне');
   code = 0;
