@@ -84,6 +84,23 @@ describe('relation helpers', () => {
     expect(probeStories(l, [{ story: story(r), recorded: r }], opts())).toHaveLength(MAX_PROBES_PER_LAW);
   });
 
+  it('probeStories: сквозной счётчик суффикса', () => {
+    const other: Step = { kind: 'fill', role: 'textbox', name: 'x', value: 'abc' };
+    const r = { steps: [other, fill('3.40'), save], observations: [obs(), obs(), obs(post(201))] };
+    let c = 0;
+    const o = opts({ reset: false, nextSeq: () => ++c });
+    const val = (st: Story) => (st.steps[0] as { value: string }).value;
+    const a = probeStories(law([{ values: ['1', '2'] }]), [{ story: story(r), recorded: r }], o);
+    const b = probeStories(law([{ values: ['3'] }]), [{ story: story(r), recorded: r }], o);
+    expect([...a, ...b].map(val)).toEqual(['abc p1', 'abc p2', 'abc p3']);
+  });
+
+  it('inputCorruptions: значения других same-групп', () => {
+    const r = rec();
+    const res = inputCorruptions(law([{ same: ['3.40', '3:24'] }, { same: ['1.15', '1:09'] }]), r);
+    expect((res[0]![1] as { value: string }).value).toBe('1.15');
+  });
+
   it('inputCorruptions: значение другой группы', () => {
     const r = rec();
     const a = inputCorruptions(law([{ same: ['3.40', '3:24'] }, { values: ['1.15'] }]), r);

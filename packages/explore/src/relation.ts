@@ -64,10 +64,12 @@ function selectOptions(aria: string): Set<string> {
 export function probeStories(
   law: Law,
   sources: { story: Story; recorded: Rec }[],
-  o: { reset: boolean; nextId: () => string; max: number },
+  o: { reset: boolean; nextId: () => string; max: number; nextSeq?: () => number },
 ): Story[] {
   const out: Story[] = [];
   const limit = Math.min(o.max, MAX_PROBES_PER_LAW);
+  let local = 0;
+  const nextSeq = o.nextSeq ?? (() => ++local);
   for (const { story, recorded } of sources) {
     const found = inputFills(law, recorded);
     if (!found) continue;
@@ -84,10 +86,11 @@ export function probeStories(
     }
     for (const value of values) {
       if (out.length >= limit) return out;
-      const n = out.length + 1;
+      const n = nextSeq();
       const fillSet = new Set(found.fills);
       let steps = withValue(story.steps, found.fills, value);
       if (!o.reset) {
+        // The suffix intentionally applies to fills after the save too: they create records as well.
         steps = steps.map((s, i) =>
           s.kind === 'fill' && !fillSet.has(i) && !(law.input && locatorKey(s) === key(law.input.locator)) && /\p{L}/u.test(s.value)
             ? { ...s, value: `${s.value} p${n}` }
@@ -105,10 +108,10 @@ export function inputCorruptions(law: Law, rec: Rec): Step[][] {
   const found = inputFills(law, rec);
   if (!found) return [];
   const original = (rec.steps[found.fills[0]!] as InputStep).value;
-  const ownGroup = (law.probes ?? []).filter((p) => p.same?.includes(original));
   const foreign = (law.probes ?? [])
-    .flatMap((p) => p.values ?? [])
-    .filter((v) => v !== original && !ownGroup.some((p) => p.same?.includes(v)));
+    .filter((p) => !p.same?.includes(original))
+    .flatMap((p) => [...(p.same ?? []), ...(p.values ?? [])])
+    .filter((v) => v !== original);
   const values = [...new Set(foreign)].slice(0, 2);
   const shifted = original.replace(/\d+/, (d) => String(Number(d) + 1));
   if (shifted !== original && !values.includes(shifted)) values.push(shifted);
