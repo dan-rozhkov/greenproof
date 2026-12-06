@@ -25,6 +25,7 @@ describe('explore на демо-корзине (кассета)', () => {
     first = await runExplore(opts(e, { model: cassetteModel(e, 'oracle-cart') }));
     expect(first.partial).toBe(false);
     expect(first.findings.filter((f) => f.repeat === 'doubtful')).toEqual([]);
+    console.log('PROBE_REPORT ' + JSON.stringify({ blind: first.blindLaws, stories: first.stories, findings: first.findings.map((x) => ({ law: x.law, story: x.story, step: x.step, repeat: x.repeat, expected: x.expected, actual: x.actual })), degraded: first.degraded }));
     const f = byLaw(first);
     expect(Object.keys(f).sort()).toEqual(['L1', 'L2', 'L3']);
     expect(first.findings).toHaveLength(3);
