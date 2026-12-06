@@ -22,12 +22,8 @@ export const TRUNCATED_MARK = '…[обрезано]';
 export const SKIPPED_TYPES = new Set(['image', 'font', 'stylesheet', 'script', 'media']);
 /** Потоки, которые не заканчиваются: тишину сети не ждут. */
 const STREAM_TYPES = new Set(['eventsource', 'websocket']);
-/**
- * Запросы, которые ждём до таймаута (кроме потока событий с ответом `text/event-stream`): данные и загрузка
- * страницы. Документ после «Назад» под нагрузкой грузится дольше 5 с, и без ожидания наблюдение снимается
- * до того, как страница отрисовала своё состояние (CI: пропадал баг 3 демо-корзины).
- */
-const DATA_TYPES = new Set(['fetch', 'xhr', 'document']);
+/** Запросы данных: их ждём до таймаута, кроме потока событий (ответ `text/event-stream`). */
+const DATA_TYPES = new Set(['fetch', 'xhr']);
 /** Прочий запрос (скрипт shared worker, документ) в полёте дольше этого тишину сети не держит. */
 export const LONG_REQUEST_MS = 5000;
 
