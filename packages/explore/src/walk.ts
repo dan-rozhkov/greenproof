@@ -37,9 +37,6 @@ export class LoginError extends Error {
 }
 
 const MAX_LINKS = 5;
-/** Предел ожидания networkidle: при SSE или long poll тишины сети не бывает, ждать её весь таймаут шага незачем. */
-const NETWORK_IDLE_MS = 10_000;
-
 const LOGOUT_RE = /logout|sign.?out|выход|выйти|[?&]_method=delete\b/i;
 
 /** Только `secret:<имя>` берётся из секретов, остальное — литерал. */
@@ -86,7 +83,7 @@ export async function doLogin(page: Page, o: Pick<WalkOptions, 'login' | 'timeou
   const button = (await submit.count()) > 0 ? submit.first() : scope.locator('button').first();
   await button.click({ timeout: o.timeoutMs });
   await page.waitForURL((u) => u.pathname !== formPath, { timeout: o.timeoutMs });
-  await page.waitForLoadState('networkidle', { timeout: Math.min(o.timeoutMs, NETWORK_IDLE_MS) }).catch(() => undefined);
+  await page.waitForLoadState('networkidle', { timeout: o.timeoutMs }).catch(() => undefined);
 }
 
 /** Страница входа: при `login.form` — путь формы; иначе форма с паролем и кнопкой отправки (и путь не тот, что запрошен, либо есть поле логина). */
@@ -111,7 +108,7 @@ async function isLoginPage(page: Page, o: WalkOptions, origin: string, expectedP
 }
 
 async function snapshot(page: Page, o: WalkOptions): Promise<WalkPage> {
-  await page.waitForLoadState('networkidle', { timeout: Math.min(o.timeoutMs, NETWORK_IDLE_MS) }).catch(() => undefined);
+  await page.waitForLoadState('networkidle', { timeout: o.timeoutMs }).catch(() => undefined);
   return { path: new URL(page.url()).pathname, aria: await page.locator('body').ariaSnapshot({ timeout: o.timeoutMs }) };
 }
 
