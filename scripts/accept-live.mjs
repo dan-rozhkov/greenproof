@@ -65,8 +65,11 @@ function classify(finding, steps) {
   const out = [];
   // баг 1: итог на экране на скидку больше ожидаемого после удаления
   if (removed && screens('Итог').some((x) => { const e = toNum(x.expected); const a = toNum(x.actual); return e !== null && a !== null && a - e === DISCOUNT; })) out.push(1);
-  // баг 2: в сети позиций больше ожидаемого на 1 и более после двойного добавления без удаления
-  if (doubleAdd && !removed && facts.some((x) => { const e = toNum(x.expected); const a = toNum(x.actual); return x.kind === 'net' && String(x.json).startsWith('$.items') && e !== null && a !== null && a - e >= 1; })) out.push(2);
+  // баг 2: позиций больше ожидаемого на 1 и более после двойного добавления без удаления — в сети ($.items)
+  // или на экране («Позиций», если не было «назад»: там расходится баг 3)
+  const backAny = prefix.some((s) => s.kind === 'back');
+  const more = (x) => { const e = toNum(x.expected); const a = toNum(x.actual); return e !== null && a !== null && a - e >= 1; };
+  if (doubleAdd && !removed && facts.some((x) => (x.kind === 'net' && String(x.json).startsWith('$.items') && more(x)) || (!backAny && x.kind === 'screen' && x.name === 'Позиций' && more(x)))) out.push(2);
   // баг 3: счётчик на экране разошёлся после «назад», которое было после добавления или удаления
   if (backAfterAction && screens('Позиций').some((x) => String(x.actual).trim() !== String(x.expected).trim())) out.push(3);
   return out;
