@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { GreenproofConfig } from '@greenproof/engine';
-import { newScreens, proposeStories, writeOracle } from './agent.js';
+import { newScreens, proposeStories, writeOracle, type Screen } from './agent.js';
+import { baselineStories } from './baseline.js';
 import { AREA_NAME_RE, type ExploreConfig } from './config.js';
 import { collectContext, type AreaContext } from './context.js';
 import {
@@ -492,6 +493,20 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       return out;
     };
 
+    /**
+     * Базовые истории без модели: после историй модели того же раунда, не больше max(4, 25% лимита) и не больше остатка бюджета.
+     * Без `reset` не играются: они нажимают все кнопки подряд и меняют стенд, после чего повтор находок (в том числе обхода) уже не воспроизводится.
+     */
+    const adoptBaseline = (screens: Screen[] | undefined, room: number): Story[] => {
+      const cap = Math.min(room, Math.max(4, Math.floor(limit * 0.25)));
+      if (cap <= 0 || sighted.size === 0 || !o.cfg.reset) return [];
+      const lawIds = [...sighted].sort(cmp);
+      const drafts = baselineStories(walk, o.areaCfg.entry, screens, o.cfg.forbid, cap).map((d) => ({ id: '', laws: lawIds, ...d }));
+      const adopted = adopt(drafts);
+      if (adopted.length > 0) progress(`Базовые истории: ${adopted.length}`);
+      return adopted;
+    };
+
     // 6. проигрывание и сверка
     const played: { story: Story; res: Played }[] = [];
     const notExecuted: OracleReport['stories']['notExecuted'] = [];
@@ -533,11 +548,16 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       progress(`Самопроверка после обновления оракула: зрячих ${rows.filter((r) => r.sighted).length} из ${laws.length}`);
     };
 
+    /** Сбой повтора слабого ответа не фатален: остаются истории первого ответа; исчерпанный бюджет модели помечается. */
+    const retryFailed = (e: unknown): void => {
+      if (e instanceof ModelBudgetError) c.degraded.add('model-budget');
+      progress(`Предупреждение: повтор слабого ответа модели не удался (${firstLine(e)})`);
+    };
     let proposed: Story[] = [];
     if (sighted.size > 0) {
       try {
         progress('Истории: модель предлагает');
-        proposed = await proposeStories(sightedLaws, source, walk, model, o.area, limit + 1);
+        proposed = await proposeStories(sightedLaws, source, walk, model, o.area, limit + 1, { signal: c.signal, onRetryError: retryFailed });
       } catch (e) {
         if (!(e instanceof ModelBudgetError)) throw e;
         c.partial = true;
@@ -550,6 +570,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       proposed = proposed.slice(0, limit);
     }
     const round1 = adopt(proposed);
+    round1.push(...adoptBaseline(undefined, limit - stories.length));
     let budgetOk = await playAll(round1);
 
     // 6б. второй раунд: экраны, которые появились только после действий (их нет в снимках обхода).
@@ -614,7 +635,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
             let proposed2: Story[] = [];
             try {
               progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
-              proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2 });
+              proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2, signal: c.signal, onRetryError: retryFailed });
             } catch (e) {
               if (c.signal?.aborted || isFatalModelError(e)) throw e;
               if (e instanceof ModelBudgetError) {
@@ -628,7 +649,9 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
               c.degraded.add('stories-budget');
               proposed2 = proposed2.slice(0, remaining);
             }
-            budgetOk = await playAll(adopt(proposed2));
+            const round2 = adopt(proposed2);
+            round2.push(...adoptBaseline(screens, remaining - round2.length));
+            budgetOk = await playAll(round2);
           }
         }
       }

@@ -65,11 +65,14 @@ function classify(finding, steps) {
   const out = [];
   // баг 1: итог на экране на скидку больше ожидаемого после удаления
   if (removed && screens('Итог').some((x) => { const e = toNum(x.expected); const a = toNum(x.actual); return e !== null && a !== null && a - e === DISCOUNT; })) out.push(1);
-  // баг 2: позиций больше ожидаемого на 1 и более после двойного добавления без удаления — в сети ($.items)
-  // или на экране («Позиций», если не было «назад»: там расходится баг 3)
+  // баг 2: двойное добавление в окне гонки и его следствия: любое числовое значение больше ожидаемого —
+  // в сети ($.items, $.count, $.total) или на экране («Позиций», «Итог»; «Позиций» не считается, если было «назад»: там баг 3).
+  // «Удалить …» в префиксе допустимо: после него корзина не пуста (остался дубль), итог больше.
   const backAny = prefix.some((s) => s.kind === 'back');
-  const more = (x) => { const e = toNum(x.expected); const a = toNum(x.actual); return e !== null && a !== null && a - e >= 1; };
-  if (doubleAdd && !removed && facts.some((x) => (x.kind === 'net' && String(x.json).startsWith('$.items') && more(x)) || (!backAny && x.kind === 'screen' && x.name === 'Позиций' && more(x)))) out.push(2);
+  const more = (x) => { const e = toNum(x.expected); const a = toNum(x.actual); return e !== null && a !== null && a > e; };
+  const netKey = (x) => x.kind === 'net' && /^\$\.(items|count|total)/.test(String(x.json));
+  const screenKey = (x) => x.kind === 'screen' && (x.name === 'Итог' || (x.name === 'Позиций' && !backAny));
+  if (doubleAdd && facts.some((x) => (netKey(x) || screenKey(x)) && more(x))) out.push(2);
   // баг 3: счётчик на экране разошёлся после «назад», которое было после добавления или удаления
   if (backAfterAction && screens('Позиций').some((x) => String(x.actual).trim() !== String(x.expected).trim())) out.push(3);
   return out;

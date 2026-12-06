@@ -32,7 +32,8 @@ describe('explore: слепые законы, обход, бюджеты', () =>
       delete raw.reset;
     });
     const purposes: string[] = [];
-    const r = await runExplore(opts(e, { laws: laws(['L3']), model: cassetteModel(e, 'oracle-cart-walkbug', { spy: (req) => purposes.push((req as { purpose: string }).purpose) }) }));
+    const lines: string[] = [];
+    const r = await runExplore(opts(e, { laws: laws(['L3']), onProgress: (l) => lines.push(l), model: cassetteModel(e, 'oracle-cart-walkbug', { spy: (req) => purposes.push((req as { purpose: string }).purpose) }) }));
     expect(purposes.filter((p) => p.startsWith('oracle-'))).toEqual(['oracle-cart-1']);
     const cassette = JSON.parse(await readFile(join(cassettes, 'oracle-cart-walkbug/oracle-cart-1.json'), 'utf8')) as { value: { source: string } };
     const written = await readFile(oraclePath(dir, 'cart'), 'utf8');
@@ -42,6 +43,8 @@ describe('explore: слепые законы, обход, бюджеты', () =>
     const f = r.findings.filter((x) => x.repeat === 'confirmed');
     expect(f).toHaveLength(1);
     expect(f[0]).toMatchObject({ law: 'L3', story: 'walk', step: 0 });
+    // без reset базовые истории не играются: они меняли бы стенд и ломали повтор находки обхода
+    expect(lines.some((l) => l.startsWith('Базовые истории:'))).toBe(false);
   });
 
   it('model_tokens 1: отчёт создан, partial; секрет формы входа не доходит до модели', { timeout: 900_000 }, async () => {
@@ -57,7 +60,7 @@ describe('explore: слепые законы, обход, бюджеты', () =>
     const r = await runExplore(opts(e, { model, secrets: ['pw-secret-777'] }));
     expect(r.partial).toBe(true);
     expect(r.degraded).toContain('model-budget');
-    expect(r.stories.total).toBe(0);
+    expect(r.stories.total).toBe(8); // модель недоступна, но базовые истории (без модели) сыграны: две кнопки × 4 приёма
     expect(calls.length).toBeGreaterThan(0);
     expect(calls.join('\n')).not.toContain('pw-secret-777');
     expect(JSON.stringify(r)).not.toContain('pw-secret-777');

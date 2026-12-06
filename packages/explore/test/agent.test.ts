@@ -218,3 +218,49 @@ describe('proposeStories, раунд 2', () => {
     expect(r1.spy.mock.calls[0]![0].user).not.toContain('"screens"');
   });
 });
+
+describe('proposeStories: повтор слабого ответа', () => {
+  const goto = { kind: 'goto', path: '/cart' };
+  const act = (n: string) => ({ laws: ['L1'], steps: [goto, { kind: 'click', role: 'button', name: n }] });
+  const trivial = { laws: ['L1'], steps: [goto] };
+
+  it('одна тривиальная история: второй запрос stories-cart-1-retry с previous, результаты объединены без дублей', async () => {
+    const { spy, model: m } = client([{ stories: [trivial] }, { stories: [trivial, act('A'), act('B'), act('C')] }]);
+    const s = await proposeStories(laws, honest, walk, m, 'cart', 10);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy.mock.calls[1]![0].purpose).toBe('stories-cart-1-retry');
+    const payload = JSON.parse(spy.mock.calls[1]![0].user);
+    expect(payload.previous.stories).toEqual([trivial]);
+    expect(payload.previous.problem).toMatch(/не меньше 3 историй с click\/fill/);
+    expect(s.map((x) => x.id)).toEqual(['S1', 'S2', 'S3', 'S4']);
+    expect(s).toHaveLength(4);
+  });
+
+  it('достаточно историй с действиями: повтора нет; раунд 2 даёт purpose …-2-retry', async () => {
+    const ok3 = client([{ stories: [act('A'), act('B'), act('C')] }]);
+    await proposeStories(laws, honest, walk, ok3.model, 'cart', 10);
+    expect(ok3.spy).toHaveBeenCalledTimes(1);
+    const r2 = client([{ stories: [trivial] }]);
+    await proposeStories(laws, honest, walk, r2.model, 'cart', 10, { round: 2 });
+    expect(r2.spy.mock.calls[1]![0].purpose).toBe('stories-cart-2-retry');
+  });
+
+  it('ошибка повтора нефатальна: остаётся первый ответ, причина в onRetryError', async () => {
+    let n = 0;
+    const spy = vi.fn<Transport>(() => (n++ === 0 ? ok({ stories: [trivial] }) : Promise.resolve({ value: null, inputTokens: 1, outputTokens: 1, stop: 'max_tokens' as const })));
+    const m = createModelClient({ model, budgetUsd: 5, secrets: [], transport: spy });
+    const errs: unknown[] = [];
+    const s = await proposeStories(laws, honest, walk, m, 'cart', 10, { onRetryError: (e) => errs.push(e) });
+    expect(s).toHaveLength(1);
+    expect(errs).toHaveLength(1);
+  });
+
+  it('отмена на повторе выходит наружу', async () => {
+    let n = 0;
+    const spy = vi.fn<Transport>(() => (n++ === 0 ? ok({ stories: [trivial] }) : Promise.reject(new Error('aborted'))));
+    const m = createModelClient({ model, budgetUsd: 5, secrets: [], transport: spy });
+    const ac = new AbortController();
+    ac.abort();
+    await expect(proposeStories(laws, honest, walk, m, 'cart', 10, { signal: ac.signal })).rejects.toThrow();
+  });
+});

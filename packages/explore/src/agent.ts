@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { AreaContext } from './context.js';
 import type { Law } from './laws.js';
-import { ModelOutputError, type ModelClient } from './model.js';
+import { ModelAuthError, ModelConfigError, ModelOutputError, type ModelClient } from './model.js';
 import { TRUNCATED_MARK, truncateAria, type Observation, type Step } from './observe.js';
 import { checkStory, compileOracle } from './oracle.js';
 import type { Story } from './player.js';
@@ -193,7 +193,17 @@ export function newScreens(
   return out;
 }
 
-/** Просит у модели истории (шаг 5); невалидные и пустые отбрасываются, id `S1…` по порядку. Раунд 2 получает ещё `screens`. */
+/** Меньше стольких историй с действием (click/fill) — ответ слабый: модель просят повторить один раз. */
+export const MIN_ACTION_STORIES = 3;
+const WEAK_PROBLEM = `мало историй с действиями: нужно не меньше ${MIN_ACTION_STORIES} историй с click/fill`;
+
+const hasAction = (s: Story): boolean => s.steps.some((x) => x.kind === 'click' || x.kind === 'fill');
+
+/**
+ * Просит у модели истории (шаг 5); невалидные и пустые отбрасываются, id `S1…` по порядку. Раунд 2 получает ещё `screens`.
+ * Если историй с действиями меньше MIN_ACTION_STORIES, один раз повторяет запрос с `previous` и объединяет ответы (дубли по шагам отброшены).
+ * Сбой повтора не фатален: остаётся первый ответ, причина уходит в `onRetryError`; отмена и ошибка ключа выходят наружу.
+ */
 export async function proposeStories(
   laws: Law[],
   oracleSource: string,
@@ -201,24 +211,43 @@ export async function proposeStories(
   model: ModelClient,
   area: string,
   limit: number,
-  opts: { screens?: Screen[]; round?: 1 | 2 } = {},
+  opts: { screens?: Screen[]; round?: 1 | 2; signal?: AbortSignal; onRetryError?: (e: unknown) => void } = {},
 ): Promise<Story[]> {
   const accepted = laws.filter((l) => l.status === 'accepted');
   const known = new Set(accepted.map((l) => l.id));
-  const res = await model.generate({
-    purpose: `stories-${area}-${opts.round ?? 1}`,
-    system: STORIES_SYSTEM_PROMPT,
-    payload: { area, laws: accepted.map(lawView), oracle: oracleSource, walk, ...(opts.screens ? { screens: opts.screens } : {}), limit },
-    schema: storiesSchema,
-    maxTokens: AGENT_MAX_TOKENS,
-  });
-  const out: Story[] = [];
-  for (const raw of res.stories) {
-    if (out.length >= limit) break;
-    if (raw.steps.length === 0 || raw.laws.length === 0 || !raw.laws.every((l) => known.has(l))) continue;
-    const steps = raw.steps.map(toStep);
-    if (steps.some((s) => s === null)) continue;
-    out.push({ id: `S${out.length + 1}`, laws: [...new Set(raw.laws)], steps: steps as Step[] });
+  const round = opts.round ?? 1;
+  const base = { area, laws: accepted.map(lawView), oracle: oracleSource, walk, ...(opts.screens ? { screens: opts.screens } : {}), limit };
+  const parse = (res: z.infer<typeof storiesSchema>): Omit<Story, 'id'>[] => {
+    const out: Omit<Story, 'id'>[] = [];
+    for (const raw of res.stories) {
+      if (raw.steps.length === 0 || raw.laws.length === 0 || !raw.laws.every((l) => known.has(l))) continue;
+      const steps = raw.steps.map(toStep);
+      if (steps.some((s) => s === null)) continue;
+      out.push({ laws: [...new Set(raw.laws)], steps: steps as Step[] });
+    }
+    return out;
+  };
+  const number = (list: Omit<Story, 'id'>[]): Story[] => list.slice(0, limit).map((s, i) => ({ id: `S${i + 1}`, ...s }));
+
+  const first = await model.generate({ purpose: `stories-${area}-${round}`, system: STORIES_SYSTEM_PROMPT, payload: base, schema: storiesSchema, maxTokens: AGENT_MAX_TOKENS });
+  const got = parse(first);
+  const firstOut = number(got);
+  if (firstOut.filter(hasAction).length >= MIN_ACTION_STORIES) return firstOut;
+
+  try {
+    const retry = await model.generate({
+      purpose: `stories-${area}-${round}-retry`,
+      system: STORIES_SYSTEM_PROMPT,
+      payload: { ...base, previous: { stories: first.stories, problem: WEAK_PROBLEM } },
+      schema: storiesSchema,
+      maxTokens: AGENT_MAX_TOKENS,
+    });
+    const merged = [...got];
+    for (const s of parse(retry)) if (!merged.some((x) => JSON.stringify(x.steps) === JSON.stringify(s.steps))) merged.push(s);
+    return number(merged);
+  } catch (e) {
+    if (opts.signal?.aborted || (e instanceof ModelAuthError && !(e instanceof ModelConfigError))) throw e;
+    opts.onRetryError?.(e);
+    return firstOut;
   }
-  return out;
 }

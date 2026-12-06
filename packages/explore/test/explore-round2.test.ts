@@ -99,7 +99,7 @@ describe('explore: обновление оракула перед вторым �
     expect(r.partial).toBe(false);
     expect(r.oracle).toMatchObject({ built: true, refreshed: false });
     expect(purposes).not.toContain('stories-cart-2');
-    expect(r.stories.total).toBe(4);
+    expect(r.stories.total).toBe(12); // 4 истории кассеты + 8 базовых (две кнопки × 4 приёма)
     expect(Object.keys(byLaw(r)).sort()).toEqual(['L1', 'L2', 'L3']);
     const warn = lines.find((l) => l.includes('оракул не обновлён'));
     expect(warn).toContain('Ответ модели обрезан');
@@ -190,16 +190,22 @@ describe('explore: второй раунд историй', () => {
     const e = await env(dir, app);
     const reqs: { purpose: string; payload?: unknown }[] = [];
     const r = await runExplore(opts(e, { model: cassetteModel(e, 'oracle-cart', { spy: (req) => reqs.push(req as { purpose: string; payload?: unknown }) }) }));
-    expect(reqs.filter((q) => q.purpose.startsWith('stories-')).map((q) => q.purpose)).toEqual(['stories-cart-1', 'stories-cart-2']);
+    expect(reqs.filter((q) => q.purpose.startsWith('stories-')).map((q) => q.purpose)).toEqual(['stories-cart-1', 'stories-cart-2', 'stories-cart-2-retry']); // в раунде 2 одна история с действием: слабый ответ, повтор (кассеты нет — сбой нефатален)
     const r2 = reqs.find((q) => q.purpose === 'stories-cart-2')!;
     const payload = JSON.stringify(r2.payload);
     expect(payload).toContain('"screens"');
     expect(payload).toContain('Удалить Яблоко');
     const stories = await loadStories(dir, 'cart');
-    expect(stories.map((x) => x.id)).toEqual(['S1', 'S2', 'S3', 'S4', 'S5']);
-    expect(stories[4]!.steps.at(-1)).toEqual({ kind: 'click', role: 'button', name: 'Удалить Яблоко' });
-    expect(r.stories.total).toBe(5);
-    expect(r.stories.played).toBe(5);
+    // id продолжаются без пропусков: 4 истории кассеты раунда 1, базовые раунда 1, история кассеты раунда 2, базовые раунда 2
+    expect(stories.map((x) => x.id)).toEqual(stories.map((_, i) => `S${i + 1}`));
+    expect(stories.slice(0, 4).every((x) => x.steps.length > 0)).toBe(true);
+    // история кассеты раунда 2 целиком (S2 кассеты раунда 1 тоже кончается «Удалить Яблоко»)
+    const round2Steps = [{ kind: 'goto', path: '/cart' }, { kind: 'click', role: 'button', name: 'Добавить яблоко' }, { kind: 'click', role: 'button', name: 'Удалить Яблоко' }];
+    const viaModel2 = stories.find((x) => JSON.stringify(x.steps) === JSON.stringify(round2Steps));
+    expect(viaModel2).toBeDefined();
+    expect(viaModel2!.id).toBe('S13'); // раньше была S5: теперь между ними 8 базовых историй раунда 1
+    expect(r.stories.total).toBe(stories.length);
+    expect(r.stories.played).toBe(stories.length);
   });
 
   it('второй раунд упал (ModelOutputError): находки первого раунда есть, degraded stories-round2, не partial', { timeout: 900_000 }, async () => {
@@ -216,7 +222,7 @@ describe('explore: второй раунд историй', () => {
     expect(r.degraded).toContain('stories-round2');
     expect(r.degraded).not.toContain('model-budget');
     expect(r.partial).toBe(false);
-    expect(r.stories.total).toBe(4);
+    expect(r.stories.total).toBe(30); // 4 истории кассеты + базовые: 8 в раунде 1 и 18 в раунде 2 (потолок max(4, 25% от 120) = 30 на раунд, остаток бюджета)
     expect(r.findings.length).toBeGreaterThan(0);
     const warn = lines.find((l) => l.includes('второй раунд историй пропущен'));
     expect(warn).toContain('Ответ модели обрезан');
@@ -252,7 +258,7 @@ describe('explore: второй раунд историй', () => {
     expect(purposes.filter((p) => p.startsWith('stories-'))).toEqual(['stories-cart-1']);
   });
 
-  it('второй раунд не запускается, если новых экранов нет (история только goto)', { timeout: 900_000 }, async () => {
+  it('история модели только goto: базовые истории дают экраны, поэтому раунд 2 всё же идёт (оба ответа слабые, оба раза повтор)', { timeout: 900_000 }, async () => {
     const dir = await suiteCopy();
     const app = await start([]);
     const e = await env(dir, app);
@@ -276,6 +282,28 @@ describe('explore: второй раунд историй', () => {
       get warnings() { return real.warnings; },
     };
     await runExplore(opts(e, { model }));
-    expect(purposes.filter((p) => p.startsWith('stories-'))).toEqual(['stories-cart-1']);
+    expect(purposes.filter((p) => p.startsWith('stories-'))).toEqual(['stories-cart-1', 'stories-cart-1-retry', 'stories-cart-2', 'stories-cart-2-retry']);
+  });
+});
+
+describe('explore: базовые истории без модели', () => {
+  it('после историй модели проигрываются базовые: прогресс «Базовые истории: N», id продолжают корпус, законы — все зрячие', { timeout: 900_000 }, async () => {
+    const dir = await suiteCopy();
+    const app = await start([]);
+    const e = await env(dir, app);
+    const lines: string[] = [];
+    const r = await runExplore(opts(e, { model: cassetteModel(e, 'oracle-cart'), onProgress: (l) => lines.push(l) }));
+    const line = lines.find((l) => /^Базовые истории: \d+$/.test(l));
+    expect(line).toBeDefined();
+    const n = Number(/\d+/.exec(line!)![0]);
+    expect(n).toBeGreaterThan(0);
+    const stories = await loadStories(dir, 'cart');
+    const ids = stories.map((s) => Number(s.id.slice(1)));
+    expect(new Set(ids).size).toBe(ids.length);
+    // базовая история: двойное нажатие одной кнопки и пауза 300 в конце
+    const dbl = stories.find((s) => s.steps.length === 4 && s.steps[1]!.kind === 'click' && JSON.stringify(s.steps[1]) === JSON.stringify(s.steps[2]) && s.steps[3]!.kind === 'wait');
+    expect(dbl).toBeDefined();
+    expect(dbl!.laws).toEqual(['L1', 'L2', 'L3']);
+    expect(r.stories.total).toBeGreaterThanOrEqual(5);
   });
 });

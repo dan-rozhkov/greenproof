@@ -46,13 +46,13 @@ const caDir = (): Promise<string> => (sharedCaDir ??= mkdtemp(join(tmpdir(), 'gr
 
 const oneLine = (e: unknown): string => String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 200);
 
-function nameForbidden(rules: ForbidRule[], role: string, names: string[]): boolean {
+export function nameForbidden(rules: ForbidRule[], role: string, names: string[]): boolean {
   if (names.some((n) => BUILTIN_FORBID_NAMES.some((re) => re.test(n)))) return true;
   if (role === 'link' && names.some((n) => LOGOUT_RE.test(n))) return true;
   return rules.some((r) => 'name' in r && r.role === role && names.some((n) => nameMatches(r.name, n)));
 }
 
-function pathForbidden(rules: ForbidRule[], method: string, pathname: string): boolean {
+export function pathForbidden(rules: ForbidRule[], method: string, pathname: string): boolean {
   return rules.some((r) => 'path' in r && (r.method === undefined || r.method.toUpperCase() === method.toUpperCase()) && matchGlob(r.path, pathname));
 }
 
