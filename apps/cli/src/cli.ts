@@ -30,7 +30,8 @@ import {
   type Report,
   type StandCheck,
 } from '@greenproof/engine';
-import { UserError, changedTestFiles, confirmEstimate, defaultBaseRef, gitBase, installStopHandlers, localSummaryLines, openReport, shouldOpenReport, stopExitCode } from './local.js';
+import { runCheck } from './check.js';
+import { UserError, changedTestFiles, confirmEstimate, defaultBaseRef, gitBase, installStopHandlers, localSummaryLines, openReport, probeStand, shouldOpenReport, stopExitCode } from './local.js';
 import {
   LoginError,
   ModelAuthError,
@@ -160,16 +161,6 @@ function gateText(g: GateResult): string {
 }
 
 const MODES = ['base_url', 'system', 'both', 'browser'] as const;
-
-/** Достижимость и (если задан app.expect) подлинность стенда; egress-прокси подставляется диспетчером. */
-async function probeStand(config: Awaited<ReturnType<typeof loadConfig>>, proxy?: string, standAuth?: { header: string; value: string }): Promise<StandCheck> {
-  const agent = proxy ? new ProxyAgent({ uri: proxy, requestTls: { rejectUnauthorized: !config.app.insecure_tls }, proxyTls: {} }) : undefined;
-  try {
-    return await checkStand(config, { ...(agent ? { dispatcher: agent } : {}), ...(standAuth ? { standAuth } : {}) });
-  } finally {
-    void agent?.close();
-  }
-}
 
 async function readCatalog(file: string) {
   let raw: unknown;
@@ -338,6 +329,19 @@ program
       console.error('Прервано');
       process.exit(code);
     }
+  });
+
+program
+  .command('check')
+  .description('короткий прогон без поломок: идёт ли трафик через greenproof, какие хосты приложение, оценка времени')
+  .argument('[dir]', 'каталог набора с greenproof.yml', '.')
+  .option('--test <file>', 'проверить первый тест этого файла (Playwright)')
+  .option('--base-url <url>', 'перекрывает app.base_url')
+  .option('--json', 'печатать результат в JSON')
+  .action(async (dirArg: string, o: { test?: string; baseUrl?: string; json?: boolean }) => {
+    const egressProxy = egressProxyEnv();
+    const proxyPort = parsePort(process.env.GREENPROOF_PROXY_PORT);
+    process.exitCode = await runCheck(dirArg, { ...o, ...(egressProxy ? { egressProxy } : {}), ...(proxyPort !== undefined ? { proxyPort } : {}) });
   });
 
 const STATUS_LINE: Record<LawMapRow['status'], string> = {

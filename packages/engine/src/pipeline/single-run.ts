@@ -39,7 +39,7 @@ export interface RunOutcome {
 }
 
 /** Режим browser: подменяет конфиг Playwright обёрткой с прокси (обёртка пишется один раз на прогон). */
-async function browserCommand(ctx: RunCtx, command: string): Promise<string> {
+export async function browserCommand(ctx: RunCtx, command: string): Promise<string> {
   const probe = rewritePlaywrightCommand(command, '');
   const userConfig = probe.userConfig ?? findUserConfig(ctx.dir);
   if (!userConfig) throw new Error('режим proxy.mode: browser: не найден playwright.config.* (укажите --config в run.command)');

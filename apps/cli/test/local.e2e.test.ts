@@ -120,3 +120,54 @@ describe('greenproof run --changed', () => {
     expect(out).toContain('Изменённых тестов нет');
   });
 });
+
+describe('greenproof check', () => {
+  const runCheck = (args: string[], env: Record<string, string> = {}) =>
+    new Promise<{ code: number | null; out: string; stdout: string }>((resolve) => {
+      const child = spawn('node', [cli, 'check', ...args], {
+        env: { ...process.env, FRONT_PORT: new URL(demo.front).port, API_PORT: new URL(demo.api).port, ...env },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      let stdout = '';
+      child.stdout.on('data', (d: Buffer) => { out += d.toString(); stdout += d.toString(); });
+      child.stderr.on('data', (d: Buffer) => { out += d.toString(); });
+      child.on('exit', (code) => resolve({ code, out, stdout }));
+    });
+
+  it('suite-split: оба хоста — приложение, правила и оценка; код 0', { timeout: 240_000 }, async () => {
+    const r = await runCheck([suite]);
+    expect(r.code, r.out).toBe(0);
+    expect(r.out).toContain(`localhost:${new URL(demo.front).port}`);
+    expect(r.out).toContain(`localhost:${new URL(demo.api).port}`);
+    expect(r.out).toContain('сюда пойдут поломки');
+    expect(r.out).toMatch(/Поломки, которые будут применены: \d+ правил/);
+    expect(r.out).toMatch(/Оценка полного прогона: ~\d+ мин \(2 тестов × до \d+ поломок\)/);
+  });
+
+  it('--json печатает результат в stdout', { timeout: 240_000 }, async () => {
+    const r = await runCheck([suite, '--json', '--test', 'tests/plan.spec.ts']);
+    expect(r.code, r.out).toBe(0);
+    const j = JSON.parse(r.stdout) as { hosts: { app: boolean }[]; rules: number };
+    expect(j.hosts.some((h) => h.app)).toBe(true);
+    expect(j.rules).toBeGreaterThan(0);
+  });
+
+  it('трафик мимо прокси: код 6 и причина', { timeout: 240_000 }, async () => {
+    const copy = join(tmp, 'suite-bypass');
+    await cp(suite, copy, { recursive: true, filter: (src) => !/node_modules|reports|test-results/.test(src) });
+    await symlink(join(root, 'node_modules'), join(copy, 'node_modules'));
+    const yml = (await readFile(join(suite, 'greenproof.yml'), 'utf8')).replace('app:\n', 'app:\n  origins: []\n') + 'proxy:\n  mode: base_url\n';
+    await writeFile(join(copy, 'greenproof.yml'), yml);
+    const r = await runCheck([copy]);
+    expect(r.code, r.out).toBe(6);
+    expect(r.out).toContain('трафик прошёл мимо greenproof');
+    expect(r.out).toContain('proxy.mode');
+  });
+
+  it('стенд выключен: код 2', { timeout: 60_000 }, async () => {
+    const r = await runCheck([suite], { FRONT_PORT: '1' });
+    expect(r.code, r.out).toBe(2);
+    expect(r.out).toContain('Стенд недоступен');
+  });
+});

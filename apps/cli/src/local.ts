@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
-import { killAllActive, type Report } from '@greenproof/engine';
+import { ProxyAgent } from 'undici';
+import { checkStand, killAllActive, type Report, type StandCheck, type loadConfig } from '@greenproof/engine';
 
 /** Ошибка конфигурации или использования: код выхода 2. */
 export class UserError extends Error {}
@@ -176,4 +177,28 @@ export function stopExitCode(sig: NodeJS.Signals | undefined, report?: { partial
   if (sig === undefined) return undefined;
   if (!hardAborted && report !== undefined && report.partial_reason !== 'stopped_by_user') return undefined;
   return sig === 'SIGTERM' ? 143 : 130;
+}
+
+/** Достижимость и (если задан app.expect) подлинность стенда; egress-прокси подставляется диспетчером. */
+export async function probeStand(config: Awaited<ReturnType<typeof loadConfig>>, proxy?: string, standAuth?: { header: string; value: string }): Promise<StandCheck> {
+  const agent = proxy ? new ProxyAgent({ uri: proxy, requestTls: { rejectUnauthorized: !config.app.insecure_tls }, proxyTls: {} }) : undefined;
+  try {
+    return await checkStand(config, { ...(agent ? { dispatcher: agent } : {}), ...(standAuth ? { standAuth } : {}) });
+  } finally {
+    void agent?.close();
+  }
+}
+
+/** Бросает UserError (код 2), если стенд недоступен, не тот или отвергает сертификат; тексты те же, что у `run`. */
+export async function assertStandReachable(
+  config: Awaited<ReturnType<typeof loadConfig>>,
+  safeUrl: string,
+  proxy?: string,
+  standAuth?: { header: string; value: string },
+): Promise<void> {
+  const probe = await probeStand(config, proxy, standAuth);
+  if (probe.ok) return;
+  if (probe.code === 'stand_mismatch') throw new UserError(probe.message);
+  if (probe.tls !== undefined) throw new UserError(`Сертификат стенда не принят: ${probe.tls}. Если это тестовый стенд, добавьте --insecure-tls`);
+  throw new UserError(`Стенд недоступен: ${safeUrl}. Укажите доступный base_url или запустите агента в CI (модель B)`);
 }
