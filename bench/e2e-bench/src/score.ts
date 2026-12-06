@@ -1,0 +1,133 @@
+// Scoring by e2e-bench rules (plan decisions 6-8) from deduplicated attempt records and judgements.
+import type { AttemptRecord, Level, Mode } from './attempt.ts';
+import type { Variant } from './host.ts';
+import { isCounted, type Judgement } from './judge.ts';
+import type { ManifestCase } from './source.ts';
+
+export type CaseScore = {
+  caseId: string;
+  split: 'dev' | 'heldout';
+  variant: Variant;
+  /** Valid attempts that are decided: they count toward the score. */
+  attempts: number;
+  correct: number;
+  /** Attempts waiting for a judge answer (error or none): outside `attempts`. */
+  pending: number;
+  strict: boolean;
+  lenient: boolean;
+  /**
+   * Diagnostic only: attempts where e2e-bench's own oracle said reached. It looks at the last created
+   * entry only, so it can say false after the bug path was walked. Never used for strict, lenient or the verdict.
+   */
+  reached: number;
+  /** Findings (counted statuses) the judge matched to the decoy text. Diagnostic. */
+  decoyHits: number;
+};
+
+export type Score = { cases: CaseScore[]; strictScore: number; lenientScore: number; pending: number; costUsd: number };
+
+export type ScoreFilter = { level: Level; mode: Mode; model: string; split?: 'dev' | 'heldout' };
+
+const ORDER: Variant[] = ['buggy', 'clean', 'decoy'];
+
+/** Decision 6: only new/confirmed findings count; buggy is right if one matches the bug (human edit wins over model). */
+type Verdict = { state: 'correct' | 'wrong' | 'pending'; counted: number; decoyHits: number };
+
+function verdict(r: AttemptRecord, byKey: Map<string, Judgement>): Verdict {
+  const counted = r.findings.filter(isCounted);
+  const j = (id: string, target: 'bug' | 'decoy') => byKey.get(`${r.key}\u0000${id}\u0000${target}`);
+  if (r.variant === 'buggy') {
+    const js = counted.map((f) => j(f.id, 'bug'));
+    if (js.some((x) => x?.match === true)) return { state: 'correct', counted: counted.length, decoyHits: 0 };
+    if (js.some((x) => x === undefined || x.match === 'error')) return { state: 'pending', counted: counted.length, decoyHits: 0 };
+    return { state: 'wrong', counted: counted.length, decoyHits: 0 };
+  }
+  const decoyHits = r.variant === 'decoy' ? counted.filter((f) => j(f.id, 'decoy')?.match === true).length : 0;
+  return { state: counted.length === 0 ? 'correct' : 'wrong', counted: counted.length, decoyHits };
+}
+
+export function score(records: AttemptRecord[], judgements: Judgement[], manifest: ManifestCase[], filter: ScoreFilter): Score {
+  const split = new Map(manifest.map((m) => [m.id, m.split]));
+  const byKey = new Map<string, Judgement>();
+  // A human entry wins over the model one for the same finding.
+  for (const j of judgements) {
+    const k = `${j.attemptKey}\u0000${j.findingId}\u0000${j.target}`;
+    if (!byKey.has(k) || j.source === 'human') byKey.set(k, j);
+  }
+  const groups = new Map<string, { caseId: string; variant: Variant; rs: AttemptRecord[] }>();
+  let costUsd = 0;
+  for (const r of records) {
+    if (!r.valid || r.level !== filter.level || r.mode !== filter.mode || r.model !== filter.model) continue;
+    const sp = split.get(r.caseId);
+    if (!sp || (filter.split && sp !== filter.split)) continue;
+    costUsd += r.spentUsd;
+    const k = `${r.caseId}|${r.variant}`;
+    const g = groups.get(k) ?? { caseId: r.caseId, variant: r.variant, rs: [] };
+    g.rs.push(r);
+    groups.set(k, g);
+  }
+  const cases: CaseScore[] = [];
+  let pending = 0;
+  for (const g of groups.values()) {
+    let attempts = 0;
+    let correct = 0;
+    let pend = 0;
+    let reached = 0;
+    let decoyHits = 0;
+    let lenientOk = true;
+    for (const r of g.rs) {
+      const v = verdict(r, byKey);
+      decoyHits += v.decoyHits;
+      if (r.benchOracle?.reached) reached++;
+      if (v.state === 'pending') {
+        pend++;
+        continue;
+      }
+      attempts++;
+      if (v.state === 'correct') correct++;
+      if (g.variant !== 'buggy' && v.counted > 1) lenientOk = false;
+    }
+    pending += pend;
+    const buggy = g.variant === 'buggy';
+    cases.push({
+      caseId: g.caseId,
+      split: split.get(g.caseId)!,
+      variant: g.variant,
+      attempts,
+      correct,
+      pending: pend,
+      strict: attempts > 0 && pend === 0 && correct === attempts,
+      lenient: attempts > 0 && (buggy ? correct >= 1 : lenientOk),
+      reached,
+      decoyHits,
+    });
+  }
+  cases.sort((a, b) => a.caseId.localeCompare(b.caseId) || ORDER.indexOf(a.variant) - ORDER.indexOf(b.variant));
+  const frac = (xs: CaseScore[], p: (c: CaseScore) => boolean) => (xs.length === 0 ? 0 : xs.filter(p).length / xs.length);
+  const bugs = cases.filter((c) => c.variant === 'buggy');
+  const rest = cases.filter((c) => c.variant !== 'buggy');
+  return {
+    cases,
+    strictScore: 0.5 * frac(bugs, (c) => c.strict) + 0.5 * frac(rest, (c) => c.strict),
+    lenientScore: 0.5 * frac(bugs, (c) => c.lenient) + 0.5 * frac(rest, (c) => c.lenient),
+    pending,
+    costUsd,
+  };
+}
+
+export function renderSummary(s: Score): string {
+  const mark = (b: boolean) => (b ? 'yes' : 'no');
+  const lines = [
+    '| case | variant | correct/attempts | pending | strict | lenient | reached (their oracle, last entry only) | decoy hits |',
+    '|---|---|---|---|---|---|---|---|',
+    ...s.cases.map(
+      (c) => `| ${c.caseId} | ${c.variant} | ${c.correct}/${c.attempts} | ${c.pending} | ${mark(c.strict)} | ${mark(c.lenient)} | ${c.reached} | ${c.decoyHits} |`,
+    ),
+    '',
+    `Strict score: ${s.strictScore.toFixed(3)}`,
+    `Lenient score: ${s.lenientScore.toFixed(3)}`,
+    `Pending (no judge answer, not counted): ${s.pending}`,
+    `Cost: $${s.costUsd.toFixed(2)}`,
+  ];
+  return lines.join('\n');
+}

@@ -1,0 +1,88 @@
+import { describe, expect, it } from 'vitest';
+import type { AttemptRecord } from '../src/attempt.ts';
+import type { Judgement } from '../src/judge.ts';
+import { renderSummary, score } from '../src/score.ts';
+import type { ManifestCase } from '../src/source.ts';
+
+const man = (id: string, split: 'dev' | 'heldout' = 'dev'): ManifestCase => ({
+  id, app: 'a', entry: '/', login: { form: { url: '/l', user: 'u', password: 'p' } }, split, status: 'ok',
+});
+const F = (id: string, status = 'new') => ({ id, law: 'l', expected: 'e', actual: 'a', status });
+const rec = (caseId: string, variant: AttemptRecord['variant'], repeat: number, findings: AttemptRecord['findings'], o: Partial<AttemptRecord> = {}): AttemptRecord => ({
+  key: `${caseId}|${variant}|${repeat}`, caseId, variant, level: 'blind', mode: 'hunt', repeat, model: 'm', valid: true, exit: 0,
+  findings, laws: 1, blindLaws: 0, spentUsd: 0.5, durationMs: 1, finishedAt: 'x', ...o,
+});
+const J = (key: string, id: string, match: Judgement['match'], source: Judgement['source'] = 'model', target: Judgement['target'] = 'bug'): Judgement => ({
+  attemptKey: key, findingId: id, target, match, why: '', source,
+});
+const flt = { level: 'blind', mode: 'hunt', model: 'm' } as const;
+const pick = (s: ReturnType<typeof score>, id: string, v: string) => s.cases.find((c) => c.caseId === id && c.variant === v)!;
+
+describe('score', () => {
+  it('buggy with 2 of 3 correct: not strict, lenient', () => {
+    const rs = [
+      rec('a', 'buggy', 1, [F('F1')]),
+      rec('a', 'buggy', 2, [F('F1')]),
+      rec('a', 'buggy', 3, [F('F1')]),
+    ];
+    const js = [J('a|buggy|1', 'F1', true), J('a|buggy|2', 'F1', true), J('a|buggy|3', 'F1', false)];
+    const c = pick(score(rs, js, [man('a')], flt), 'a', 'buggy');
+    expect([c.correct, c.attempts, c.strict, c.lenient]).toEqual([2, 3, false, true]);
+  });
+  it('clean with one finding in each of 3 repeats: not strict, lenient', () => {
+    const rs = [1, 2, 3].map((n) => rec('a', 'clean', n, [F('F1')]));
+    const c = pick(score(rs, [], [man('a')], flt), 'a', 'clean');
+    expect([c.strict, c.lenient]).toEqual([false, true]);
+  });
+  it('clean with 2 findings in one repeat: not lenient', () => {
+    const rs = [rec('a', 'clean', 1, [F('F1'), F('F2')]), rec('a', 'clean', 2, [])];
+    expect(pick(score(rs, [], [man('a')], flt), 'a', 'clean').lenient).toBe(false);
+  });
+  it('only new and confirmed findings count', () => {
+    const rs = [rec('a', 'clean', 1, [F('F1', 'false_alarm'), F('F2', 'fixed'), F('F3', 'weird')])];
+    expect(pick(score(rs, [], [man('a')], flt), 'a', 'clean').strict).toBe(true);
+    const c = score([rec('a', 'buggy', 1, [F('F1', 'false_alarm')])], [J('a|buggy|1', 'F1', true)], [man('a')], flt);
+    expect(pick(c, 'a', 'buggy').correct).toBe(0);
+  });
+  it('invalid attempts are not counted, nor their cost', () => {
+    const rs = [rec('a', 'clean', 1, [F('F1')], { valid: false }), rec('a', 'clean', 2, [])];
+    const s = score(rs, [], [man('a')], flt);
+    expect(pick(s, 'a', 'clean')).toMatchObject({ attempts: 1, strict: true });
+    expect(s.costUsd).toBe(0.5);
+  });
+  it('judge error or missing judgement is pending, not a miss', () => {
+    const rs = [rec('a', 'buggy', 1, [F('F1')]), rec('a', 'buggy', 2, [F('F1')])];
+    const s = score(rs, [J('a|buggy|1', 'F1', 'error')], [man('a')], flt);
+    const c = pick(s, 'a', 'buggy');
+    expect([s.pending, c.attempts, c.pending, c.strict, c.lenient]).toEqual([2, 0, 2, false, false]);
+  });
+  it('strictScore example: 0.5*0.5 + 0.5*1 = 0.75', () => {
+    const rs = [
+      rec('a', 'buggy', 1, [F('F1')]), rec('a', 'clean', 1, []), rec('a', 'decoy', 1, []),
+      rec('b', 'buggy', 1, []), rec('b', 'clean', 1, []), rec('b', 'decoy', 1, []),
+    ];
+    const s = score(rs, [J('a|buggy|1', 'F1', true)], [man('a'), man('b')], flt);
+    expect(s.strictScore).toBe(0.75);
+    expect(s.lenientScore).toBe(0.75);
+    expect(s.costUsd).toBe(3);
+  });
+  it('human override beats the model', () => {
+    const rs = [rec('a', 'buggy', 1, [F('F1')])];
+    const js = [J('a|buggy|1', 'F1', false), J('a|buggy|1', 'F1', true, 'human')];
+    expect(pick(score(rs, js, [man('a')], flt), 'a', 'buggy').strict).toBe(true);
+  });
+  it('bench oracle reached is diagnostic only', () => {
+    const rs = [rec('a', 'buggy', 1, [], { benchOracle: { reached: true, oracleHolds: false } })];
+    const c = pick(score(rs, [], [man('a')], flt), 'a', 'buggy');
+    expect([c.reached, c.strict, c.lenient]).toEqual([1, false, false]);
+  });
+  it('filters by level, mode, model and split', () => {
+    const rs = [rec('a', 'clean', 1, []), rec('b', 'clean', 1, []), rec('a', 'clean', 2, [], { model: 'other' })];
+    const s = score(rs, [], [man('a'), man('b', 'heldout')], { ...flt, split: 'dev' });
+    expect(s.cases.map((c) => c.caseId)).toEqual(['a']);
+  });
+  it('renderSummary labels the bench oracle column', () => {
+    const s = score([rec('a', 'clean', 1, [])], [], [man('a')], flt);
+    expect(renderSummary(s)).toContain('their oracle, last entry only');
+  });
+});
