@@ -9,6 +9,7 @@ import { runExplore, runReplay, loadStories, oracleFingerprint } from '../src/ex
 import { findingsPath, loadFindings, saveFindings } from '../src/findings.js';
 import { oraclePath } from '../src/oracle.js';
 import type { OracleReport } from '../src/oracle-report.js';
+import type { Law } from '../src/laws.js';
 import { type App, apps, byLaw, cassetteModel, cassetteWithOracle2, cassettes, copies, env, laws, modelFromDir, noModelEnv, opts, root, start, suiteCopy, useExploreLifecycle } from './explore-helpers.js';
 
 useExploreLifecycle();
@@ -145,5 +146,21 @@ describe('отпечаток оракула', () => {
     const fa = { law: 'L1', expected: 'a', actual: 'b', reason: 'r' };
     expect(oracleFingerprint(base, [fa])).not.toBe(fp);
     expect(oracleFingerprint(base, [{ ...fa, reason: 'r2' }])).not.toBe(oracleFingerprint(base, [fa]));
+  });
+
+  it('меняется от правила, входа, места, примеров и статуса отношения', () => {
+    const rel: Law = {
+      id: 'L4', kind: 'relation', status: 'draft', text: 'r', endpoints: [], observes: [], source: 'domain',
+      input: { page: '/cart', locator: { kind: 'label', value: 'Hours' } }, rule: 'd → h:mm', output: 'cell', examples: ['2.5 → 2:30'],
+    };
+    const fp = oracleFingerprint([...laws(), rel], []);
+    const variants: Partial<Law>[] = [
+      { rule: 'other' },
+      { output: 'other' },
+      { examples: ['1 → 1:00'] },
+      { status: 'accepted' },
+      { input: { page: '/cart', locator: { kind: 'label', value: 'Minutes' } } },
+    ];
+    for (const v of variants) expect(oracleFingerprint([...laws(), { ...rel, ...v }], []), JSON.stringify(v)).not.toBe(fp);
   });
 });

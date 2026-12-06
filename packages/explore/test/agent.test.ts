@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { AGENT_MAX_TOKENS, GOALS_SYSTEM_PROMPT, MAX_SCREENS, ORACLE_SYSTEM_PROMPT, relationExcerpts, MAX_SCREENS_PER_STORY, MAX_SCREEN_ARIA_CHARS, newScreens, proposeGoals, proposeStories, writeOracle } from '../src/agent.js';
+import { AGENT_MAX_TOKENS, GOALS_SYSTEM_PROMPT, MAX_EXCERPTS_ARIA_CHARS, MAX_SCREENS, ORACLE_SYSTEM_PROMPT, relationExcerpts, MAX_SCREENS_PER_STORY, MAX_SCREEN_ARIA_CHARS, newScreens, proposeGoals, proposeStories, writeOracle } from '../src/agent.js';
 import { AGENT_RULES, agentNote } from '../src/recorder.js';
 import type { AreaContext } from '../src/context.js';
 import type { ExploreConfig } from '../src/config.js';
@@ -353,6 +353,20 @@ describe('relation laws in prompts', () => {
     expect(ex[0]).toMatchObject({ law: 'L3', story: 'S1' });
     expect(ex[0]!.steps.map((s) => s.kind)).toEqual(['fill', 'click']);
     expect(ex[0]!.observations).toHaveLength(2);
+  });
+
+  it('relationExcerpts: истории не из law.stories тоже идут; aria сверх общего предела отбрасывается', () => {
+    const big = 'x'.repeat(MAX_SCREEN_ARIA_CHARS);
+    const many = Array.from({ length: 3 }, (_, i) => ({
+      story: { id: `S${i + 10}`, laws: [], steps: [] },
+      recorded: { ...played[0]!.recorded, observations: played[0]!.recorded.observations.map((x) => ({ ...x, aria: big })) },
+    }));
+    const rels = [rel, { ...rel, id: 'L4' }, { ...rel, id: 'L5' }];
+    const ex = relationExcerpts(rels, many);
+    expect(ex.map((x) => x.story).slice(0, 3)).toEqual(['S10', 'S11', 'S12']);
+    const total = ex.flatMap((x) => x.observations).filter((x) => x.aria !== TRUNCATED_MARK).reduce((n, x) => n + x.aria.length, 0);
+    expect(total).toBeLessThanOrEqual(MAX_EXCERPTS_ARIA_CHARS);
+    expect(ex.at(-1)!.observations.every((x) => x.aria === TRUNCATED_MARK)).toBe(true);
   });
 
   it('GOALS_SYSTEM_PROMPT и proposeGoals с probes', async () => {

@@ -154,7 +154,9 @@ export async function recordGoal(goal: string, o: RecordOptions): Promise<Record
     if (!trace) return { dropped: 'no-trace', ...flag };
     const repro = reproToSteps(trace, { origin, entry: o.entry, forbid: o.forbid });
     if (!('steps' in repro)) return { ...repro, ...flag };
-    return { ...repro, agent: agentNote(result.answer ?? '', result.qa, known), ...flag };
+    // an empty answer says nothing: the story goes without `agent`
+    const answer = result.answer?.trim() ?? '';
+    return { ...repro, ...(answer ? { agent: agentNote(result.answer!, result.qa, known) } : {}), ...flag };
   } finally {
     await browser?.close().catch(() => undefined);
   }

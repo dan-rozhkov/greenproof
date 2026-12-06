@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { LanguageModel } from 'ai';
 import { proxyAppOptions, type GreenproofConfig } from '@greenproof/engine';
-import { newScreens, proposeGoals, proposeStories, writeOracle, type Screen } from './agent.js';
+import { newScreens, proposeGoals, proposeStories, relationExcerpts, writeOracle, type Screen } from './agent.js';
 import { baselineStories } from './baseline.js';
 import { AREA_NAME_RE, type ExploreConfig } from './config.js';
 import { collectContext, type AreaContext } from './context.js';
@@ -15,16 +15,19 @@ import {
   loadFindings,
   mergeFindings,
   saveFindings,
+  visibleFindings,
   type Finding,
   type FindingsFile,
 } from './findings.js';
-import type { Law } from './laws.js';
+import { activeLaws, isRelation, lawsPath, loadLaws, mergeDraft, saveLaws, type Law, type RelationInput } from './laws.js';
 import { ModelAuthError, ModelBudgetError, ModelConfigError, type ModelClient } from './model.js';
 import type { NetEntry, Observation, Step } from './observe.js';
 import { ORACLE_STEP_FORMAT, OracleError, checkStory, compileOracle, oraclePath, type CompiledOracle, type Violation } from './oracle.js';
 import { OracleReportSchema, stepSchema, type OracleReport, type ReportFinding } from './oracle-report.js';
 import { playStory, type PlayOptions, type PlayResult, type Story } from './player.js';
 import type { recordGoal } from './recorder.js';
+import { MAX_PROBES_PER_RUN, probeStories, saveIndex } from './relation.js';
+import { draftRelations, type PlayedRec } from './relations-draft.js';
 import { FINAL_SELF_CHECK_BUDGET_MS, selfCheck, type SelfCheckRow } from './selfcheck.js';
 import { checkSuite, type CheckSuiteOptions, type SuiteVerdict } from './suitecheck.js';
 import { walkArea, type WalkResult } from './walk.js';
@@ -205,7 +208,7 @@ async function playAndCheck(c: Ctx, story: Story): Promise<Played> {
   };
 }
 
-const toFinding = (story: Story, v: Violation & { step: number }): Finding => ({
+const toFinding = (story: Story, v: Violation & { step: number }, provisional = false): Finding => ({
   id: 'F0',
   law: v.law,
   story: story.id,
@@ -215,6 +218,7 @@ const toFinding = (story: Story, v: Violation & { step: number }): Finding => ({
   facts: v.facts,
   evidence: v.evidence,
   status: 'new',
+  ...(provisional ? { provisional: true as const } : {}),
 });
 
 function modelSection(c: ExploreRunOptions): OracleReport['model'] {
@@ -365,11 +369,16 @@ export function screensHash(screens: { aria: string }[]): string {
 export const isFatalModelError = (e: unknown): boolean => e instanceof ModelAuthError && !(e instanceof ModelConfigError);
 const firstLine = (e: unknown): string => String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 300);
 
-/** Отпечаток входа, из которого построен оракул: версия вида шагов, принятые законы (текст и observes) и ложные тревоги с причинами. */
+/**
+ * Fingerprint of the oracle's input: step format version, the laws the oracle sees (`activeLaws`: accepted laws and
+ * draft relations) and false alarms with reasons. Editing a relation rule or accepting it changes the fingerprint.
+ */
 export function oracleFingerprint(laws: Law[], falseAlarms: { law: string; expected: string; actual: string; reason?: string }[]): string {
   const data = {
     stepFormat: ORACLE_STEP_FORMAT,
-    laws: laws.map((l) => ({ id: l.id, text: l.text, observes: l.observes })).sort((a, b) => cmp(a.id, b.id)),
+    laws: laws
+      .map((l) => ({ id: l.id, status: l.status, kind: l.kind ?? 'fact', text: l.text, observes: l.observes, input: l.input ?? null, rule: l.rule ?? null, output: l.output ?? null, examples: l.examples ?? null }))
+      .sort((a, b) => cmp(a.id, b.id)),
     falseAlarms: falseAlarms.map((f) => [f.law, f.expected, f.actual, f.reason ?? '']).sort((a, b) => cmp(JSON.stringify(a), JSON.stringify(b))),
   };
   return createHash('sha256').update(JSON.stringify(data)).digest('hex').slice(0, 16);
@@ -391,6 +400,18 @@ function splitFingerprint(file: string): { fingerprint?: string; screens?: strin
   return { fingerprint, ...(screens ? { screens } : {}), source: rest };
 }
 
+/** The recording has a fill/select followed by a save (a POST/PUT/PATCH below 400): material for relation laws. */
+function hasInputSave(rec: { steps: Step[]; observations: Observation[] }): boolean {
+  const first = rec.steps.findIndex((s) => s.kind === 'fill' || s.kind === 'select');
+  return first >= 0 && saveIndex(rec.steps, rec.observations, first) !== undefined;
+}
+
+/** Keeps findings of rejected laws in the file (human data, stable ids) but clears `provisional` once the law is accepted. */
+function clearAccepted(findings: Finding[], laws: Law[]): Finding[] {
+  const shown = new Map(visibleFindings(findings, laws).map((f) => [f.id, f]));
+  return findings.map((f) => shown.get(f.id) ?? f);
+}
+
 // ---- runExplore ------------------------------------------------------------
 
 export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport> {
@@ -400,7 +421,10 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
   const progress = opts.onProgress ?? (() => undefined);
   return withWorkDir(opts, async (workDir) => {
     const o = { ...opts, workDir };
-    const laws = acceptedLaws(o.laws);
+    // laws the oracle sees: accepted ones and draft relations (provisional: their findings are marked)
+    let laws = activeLaws(o.laws);
+    let allLaws = o.laws;
+    const provisional = new Set(laws.filter((l) => l.status === 'draft').map((l) => l.id));
     const degraded = new Set<OracleReport['degraded'][number]>();
     let partial = false;
     if (!o.cfg.reset) degraded.add('no-reset');
@@ -437,7 +461,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
         startedAt: started.toISOString(),
         finishedAt: finished.toISOString(),
         durationMs: finished.getTime() - started.getTime(),
-        laws: o.laws,
+        laws: allLaws,
         context: { truncated: context.truncated },
       };
     };
@@ -499,7 +523,8 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     const saveOracle = async (src: string, screensHex?: string): Promise<void> => {
       await mkdir(dirname(oracleFile), { recursive: true });
       const body = splitFingerprint(src).source;
-      const head = `${FINGERPRINT_PREFIX}${fingerprint}\n${screensHex ? `${SCREENS_PREFIX}${screensHex}\n` : ''}`;
+      // the fingerprint of the laws the oracle was written for (relations drafted in this run included)
+      const head = `${FINGERPRINT_PREFIX}${oracleFingerprint(laws, falseAlarms)}\n${screensHex ? `${SCREENS_PREFIX}${screensHex}\n` : ''}`;
       await writeFile(oracleFile, `${head}${body.endsWith('\n') ? body : `${body}\n`}`);
     };
     if (!reused) await saveOracle(source);
@@ -518,7 +543,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     const seen = new Set<string>();
     let walkStory: Story = { id: 'walk', laws: [...sighted].sort(cmp), steps: recorded.steps };
     const addCandidate = (story: Story, v: Violation & { step: number }): void => {
-      const f = toFinding(story, v);
+      const f = toFinding(story, v, provisional.has(v.law));
       if (!seen.has(findingKey(f))) {
         seen.add(findingKey(f));
         candidates.push({ story, finding: f });
@@ -583,11 +608,18 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       return true;
     };
 
+    const playedRecs = (): PlayedRec[] => played.map((p) => ({ story: p.story, recorded: p.res.recorded }));
+    const relationSightedOnPlayed = (oracle: CompiledOracle, law: Law): boolean =>
+      played.some((p) => p.res.recorded.observations.length > 0 && selfCheck(oracle, [law], p.res.recorded)[0]?.sighted === true);
+
     /** Обновлённый оракул вместо прежнего: самопроверка, кандидаты и ошибки оракула пересчитываются по уже записанному обходу и историям (без повторного проигрывания). */
     const adoptOracle = (next: CompiledOracle): void => {
       c.oracle = next;
-      rows = selfCheck(next, laws, recorded);
-      sighted = sightedOf(rows);
+      // facts: as on the walk; relations: sighted only when sighted on at least one played recording
+      const relSighted = new Set(laws.filter((l) => isRelation(l) && relationSightedOnPlayed(next, l)).map((l) => l.id));
+      rows = selfCheck(next, laws, recorded).map((r) => (relSighted.has(r.lawId) ? { lawId: r.lawId, sighted: true } : r));
+      const relIds = new Set(laws.filter(isRelation).map((l) => l.id));
+      sighted = new Set([...sightedOf(rows.filter((r) => !relIds.has(r.lawId))), ...relSighted]);
       c.sighted = sighted;
       walkStory = { id: 'walk', laws: [...sighted].sort(cmp), steps: recorded.steps };
       candidates.length = 0;
@@ -704,32 +736,78 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     round1.push(...adoptBaseline(undefined, limit - stories.length));
     let budgetOk = await playAll(round1);
 
-    // 6б. второй раунд: экраны, которые появились только после действий (их нет в снимках обхода).
+    // 6а. законы-отношения: один вызов модели по сыгранным историям (кто бы их ни записал); черновики участвуют в этом прогоне как временные
+    const newRelations: Law[] = [];
+    if (!c.signal?.aborted && !c.degraded.has('model-budget') && !model.exhausted() && played.some((p) => hasInputSave(p.res.recorded))) {
+      try {
+        progress('Отношения: модель предлагает');
+        const { drafts, dropped } = await draftRelations(context, allLaws, playedRecs(), model, o.area, o.secrets);
+        let kept = 0;
+        if (drafts.length > 0) {
+          const file = lawsPath(o.dir, o.area);
+          const prev = (await loadLaws(file, o.area)) ?? { area: o.area, laws: allLaws };
+          const merged = mergeDraft(prev, o.area, drafts, 'relation');
+          // mergeDraft replaces earlier drafts of the same kind; draft relations stay active until a human decides, so they are kept
+          const ids = new Set(merged.laws.map((l) => l.id));
+          const earlier = prev.laws.filter((l) => l.status === 'draft' && isRelation(l) && !ids.has(l.id));
+          const next = { area: merged.area, laws: [...merged.laws, ...earlier].sort((a, b) => idNum(a.id) - idNum(b.id)) };
+          await saveLaws(file, next);
+          const before = new Set(prev.laws.map((l) => l.id));
+          const fresh = next.laws.filter((l) => !before.has(l.id));
+          kept = fresh.length;
+          newRelations.push(...fresh);
+          const known = new Set(allLaws.map((l) => l.id));
+          allLaws = [...allLaws, ...fresh.filter((l) => !known.has(l.id))];
+          laws = [...laws, ...fresh];
+          for (const l of fresh) provisional.add(l.id);
+          // the round-1 oracle does not know them: blind until an oracle is adopted and sees them on a recording
+          rows.push(...selfCheck(c.oracle, fresh, recorded));
+        }
+        progress(`Отношения: ${kept} (отброшено ${dropped.length + drafts.length - kept})`);
+      } catch (e) {
+        if (c.signal?.aborted || isFatalModelError(e)) throw e;
+        if (e instanceof ModelBudgetError) {
+          c.degraded.add('model-budget');
+        } else {
+          c.degraded.add('relations');
+          progress(`Предупреждение: законы-отношения не получены (${firstLine(e)})`);
+        }
+      }
+    }
+
+    // 6б. второй раунд: экраны, которые появились только после действий (их нет в снимках обхода), и пробы законов-отношений.
     // Раунд необязателен: первый завершён, поэтому сбой второго не делает отчёт partial, а только degraded.
     const remaining = limit - stories.length;
     if (sighted.size > 0 && budgetOk && !c.signal?.aborted && remaining > 0 && !c.degraded.has('model-budget')) {
       const screens = newScreens(walk, played.map((p) => ({ story: p.story, recorded: p.res.recorded })), o.secrets);
-      if (screens.length > 0) {
+      const relationsActive = laws.some(isRelation);
+      if (screens.length > 0 || newRelations.length > 0 || relationsActive) {
         if ((Date.now() - c.startedMs) / 60_000 >= o.cfg.budget.browser_minutes) {
           c.partial = true;
           c.degraded.add('browser-budget');
           budgetOk = false;
         } else {
-          // оракул писался до того, как эти экраны появились: перед вторым раундом он дополняется моделью действий на них
+          // оракул писался до того, как эти экраны и отношения появились: перед вторым раундом он дополняется
           let refreshedOk = false;
           const hash = screensHash(screens);
-          if (reused && currentScreens === hash) {
+          if (screens.length === 0 && newRelations.length === 0) {
+            // only relations of past runs: the current oracle was written for them already
+            refreshedOk = true;
+          } else if (reused && currentScreens === hash && newRelations.length === 0) {
             // файл оракула уже обновлён по этим же экранам: правка не нужна, истории раунда 2 идут с текущим оракулом
             progress('Оракул, раунд 2: уже учитывает эти экраны, обновление пропущено');
             refreshedOk = true;
           } else {
             try {
-              progress(`Оракул, раунд 2: обновление по новым экранам (${screens.length})`);
+              progress(newRelations.length === 0
+                ? `Оракул, раунд 2: обновление по новым экранам (${screens.length})`
+                : `Оракул, раунд 2: обновление (новых экранов ${screens.length}, отношений ${newRelations.length})`);
               const res = await writeOracle(context, laws, recorded.observations, model, o.area, {
                 current: source,
                 screens,
                 purposePrefix: 'oracle2',
                 validate: played.map((p) => ({ steps: p.res.recorded.steps, observations: p.res.recorded.observations })),
+                relations: relationExcerpts(laws, playedRecs()),
                 ...(falseAlarms.length ? { falseAlarms } : {}),
               });
               if (!res.built) {
@@ -737,8 +815,11 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
                 progress('Предупреждение: оракул не обновлён (не собрался за 3 попытки); второй раунд историй пропущен, оракул первого раунда');
               } else {
                 const next = await compileOracle(res.source);
-                const nextSighted = selfCheck(next, laws, recorded).filter((x) => x.sighted).length;
-                const prevSighted = rows.filter((x) => x.sighted).length;
+                // the "fewer sighted" refusal counts facts on the walk only: relations are blind on the walk by construction
+                const facts = laws.filter((l) => !isRelation(l));
+                const factIds = new Set(facts.map((l) => l.id));
+                const nextSighted = selfCheck(next, facts, recorded).filter((x) => x.sighted).length;
+                const prevSighted = rows.filter((x) => x.sighted && factIds.has(x.lawId)).length;
                 if (nextSighted < prevSighted) {
                   c.degraded.add('oracle-round2');
                   progress(`Предупреждение: обновлённый оракул отвергнут (зрячих законов на обходе ${nextSighted} вместо ${prevSighted}); второй раунд историй пропущен, оракул первого раунда`);
@@ -763,44 +844,72 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
             }
           }
           if (refreshedOk && sighted.size > 0) {
-            /** Сбой предложения второго раунда не фатален: отчёт по первому раунду. */
-            const round2Failed = (e: unknown): void => {
-              if (c.signal?.aborted || isFatalModelError(e)) throw e;
-              if (e instanceof ModelBudgetError) {
-                c.degraded.add('model-budget');
-              } else {
-                c.degraded.add('stories-round2');
-                progress(`Предупреждение: второй раунд историй пропущен (${firstLine(e)}); отчёт по историям первого раунда`);
+            // пробы: записанная история с подменённым значением поля, без модели
+            const noProbes: { law: string; input: RelationInput; values: string[] }[] = [];
+            const sources = playedRecs().filter((p) => !p.story.probe);
+            let room = Math.min(MAX_PROBES_PER_RUN, limit - stories.length);
+            let seq = 0;
+            const nextSeq = (): number => ++seq;
+            const probes: Story[] = [];
+            for (const law of laws.filter(isRelation)) {
+              const seen = sighted.has(law.id) && relationSightedOnPlayed(c.oracle, law);
+              const built = seen && room > 0 ? probeStories(law, sources, { reset: !!o.cfg.reset, nextId: () => '', max: room, nextSeq }) : [];
+              const adopted = adopt(built);
+              room -= adopted.length;
+              probes.push(...adopted);
+              if (adopted.length === 0 && law.input) {
+                const values = [...new Set((law.probes ?? []).flatMap((p) => [...(p.same ?? []), ...(p.values ?? [])]))];
+                noProbes.push({ law: law.id, input: law.input, values });
+                // the agent may still bring the field in a round-2 goal: its violations are kept until the final self-check
+                sighted.add(law.id);
               }
-            };
-            let round2: Story[];
-            if (agentModel) {
-              let goals2: { goal: string; laws: string[] }[] = [];
-              try {
-                progress(`Цели, раунд 2: модель предлагает (новых экранов ${screens.length})`);
-                goals2 = await proposeGoals(sightedLaws, context, walk, model, o.area, Math.min(MAX_GOALS_PER_ROUND, remaining), { screens, round: 2 });
-              } catch (e) {
-                round2Failed(e);
-              }
-              const rec = await recordGoals(goals2);
-              if (rec.budget) c.degraded.add('model-budget');
-              round2 = rec.adopted;
-            } else {
-              let proposed2: Story[] = [];
-              try {
-                progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
-                proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2, ...(context.hints ? { hints: context.hints } : {}), signal: c.signal, onRetryError: retryFailed(2) });
-              } catch (e) {
-                round2Failed(e);
-              }
-              if (proposed2.length > remaining) {
-                c.degraded.add('stories-budget');
-                proposed2 = proposed2.slice(0, remaining);
-              }
-              round2 = adopt(proposed2);
             }
-            round2.push(...adoptBaseline(screens, remaining - round2.length));
-            budgetOk = await playAll(round2);
+            if (probes.length > 0) {
+              progress(`Пробы: ${probes.length}`);
+              budgetOk = await playAll(probes);
+            }
+            sightedLaws = laws.filter((l) => sighted.has(l.id));
+            const remaining2 = limit - stories.length;
+            if (budgetOk && remaining2 > 0 && (screens.length > 0 || noProbes.length > 0)) {
+              /** Сбой предложения второго раунда не фатален: отчёт по первому раунду. */
+              const round2Failed = (e: unknown): void => {
+                if (c.signal?.aborted || isFatalModelError(e)) throw e;
+                if (e instanceof ModelBudgetError) {
+                  c.degraded.add('model-budget');
+                } else {
+                  c.degraded.add('stories-round2');
+                  progress(`Предупреждение: второй раунд историй пропущен (${firstLine(e)}); отчёт по историям первого раунда`);
+                }
+              };
+              let round2: Story[] = [];
+              if (agentModel) {
+                let goals2: { goal: string; laws: string[] }[] = [];
+                try {
+                  progress(`Цели, раунд 2: модель предлагает (новых экранов ${screens.length})`);
+                  goals2 = await proposeGoals(sightedLaws, context, walk, model, o.area, Math.min(MAX_GOALS_PER_ROUND, remaining2), { screens, round: 2, ...(noProbes.length ? { probes: noProbes } : {}) });
+                } catch (e) {
+                  round2Failed(e);
+                }
+                const rec = await recordGoals(goals2);
+                if (rec.budget) c.degraded.add('model-budget');
+                round2 = rec.adopted;
+              } else if (screens.length > 0) {
+                let proposed2: Story[] = [];
+                try {
+                  progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
+                  proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining2 + 1, { screens, round: 2, ...(context.hints ? { hints: context.hints } : {}), signal: c.signal, onRetryError: retryFailed(2) });
+                } catch (e) {
+                  round2Failed(e);
+                }
+                if (proposed2.length > remaining2) {
+                  c.degraded.add('stories-budget');
+                  proposed2 = proposed2.slice(0, remaining2);
+                }
+                round2 = adopt(proposed2);
+              }
+              if (screens.length > 0) round2.push(...adoptBaseline(screens, remaining2 - round2.length));
+              budgetOk = await playAll(round2);
+            }
           }
         }
       }
@@ -833,8 +942,11 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     const base0: FindingsFile | null = existingFindings
       ? { area: existingFindings.area, findings: existingFindings.findings.map((f) => (f.status === 'fixed' && reopened.has(findingKey(f)) ? { ...f, status: 'new' as const } : f)) }
       : null;
-    const merged = mergeFindings(base0, o.area, confirmed.map((x) => x.cand.finding));
-    if (confirmed.length > 0 || existingFindings === null) await saveFindings(findingsFile, merged);
+    const mergedRaw = mergeFindings(base0, o.area, confirmed.map((x) => x.cand.finding));
+    const merged: FindingsFile = { area: mergedRaw.area, findings: clearAccepted(mergedRaw.findings, allLaws) };
+    // a law accepted since the last run: its findings lose `provisional` in the file too
+    const cleared = merged.findings.some((f, n) => f !== mergedRaw.findings[n]);
+    if (confirmed.length > 0 || existingFindings === null || cleared) await saveFindings(findingsFile, merged);
     const idByKey = new Map(merged.findings.map((f) => [findingKey(f), f]));
     for (const { cand, suite } of confirmed) {
       const m = idByKey.get(findingKey(cand.finding))!;
@@ -857,7 +969,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       oracle: { built, attempts, reused, refreshed },
       blindLaws,
       stories: { total: stories.length, played: played.length, notExecuted, oracleErrors },
-      findings: reportFindings.sort((a, b) => cmp(a.repeat, b.repeat) || sortFindings(a, b)),
+      findings: visibleFindings(reportFindings, allLaws).sort((a, b) => cmp(a.repeat, b.repeat) || sortFindings(a, b)),
     } as Partial<OracleReport> & Pick<OracleReport, 'oracle' | 'blindLaws'>);
   });
 }
@@ -896,9 +1008,13 @@ export async function runReplay(opts: ExploreRunOptions): Promise<OracleReport> 
     const sighted = new Set(rows.filter((r) => r.reason !== 'no-observes' && r.reason !== 'oracle-error').map((r) => r.lawId));
     const c: Ctx = { ...o, workDir, startedMs: Date.now(), oracle, sighted, degraded, partial: false };
 
+    // replay checks accepted laws only: a story without a single accepted law (e.g. a probe of a draft relation) is skipped
+    const acceptedIds = new Set(laws.map((l) => l.id));
+    const replayable = corpus.filter((s) => s.laws.some((id) => acceptedIds.has(id)));
+    if (replayable.length < corpus.length) progress(`Пропущено историй без принятых законов: ${corpus.length - replayable.length}`);
     const limit = o.cfg.budget.stories;
-    const stories = selectStories(corpus, limit);
-    if (stories.length < corpus.length) {
+    const stories = selectStories(replayable, limit);
+    if (stories.length < replayable.length) {
       c.partial = true;
       degraded.add('stories-budget');
     }
@@ -985,7 +1101,13 @@ export async function runReplay(opts: ExploreRunOptions): Promise<OracleReport> 
       for (const f of toSave?.findings ?? []) if (f.status === 'fixed' && reopened.has(findingKey(f))) f.status = 'new';
       toSave = mergeFindings(toSave, o.area, regressed.map((r) => r.finding));
     }
-    if (toSave && (fixedFindings.length > 0 || regressed.length > 0)) await saveFindings(findingsFile, toSave);
+    let cleared = false;
+    if (toSave) {
+      const findings = clearAccepted(toSave.findings, o.laws);
+      cleared = findings.some((f, n) => f !== toSave!.findings[n]);
+      toSave = { area: toSave.area, findings };
+    }
+    if (toSave && (fixedFindings.length > 0 || regressed.length > 0 || cleared)) await saveFindings(findingsFile, toSave);
     if (regressed.length > 0 && toSave) {
       // настоящий id регрессии назначает mergeFindings (у переоткрытой находки он прежний)
       const idByKey = new Map(toSave.findings.map((f) => [findingKey(f), f.id]));
@@ -1008,7 +1130,7 @@ export async function runReplay(opts: ExploreRunOptions): Promise<OracleReport> 
       oracle: { built: true, attempts: 0, reused: true, refreshed: false },
       blindLaws,
       stories: { total: stories.length, played: playedCount, notExecuted, oracleErrors },
-      findings: reportFindings.sort((a, b) => cmp(a.repeat, b.repeat) || sortFindings(a, b)),
+      findings: visibleFindings(reportFindings, o.laws).sort((a, b) => cmp(a.repeat, b.repeat) || sortFindings(a, b)),
       fixedFindings,
       counts: { known, fixed: fixedFindings.length, regressed: regressed.length },
       context: { truncated: [] },

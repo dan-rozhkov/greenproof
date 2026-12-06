@@ -144,15 +144,15 @@ export function mergeFindings(existing: FindingsFile | null, area: string, found
 }
 
 /** Hides findings of rejected laws; clears `provisional` once the law is accepted. */
-export function visibleFindings(findings: Finding[], laws: Law[]): Finding[] {
+export function visibleFindings<F extends { law: string; provisional?: true }>(findings: F[], laws: Law[]): F[] {
   const status = new Map(laws.map((l) => [l.id, l.status]));
-  const out: Finding[] = [];
+  const out: F[] = [];
   for (const f of findings) {
     const st = status.get(f.law);
     if (st === 'rejected') continue;
     if (st === 'accepted' && f.provisional) {
       const { provisional: _p, ...rest } = f;
-      out.push(rest);
+      out.push(rest as F);
     } else out.push(f);
   }
   return out;

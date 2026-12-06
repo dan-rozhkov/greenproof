@@ -75,16 +75,23 @@ const lawView = (l: Law) =>
     : { id: l.id, text: l.text, endpoints: l.endpoints, observes: l.observes };
 
 export const MAX_EXCERPTS_PER_LAW = 3;
+/** Total aria budget of all excerpts (4 × MAX_SCREEN_ARIA_CHARS): beyond it observations keep path and net but lose aria. */
+export const MAX_EXCERPTS_ARIA_CHARS = 16_000;
 
-/** Per relation law: the recorded slice from the first fill of the input to the first observation after the save, for the oracle to find `output`. */
+/**
+ * Per relation law: the recorded slice from the first fill of the input to the first observation after the save, for the oracle to find `output`.
+ * Stories listed in `law.stories` come first, then any other played story with the input (draft relations of past runs name old ids).
+ */
 export function relationExcerpts(laws: Law[], played: PlayedRec[]): { law: string; story: string; steps: Step[]; observations: Observation[] }[] {
   const out: { law: string; story: string; steps: Step[]; observations: Observation[] }[] = [];
+  let ariaLeft = MAX_EXCERPTS_ARIA_CHARS;
   for (const law of laws) {
     if (!isRelation(law) || !law.input) continue;
+    const listed = (p: PlayedRec): boolean => !!law.stories?.includes(p.story.id);
+    const ordered = [...played.filter(listed), ...played.filter((p) => !listed(p))];
     let n = 0;
-    for (const { story, recorded } of played) {
+    for (const { story, recorded } of ordered) {
       if (n >= MAX_EXCERPTS_PER_LAW) break;
-      if (law.stories && !law.stories.includes(story.id)) continue;
       const f = inputFills(law, recorded);
       if (!f) continue;
       const to = f.save + 1;
@@ -92,7 +99,15 @@ export function relationExcerpts(laws: Law[], played: PlayedRec[]): { law: strin
         law: law.id,
         story: story.id,
         steps: recorded.steps.slice(f.fills[0]!, to),
-        observations: recorded.observations.slice(f.fills[0]!, to).map((o) => ({ ...o, aria: o.aria.length <= MAX_SCREEN_ARIA_CHARS ? o.aria : o.aria.slice(0, MAX_SCREEN_ARIA_CHARS) + TRUNCATED_MARK })),
+        observations: recorded.observations.slice(f.fills[0]!, to).map((o) => {
+          const aria = o.aria.length <= MAX_SCREEN_ARIA_CHARS ? o.aria : o.aria.slice(0, MAX_SCREEN_ARIA_CHARS) + TRUNCATED_MARK;
+          if (aria.length > ariaLeft) {
+            ariaLeft = 0;
+            return { ...o, aria: TRUNCATED_MARK };
+          }
+          ariaLeft -= aria.length;
+          return { ...o, aria };
+        }),
       });
       n++;
     }
