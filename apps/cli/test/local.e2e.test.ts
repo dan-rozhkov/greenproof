@@ -77,6 +77,18 @@ describe('greenproof run: мягкая остановка', () => {
   });
 });
 
+describe('greenproof run: SIGTERM', () => {
+  it('SIGTERM всегда жёсткий: отчёта нет, код 143', { timeout: 300_000 }, async () => {
+    const out = join(tmp, 'out-term');
+    const p = start(out);
+    await p.waitFor(/Оценка: \d+/);
+    p.child.kill('SIGTERM');
+    expect(await p.exit, p.output()).toBe(143);
+    expect(p.output()).not.toContain('Останавливаюсь');
+    expect(existsSync(join(out, 'report.json'))).toBe(false);
+  });
+});
+
 describe('greenproof run --changed', () => {
   it('гоняет поломки только для изменённого spec, остальные — not_targeted', { timeout: 300_000 }, async () => {
     const copy = join(tmp, 'suite-changed');
@@ -194,6 +206,22 @@ describe('greenproof check: сбои запуска', () => {
     expect(r.code, r.out).toBe(2);
     expect(r.out).toContain('playwright.config');
     expect(r.out).not.toContain('Внутренняя ошибка');
+  });
+
+  it('SIGINT во время check: первый же сигнал останавливает, код 130', { timeout: 120_000 }, async () => {
+    const d = await mk('slow-check', 'app:\n  base_url: http://localhost:${FRONT_PORT}\nrun:\n  command: sleep 60\n');
+    const child = spawn('node', [cli, 'check', d], { env: { ...process.env, FRONT_PORT: new URL(demo.front).port }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let ready!: () => void;
+    const started = new Promise<void>((r) => { ready = r; });
+    const onData = (b: Buffer) => { out += b.toString(); if (/Не Playwright/.test(out)) ready(); };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    const exit = new Promise<number | null>((res) => child.on('exit', (c) => res(c)));
+    await started;
+    await new Promise((r) => setTimeout(r, 1500)); // команда уже запущена
+    child.kill('SIGINT');
+    expect(await exit, out).toBe(130);
   });
 
   it('run.reset упал: код 2', { timeout: 120_000 }, async () => {

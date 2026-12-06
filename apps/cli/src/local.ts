@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
 import { ProxyAgent } from 'undici';
-import { checkStand, killAllActive, type Report, type StandCheck, type loadConfig } from '@greenproof/engine';
+import { checkStand, isLoopbackUrl, killAllActive, type Report, type StandCheck, type loadConfig } from '@greenproof/engine';
 
 /** Ошибка конфигурации или использования: код выхода 2. */
 export class UserError extends Error {}
@@ -108,11 +108,17 @@ export interface StopHandlers {
   dispose(): void;
 }
 
+/** Мягкая остановка (SIGINT → частичный отчёт) — только интерактивному прогону: терминал или локальный dev-сервер; иначе первый сигнал жёсткий, как до режима local. */
+export function softStopAllowed(o: { isTTY: boolean; baseUrl: string }): boolean {
+  return o.isTTY || isLoopbackUrl(o.baseUrl);
+}
+
 /**
  * Первый сигнал — мягкая остановка, второй — жёсткая, третий — немедленный выход (код 130/143).
- * До конца baseline движок трактует `stop` как `hard`.
+ * SIGTERM и не-интерактивный прогон (`soft: false`) — сразу жёсткая остановка. До конца baseline движок трактует `stop` как `hard`.
  */
-export function installStopHandlers(opts: { onForceExit?: () => void } = {}): StopHandlers {
+export function installStopHandlers(opts: { onForceExit?: () => void; soft?: boolean } = {}): StopHandlers {
+  const soft = opts.soft ?? true;
   const stop = new AbortController();
   const hard = new AbortController();
   let first: NodeJS.Signals | undefined;
@@ -120,7 +126,8 @@ export function installStopHandlers(opts: { onForceExit?: () => void } = {}): St
   let escalated = false;
   const onSignal = (sig: NodeJS.Signals) => {
     count++;
-    if (escalated && count === 1) {
+    // SIGTERM всегда жёсткий (так его ждут оркестраторы и CI); SIGINT — только при soft
+    if ((escalated || !soft || sig === 'SIGTERM') && count === 1) {
       first = sig;
       hard.abort();
     } else if (count === 1) {

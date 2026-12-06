@@ -79,6 +79,7 @@ export async function runCheck(dirArg: string, o: CheckOptions): Promise<number>
 
   const workDir = await mkdtemp(join(tmpdir(), 'greenproof-check-'));
   const handlers = installStopHandlers({ onForceExit: () => { void rm(workDir, { recursive: true, force: true }); } });
+  handlers.escalate(); // у check нет частичного отчёта: первый сигнал сразу жёсткий
   let r: ProbeResult;
   try {
     r = await runProbe({
@@ -101,6 +102,12 @@ export async function runCheck(dirArg: string, o: CheckOptions): Promise<number>
   } finally {
     handlers.dispose();
     await rm(workDir, { recursive: true, force: true });
+  }
+
+  if (handlers.signalled()) {
+    // жёсткий abort убивает команду, runProbe возвращает результат с кодом null: это остановка, а не сбой запуска
+    console.error('Прервано');
+    return handlers.signalled() === 'SIGTERM' ? 143 : 130;
   }
 
   const appRequests = r.hosts.filter((h) => h.app).reduce((n, h) => n + h.requests, 0);

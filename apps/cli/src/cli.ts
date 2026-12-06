@@ -32,7 +32,7 @@ import {
 } from '@greenproof/engine';
 import { runCheck } from './check.js';
 import { runInit } from './init.js';
-import { UserError, changedTestFiles, confirmEstimate, defaultBaseRef, gitBase, installStopHandlers, localSummaryLines, openReport, probeStand, shouldOpenReport, stopExitCode } from './local.js';
+import { UserError, changedTestFiles, confirmEstimate, defaultBaseRef, gitBase, installStopHandlers, localSummaryLines, openReport, probeStand, shouldOpenReport, softStopAllowed, stopExitCode } from './local.js';
 import {
   LoginError,
   ModelAuthError,
@@ -294,7 +294,7 @@ program
     }
     const proxyPort = parsePort(process.env.GREENPROOF_PROXY_PORT);
     const workDir = await mkdtemp(join(tmpdir(), 'greenproof-run-'));
-    const handlers = installStopHandlers({ onForceExit: () => { if (!o.keepWork) rmSync(workDir, { recursive: true, force: true }); } });
+    const handlers = installStopHandlers({ soft: softStopAllowed({ isTTY: process.stdin.isTTY === true, baseUrl: config.app.base_url }), onForceExit: () => { if (!o.keepWork) rmSync(workDir, { recursive: true, force: true }); } });
     let finished: Report | undefined;
     try {
       const report = await runSensitivity({ dir, config, workDir, signal: handlers.hard, stop: handlers.stop, onEstimate: (e) => confirmEstimate(e, { yes: o.yes === true }), ...(proxyPort !== undefined ? { proxyPort } : {}), ...(egressProxy ? { egressProxy } : {}), ...(targetFiles !== undefined ? { targetFiles } : {}), ...(standAuth ? { standAuth } : {}) });

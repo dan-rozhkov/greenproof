@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { Report } from '@greenproof/engine';
-import { installStopHandlers, changedTestFiles, defaultBaseRef, localSummaryLines, shouldOpenReport, stopExitCode } from '../src/local.js';
+import { installStopHandlers, changedTestFiles, defaultBaseRef, localSummaryLines, shouldOpenReport, softStopAllowed, stopExitCode } from '../src/local.js';
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, stdio: 'pipe' }).toString();
 function repo(branch: string | null): string {
@@ -132,5 +132,30 @@ describe('installStopHandlers.escalate', () => {
     expect(b.signalled()).toBe('SIGTERM');
     expect(stopExitCode(b.signalled(), { partial_reason: undefined as never }, b.hard.aborted)).toBe(143);
     b.dispose();
+  });
+});
+
+describe('softStopAllowed и режим сигналов', () => {
+  it('мягкая остановка: TTY или loopback', () => {
+    expect(softStopAllowed({ isTTY: true, baseUrl: 'https://staging.example.com' })).toBe(true);
+    expect(softStopAllowed({ isTTY: false, baseUrl: 'http://localhost:3000' })).toBe(true);
+    expect(softStopAllowed({ isTTY: false, baseUrl: 'https://staging.example.com' })).toBe(false);
+  });
+  it('soft: false — первый SIGINT сразу жёсткий', () => {
+    const o = console.error; console.error = () => {};
+    const h = installStopHandlers({ soft: false });
+    process.emit('SIGINT');
+    console.error = o;
+    expect(h.hard.aborted).toBe(true);
+    expect(h.signalled()).toBe('SIGINT');
+    h.dispose();
+  });
+  it('SIGTERM жёсткий даже при soft', () => {
+    const o = console.error; console.error = () => {};
+    const h = installStopHandlers({ soft: true });
+    process.emit('SIGTERM');
+    console.error = o;
+    expect(h.hard.aborted).toBe(true);
+    h.dispose();
   });
 });
