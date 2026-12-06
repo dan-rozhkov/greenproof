@@ -109,7 +109,7 @@ describe('renderExploreHtml', () => {
     expect(html).not.toMatch(/https?:\/\//);
   });
   it('все причины переведены', () => {
-    const reasons = ['source-not-in-context', 'json-path-not-observed', 'screen-not-observed', 'no-observable-facts', 'endpoint-not-observed', 'over-limit', 'json-path-unsupported'];
+    const reasons = ['source-not-in-context', 'json-path-not-observed', 'screen-not-observed', 'no-observable-facts', 'endpoint-not-observed', 'over-limit', 'json-path-unsupported', 'snapshot-literal', 'input-not-observed', 'no-save', 'duplicate'];
     const r = base();
     r.dropped = reasons.map((reason) => ({ text: 't', reason }));
     r.droppedObserves = [];

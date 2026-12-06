@@ -3,6 +3,7 @@ import { mkdtemp, writeFile, readFile, rm, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadLaws, saveLaws, lawsPath, mergeDraft, activeLaws, parseObserveNet, type Law, type LawsFile } from '../src/laws.js';
+import { MAX_RELATIONS } from '../src/relation.js';
 
 let dir: string;
 beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'gp-laws-')); });
@@ -230,5 +231,16 @@ describe('relation laws', () => {
   it('activeLaws: принятые и черновые relation', () => {
     const laws = [law('L1', 'accepted'), law('L2', 'draft'), rel('L3', 'draft'), rel('L4', 'rejected')];
     expect(activeLaws(laws).map((l) => l.id)).toEqual(['L1', 'L3']);
+  });
+
+  it('activeLaws: черновых отношений не больше MAX_RELATIONS, старые остаются в файле, но не активны', () => {
+    const drafts = Array.from({ length: MAX_RELATIONS + 2 }, (_, i) => rel(`L${i + 2}`, 'draft'));
+    const laws = [law('L1', 'accepted'), ...drafts];
+    const ids = activeLaws(laws).map((l) => l.id);
+    expect(ids).toHaveLength(1 + MAX_RELATIONS);
+    expect(ids).toContain('L1');
+    expect(ids).not.toContain('L2');
+    expect(ids).not.toContain('L3');
+    expect(ids).toContain(`L${MAX_RELATIONS + 3}`);
   });
 });

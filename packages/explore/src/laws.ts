@@ -5,6 +5,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { z } from 'zod';
 import { AREA_NAME_RE } from './config.js';
 import type { Locator } from './observe.js';
+import { MAX_RELATIONS } from './relation.js';
 
 export interface Probe { same?: string[]; values?: string[] }
 export interface RelationInput { page: string; locator: Locator }
@@ -160,8 +161,15 @@ const norm = (s: string): string => s.trim().toLowerCase();
 export const isRelation = (l: Law): boolean => l.kind === 'relation';
 
 /** Accepted laws plus draft relations (drafts of facts are not active). */
+/**
+ * Laws the oracle sees in a run: accepted laws and draft relations. Draft relations are capped at MAX_RELATIONS: only the
+ * newest ones (highest id) stay active; older draft relations beyond the cap stay in the laws file as drafts but take no
+ * part in this run (no oracle payload, no probes, no provisional findings) until a human accepts or rejects newer ones.
+ */
 export function activeLaws(laws: Law[]): Law[] {
-  return laws.filter((l) => l.status === 'accepted' || (l.status === 'draft' && isRelation(l)));
+  const drafts = laws.filter((l) => l.status === 'draft' && isRelation(l)).sort((a, b) => idNum(b.id) - idNum(a.id));
+  const kept = new Set(drafts.slice(0, MAX_RELATIONS).map((l) => l.id));
+  return laws.filter((l) => l.status === 'accepted' || kept.has(l.id));
 }
 
 /**

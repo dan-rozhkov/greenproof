@@ -120,6 +120,7 @@ const BLIND_RU: Record<string, string> = {
   'no-observes': 'у закона нет наблюдаемых фактов',
   'no-consistent-detected': 'оракул не заметил согласованную порчу: ожидание берётся из ответа?',
   'oracle-error': 'оракул упал или не построен',
+  'no-input-story': 'нет проигранной истории, где вводится поле закона',
 };
 
 const SUITE_REASON_RU: Record<string, string> = {
@@ -139,7 +140,7 @@ const DEGRADED_RU: Record<OracleReport['degraded'][number], string> = {
   'context-truncated': 'контекст урезан',
   'oracle-not-built': 'оракул не построен за 3 попытки',
   'agent-unavailable': 'модель браузерного агента недоступна: истории написала модель области (explore.stories: model)',
-  relations: 'законы-отношения не получены (ошибка модели): пробы ввода не проиграны',
+  relations: 'новые законы-отношения в этом прогоне не составлены (ошибка модели); прежние черновые отношения и их пробы могли проиграться',
 };
 
 const STATUS_RU: Record<string, string> = { new: 'новый — проверьте', confirmed: 'подтверждён', fixed: 'починен', false_alarm: 'ложная тревога' };

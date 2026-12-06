@@ -26,9 +26,9 @@ import { ORACLE_STEP_FORMAT, OracleError, checkStory, compileOracle, oraclePath,
 import { OracleReportSchema, stepSchema, type OracleReport, type ReportFinding } from './oracle-report.js';
 import { playStory, type PlayOptions, type PlayResult, type Story } from './player.js';
 import type { recordGoal } from './recorder.js';
-import { MAX_PROBES_PER_RUN, probeStories, saveIndex } from './relation.js';
+import { MAX_PROBES_PER_RUN, MAX_RELATIONS, probeSeqSeed, probeStories, saveIndex } from './relation.js';
 import { draftRelations, type PlayedRec } from './relations-draft.js';
-import { FINAL_SELF_CHECK_BUDGET_MS, selfCheck, type SelfCheckRow } from './selfcheck.js';
+import { FINAL_SELF_CHECK_BUDGET_MS, selfCheck, type BlindReason, type SelfCheckRow } from './selfcheck.js';
 import { checkSuite, type CheckSuiteOptions, type SuiteVerdict } from './suitecheck.js';
 import { walkArea, type WalkResult } from './walk.js';
 
@@ -310,10 +310,51 @@ export function finalSelfCheck(
     const pending = laws.filter((l) => eligible.has(l.id) && !rows.get(l.id)?.sighted);
     if (pending.length === 0) break;
     if (Date.now() >= deadline) { exhausted = true; break; }
-    for (const r of selfCheck(oracle, pending, rec, { deadline })) if (r.sighted) rows.set(r.lawId, r);
+    for (const r of selfCheck(oracle, pending, rec, { deadline })) {
+      const cur = rows.get(r.lawId);
+      if (r.sighted) rows.set(r.lawId, r);
+      // a relation blind on the walk for lack of its input, whose input a story had: the story's reason is the telling one
+      else if (cur?.reason === 'no-input-story' && r.reason !== 'no-input-story') rows.set(r.lawId, r);
+    }
   }
   if (Date.now() >= deadline && laws.some((l) => eligible.has(l.id) && !rows.get(l.id)?.sighted)) exhausted = true;
   return { rows: laws.map((l) => rows.get(l.id)!), exhausted };
+}
+
+/** Blind reasons by how much they tell: a check that ran on the law's input beats "no input story". */
+const BLIND_RANK: Record<BlindReason, number> = { 'no-input-story': 0, 'oracle-error': 1, 'no-consistent-detected': 2, 'no-observes': 3 };
+const betterBlind = (a: BlindReason | undefined, b: BlindReason | undefined): BlindReason | undefined =>
+  a === undefined ? b : b === undefined ? a : BLIND_RANK[b] > BLIND_RANK[a] ? b : a;
+
+/**
+ * Self-check of relation laws on played recordings: a relation is sighted when the oracle notices its input corruption on
+ * at least one recording. An unsighted relation carries the most telling reason seen: `no-consistent-detected` once any
+ * recording had its input, `no-input-story` only when none had. Shared deadline `budgetMs` as in finalSelfCheck: relations
+ * left unchecked when it passes are blind with `oracle-error` (unless a recording already gave a better reason).
+ */
+export function relationSelfCheck(
+  oracle: CompiledOracle,
+  relations: Law[],
+  recordings: { steps: Step[]; observations: Observation[] }[],
+  budgetMs: number = FINAL_SELF_CHECK_BUDGET_MS,
+): { rows: Map<string, SelfCheckRow>; exhausted: boolean } {
+  const rows = new Map<string, SelfCheckRow>(relations.map((l) => [l.id, { lawId: l.id, sighted: false, reason: 'no-input-story' }]));
+  const deadline = Date.now() + budgetMs;
+  let exhausted = false;
+  for (const rec of recordings) {
+    if (rec.observations.length === 0) continue;
+    const pending = relations.filter((l) => !rows.get(l.id)!.sighted);
+    if (pending.length === 0) break;
+    if (Date.now() >= deadline) { exhausted = true; break; }
+    for (const r of selfCheck(oracle, pending, rec, { deadline })) {
+      const cur = rows.get(r.lawId)!;
+      rows.set(r.lawId, r.sighted ? r : { lawId: r.lawId, sighted: false, reason: betterBlind(cur.reason, r.reason)! });
+    }
+  }
+  if (exhausted) {
+    for (const [id, r] of rows) if (!r.sighted && r.reason === 'no-input-story') rows.set(id, { lawId: id, sighted: false, reason: 'oracle-error' });
+  }
+  return { rows, exhausted };
 }
 
 const SELF_CHECK_EXHAUSTED = `Предупреждение: самопроверка по историям не уложилась в ${FINAL_SELF_CHECK_BUDGET_MS / 1000} с; непроверенные законы остались слепыми`;
@@ -623,15 +664,31 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     };
 
     const playedRecs = (): PlayedRec[] => played.map((p) => ({ story: p.story, recorded: p.res.recorded }));
-    const relationSightedOnPlayed = (oracle: CompiledOracle, law: Law): boolean =>
-      played.some((p) => p.res.recorded.observations.length > 0 && selfCheck(oracle, [law], p.res.recorded)[0]?.sighted === true);
+    /** Relation self-check on the played recordings, cached per oracle (and per played count / relation set). */
+    const relCache = new WeakMap<CompiledOracle, { key: string; rows: Map<string, SelfCheckRow> }>();
+    const relationRowsOnPlayed = (oracle: CompiledOracle): Map<string, SelfCheckRow> => {
+      const rels = laws.filter(isRelation);
+      const key = `${played.length}|${rels.map((l) => l.id).join(',')}`;
+      const hit = relCache.get(oracle);
+      if (hit?.key === key) return hit.rows;
+      const { rows: r, exhausted } = relationSelfCheck(oracle, rels, played.map((p) => p.res.recorded));
+      if (exhausted) progress(SELF_CHECK_EXHAUSTED);
+      relCache.set(oracle, { key, rows: r });
+      return r;
+    };
 
     /** Swaps in the refreshed oracle: self-check, candidates and oracle errors are recomputed on the recorded walk and stories (no replay). */
     const adoptOracle = (next: CompiledOracle): void => {
       c.oracle = next;
-      // facts: as on the walk; relations: sighted only when sighted on at least one played recording
-      const relSighted = new Set(laws.filter((l) => isRelation(l) && relationSightedOnPlayed(next, l)).map((l) => l.id));
-      rows = selfCheck(next, laws, recorded).map((r) => (relSighted.has(r.lawId) ? { lawId: r.lawId, sighted: true } : r));
+      // facts: as on the walk; relations: sighted only when sighted on at least one played recording, otherwise blind with
+      // the most telling reason of the walk and the played recordings (input seen but corruption missed: no-consistent-detected)
+      const relRows = relationRowsOnPlayed(next);
+      const relSighted = new Set([...relRows.values()].filter((r) => r.sighted).map((r) => r.lawId));
+      rows = selfCheck(next, laws, recorded).map((r) => {
+        const rel = relRows.get(r.lawId);
+        if (!rel || r.sighted) return r;
+        return rel.sighted ? rel : { lawId: r.lawId, sighted: false, reason: betterBlind(r.reason, rel.reason)! };
+      });
       const relIds = new Set(laws.filter(isRelation).map((l) => l.id));
       sighted = new Set([...sightedOf(rows.filter((r) => !relIds.has(r.lawId))), ...relSighted]);
       c.sighted = sighted;
@@ -772,10 +829,21 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
           newRelations.push(...fresh);
           const known = new Set(allLaws.map((l) => l.id));
           allLaws = [...allLaws, ...fresh.filter((l) => !known.has(l.id))];
-          laws = [...laws, ...fresh];
-          for (const l of fresh) provisional.add(l.id);
+          // at most MAX_RELATIONS draft relations stay active (activeLaws): the oldest ones beyond the cap leave this run
+          const wasActive = new Set(laws.map((l) => l.id));
+          laws = activeLaws([...laws, ...fresh]);
+          const active = new Set(laws.map((l) => l.id));
+          const retired = [...wasActive].filter((id) => !active.has(id));
+          if (retired.length > 0) {
+            rows = rows.filter((r) => active.has(r.lawId));
+            for (const id of retired) sighted.delete(id);
+            sightedLaws = laws.filter((l) => sighted.has(l.id));
+            progress(`Отношения: черновых отношений больше ${MAX_RELATIONS}, в этом прогоне не участвуют старые: ${retired.join(', ')}`);
+          }
+          const freshActive = fresh.filter((l) => active.has(l.id));
+          for (const l of freshActive) provisional.add(l.id);
           // the round-1 oracle does not know them: blind until an oracle is adopted and sees them on a recording
-          rows.push(...selfCheck(c.oracle, fresh, recorded));
+          rows.push(...selfCheck(c.oracle, freshActive, recorded));
         }
         progress(`Отношения: ${kept} (отброшено ${dropped.length + drafts.length - kept})`);
       } catch (e) {
@@ -878,11 +946,11 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       const sources = playedRecs().filter((p) => !p.story.probe);
       let room = Math.min(MAX_PROBES_PER_RUN, limit - stories.length);
       // the suffix counter continues past probes already in the corpus: a stand without reset keeps the records unique
-      let seq = corpus.filter((s) => s.probe).length;
+      let seq = probeSeqSeed(corpus);
       const nextSeq = (): number => ++seq;
       const probes: Story[] = [];
       for (const law of laws.filter(isRelation)) {
-        const seen = sighted.has(law.id) && relationSightedOnPlayed(c.oracle, law);
+        const seen = sighted.has(law.id) && relationRowsOnPlayed(c.oracle).get(law.id)?.sighted === true;
         const built = seen && room > 0 ? probeStories(law, sources, { reset: !!o.cfg.reset, nextId: () => '', max: room, nextSeq }) : [];
         const adopted = adopt(built);
         room -= adopted.length;

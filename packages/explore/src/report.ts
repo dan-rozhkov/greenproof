@@ -82,6 +82,10 @@ const REASON_RU: Record<string, string> = {
   'endpoint-not-observed': 'эндпоинта нет в образцах обхода',
   'over-limit': 'сверх лимита законов',
   'json-path-unsupported': 'JSON-путь такого вида не поддерживается',
+  'snapshot-literal': 'в законе конкретное значение со снимка обхода, а не правило',
+  'input-not-observed': 'шага ввода нет в проигранных историях',
+  'no-save': 'после ввода не было сохранения',
+  duplicate: 'повторяет существующий закон или черновое отношение того же поля',
 };
 const reasonRu = (r: string): string => REASON_RU[r] ?? r;
 

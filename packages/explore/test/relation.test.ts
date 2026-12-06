@@ -6,7 +6,7 @@ import { loadStories, saveStory } from '../src/explore.js';
 import type { Law } from '../src/laws.js';
 import type { Observation, Step } from '../src/observe.js';
 import type { Story } from '../src/player.js';
-import { MAX_PROBES_PER_LAW, inputCorruptions, inputFills, locatorKey, probeStories, saveIndex } from '../src/relation.js';
+import { MAX_PROBES_PER_LAW, inputCorruptions, inputFills, locatorKey, probeSeqSeed, probeStories, saveIndex } from '../src/relation.js';
 
 const loc = { kind: 'label', value: 'Hours' } as const;
 const obs = (net: Observation['net'] = [], aria = ''): Observation => ({ path: '/hours', aria, net });
@@ -112,6 +112,20 @@ describe('relation helpers', () => {
     expect(a.length).toBeLessThanOrEqual(3);
     const b = inputCorruptions(law([]), r);
     expect((b[0]![1] as { value: string }).value).toBe('4.40');
+  });
+});
+
+describe('probeSeqSeed', () => {
+  const probe = (id: string, values: string[]): Story => ({
+    id, laws: ['L1'], probe: { law: 'L1', of: 'S1', value: '1' },
+    steps: values.map((value) => ({ kind: 'fill', locator: { kind: 'label', value: 'Name' }, value }) as Step),
+  });
+  it('highest p<n> suffix in probe fill values, fallback: probe count', () => {
+    expect(probeSeqSeed([])).toBe(0);
+    expect(probeSeqSeed([probe('S2', ['Task']), probe('S3', ['Task'])])).toBe(2);
+    expect(probeSeqSeed([probe('S2', ['Task p7']), probe('S3', ['Task p3', 'x'])])).toBe(7);
+    // non-probe stories are ignored
+    expect(probeSeqSeed([{ ...probe('S4', ['Task p40']), probe: undefined }, probe('S5', ['Task p2'])])).toBe(2);
   });
 });
 

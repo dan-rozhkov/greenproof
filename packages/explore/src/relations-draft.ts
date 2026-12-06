@@ -33,7 +33,7 @@ export const RELATIONS_SYSTEM_PROMPT = `Ты помогаешь описать �
 - Если наблюдение после сохранения (after, agent.answer) противоречит правилу, это кандидат в баг, а не повод поменять правило: правило не подгоняется под наблюдение. Не записывай наблюдённое значение как норму.
 - probes — значения для проверки ввода: группы same (один смысл в разных форматах, которые поле по общепринятому смыслу должно принимать) и values (граничные): ноль, предел, дроби, не представимые точно в двоичном виде (0.1, 0.2, 1.15, 3.4), границы округления. Не больше 8 значений на закон.
 - examples — примеры для человека вида "2.5 → 2:30", не ожидания.
-- laws — уже известные законы (с id, видом и статусом): принятые и отклонённые не предлагай повторно. Законы-факты, которым отношение противоречит, перечисли своими id в conflicts (они не отключаются, а показываются как «под вопросом»).
+- laws — уже известные законы (с id, видом и статусом): существующие отношения любого статуса (принятые, черновые, отклонённые) не предлагай повторно и не перефразируй; поле, по которому уже есть черновое отношение, пропусти. Законы-факты, которым отношение противоречит, перечисли своими id в conflicts (они не отключаются, а показываются как «под вопросом»).
 - Не обобщай свойства набора данных; без визуала, скорости и безопасности.`;
 
 const MAX_PAYLOAD_STORIES = 12;
@@ -155,9 +155,13 @@ export async function draftRelations(
   const texts = new Set(laws.map((l) => norm(l.text)));
   const rules = new Set<string>();
   const ruleKey = (loc: string, rule: string): string => `${loc}\n${norm(rule)}`;
+  // one draft relation per field at a time: a new draft for a field that already has a draft relation is a duplicate
+  // (a rephrased rule would otherwise pile up as another active draft every run)
+  const draftFields = new Set<string>();
   for (const l of laws) {
     const k = l.input && locatorKey({ kind: 'fill', locator: l.input.locator, value: '' });
     if (isRelation(l) && k && l.rule) rules.add(ruleKey(k, l.rule));
+    if (isRelation(l) && k && l.status === 'draft') draftFields.add(k);
   }
   const drafts: Draft[] = [];
   const dropped: { text: string; reason: string }[] = [];
@@ -181,8 +185,9 @@ export async function draftRelations(
       drop('no-save');
       continue;
     }
-    const key = ruleKey(locatorKey(step)!, r.rule);
-    if (texts.has(norm(r.text)) || rules.has(key)) {
+    const field = locatorKey(step)!;
+    const key = ruleKey(field, r.rule);
+    if (texts.has(norm(r.text)) || rules.has(key) || draftFields.has(field)) {
       drop('duplicate');
       continue;
     }
@@ -192,6 +197,7 @@ export async function draftRelations(
     }
     texts.add(norm(r.text));
     rules.add(key);
+    draftFields.add(field);
     const probes = limitProbes(r.probes);
     drafts.push({
       text: r.text,

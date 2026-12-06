@@ -3,7 +3,7 @@ import type { z } from 'zod';
 import type { AreaContext } from '../src/context.js';
 import type { Law } from '../src/laws.js';
 import type { ModelClient } from '../src/model.js';
-import type { Observation, Step } from '../src/observe.js';
+import type { Locator, Observation, Step } from '../src/observe.js';
 import { draftRelations, RELATIONS_SYSTEM_PROMPT, type PlayedRec } from '../src/relations-draft.js';
 import { MAX_RELATIONS } from '../src/relation.js';
 
@@ -12,10 +12,10 @@ const hours = { kind: 'label', value: 'Hours' } as const;
 const obs = (path: string, net: Observation['net'] = [], aria = '- main'): Observation => ({ path, aria, net });
 const save = [{ method: 'POST', path: '/api/t', status: 201, json: { seconds: 12240 } }];
 
-function rec(id: string, value: string, withSave = true, agent?: string): PlayedRec {
+function rec(id: string, value: string, withSave = true, agent?: string, locator: Locator = hours): PlayedRec {
   const steps: Step[] = [
     { kind: 'goto', path: '/tasks' },
-    { kind: 'fill', locator: hours, value },
+    { kind: 'fill', locator, value },
     { kind: 'click', role: 'button', name: 'Save' },
   ];
   return {
@@ -63,9 +63,11 @@ describe('draftRelations', () => {
     expect(dropped).toEqual([{ text: 'b', reason: 'source-not-in-context' }]);
   });
   it('больше MAX_RELATIONS — over-limit; пробы сверх 8 обрезаются', async () => {
-    const many = Array.from({ length: MAX_RELATIONS + 1 }, (_, i) => rel({ text: `t${i}`, rule: `r${i}` }));
+    // one draft per field: each relation reads its own field
+    const fields = Array.from({ length: MAX_RELATIONS + 1 }, (_, i) => rec(`F${i}`, '1', true, undefined, { kind: 'label', value: `Field${i}` }));
+    const many = Array.from({ length: MAX_RELATIONS + 1 }, (_, i) => rel({ text: `t${i}`, rule: `r${i}`, input: { story: `F${i}`, step: 1 } }));
     const bad = [rel({ text: 'b1', input: { story: 'S9', step: 1 } }), rel({ text: 'b2', input: { story: 'S9', step: 1 } })];
-    const r = await run([...bad, ...many]);
+    const r = await run([...bad, ...many], fields);
     expect(r.drafts).toHaveLength(MAX_RELATIONS);
     expect(r.dropped.filter((d) => d.reason === 'over-limit')).toEqual([{ text: `t${MAX_RELATIONS}`, reason: 'over-limit' }]);
     expect(r.dropped.filter((d) => d.reason === 'input-not-observed')).toHaveLength(2);
@@ -77,6 +79,19 @@ describe('draftRelations', () => {
     const { drafts, dropped } = await run([rel({ text: 'старый', rule: 'z' }), rel({ text: 'новый' })], undefined, [existing]);
     expect(drafts).toHaveLength(0);
     expect(dropped.map((d) => d.reason)).toEqual(['duplicate', 'duplicate']);
+  });
+  it('одно черновое отношение на поле: перефразированное правило для поля с черновиком — duplicate', async () => {
+    const draft: Law = { id: 'L1', kind: 'relation', status: 'draft', text: 'Часы показываются как ч:мм', endpoints: [], observes: [], source: 'domain', input: { page: '/tasks', locator: hours }, rule: 'часы в ч:мм', output: 'x' };
+    const { drafts, dropped } = await run([rel({ text: 'Время из часов в формат ч:мм', rule: 'переводит дробные часы в часы и минуты' })], undefined, [draft]);
+    expect(drafts).toHaveLength(0);
+    expect(dropped.map((d) => d.reason)).toEqual(['duplicate']);
+    // within one answer too: the second relation for the same field is a duplicate
+    const one = await run([rel(), rel({ text: 'другое', rule: 'округляет до минут' })]);
+    expect(one.drafts).toHaveLength(1);
+    expect(one.dropped.map((d) => d.reason)).toEqual(['duplicate']);
+    // an accepted relation of the field does not block a new draft with another rule
+    const accepted = await run([rel({ text: 'другое', rule: 'округляет до минут' })], undefined, [{ ...draft, status: 'accepted' }]);
+    expect(accepted.drafts).toHaveLength(1);
   });
   it('conflicts только из id существующих фактов', async () => {
     const fact: Law = { id: 'L2', status: 'accepted', text: 'f', endpoints: [], observes: [], source: 'hints' };
@@ -135,6 +150,6 @@ describe('draftRelations', () => {
     expect(JSON.stringify(cap.payload.stories)).not.toContain('sekret');
   });
   it('промпт', () => {
-    for (const s of ['функция ввода', 'domain', 'не подгоняется', '0.1']) expect(RELATIONS_SYSTEM_PROMPT).toContain(s);
+    for (const s of ['функция ввода', 'domain', 'не подгоняется', '0.1', 'любого статуса (принятые, черновые, отклонённые) не предлагай повторно и не перефразируй']) expect(RELATIONS_SYSTEM_PROMPT).toContain(s);
   });
 });

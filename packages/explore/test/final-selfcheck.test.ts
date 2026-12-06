@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { finalSelfCheck } from '../src/explore.js';
+import { finalSelfCheck, relationSelfCheck } from '../src/explore.js';
 import type { Law } from '../src/laws.js';
 import type { Observation, Step } from '../src/observe.js';
 import { checkStories, compileOracle, DEADLINE_ERROR } from '../src/oracle.js';
@@ -59,5 +59,37 @@ describe('итоговая самопроверка', () => {
     ]);
     expect(selfCheck(o, [law], rec, { deadline: t - 1 })).toEqual([{ lawId: 'L1', sighted: false, reason: 'oracle-error' }]);
     expect(Date.now() - t).toBeLessThan(500);
+  });
+});
+
+describe('самопроверка отношений на проигранных историях', () => {
+  const hoursObs = (cell?: string, seconds?: number): Observation => ({
+    path: '/hours',
+    aria: `- heading "Hours" [level=1]${cell ? `\n- table\n  - row\n    - cell "${cell}"` : ''}`,
+    net: seconds === undefined ? [] : [{ method: 'POST', path: '/api/hours', status: 201, json: { seconds } }],
+  });
+  const fill = (value: string): Step => ({ kind: 'fill', locator: { kind: 'label', value: 'Hours' }, value }) as Step;
+  const save = { kind: 'click', locator: { kind: 'role', role: 'button', name: 'Save' } } as Step;
+  const withInput = { steps: [{ kind: 'goto', path: '/hours' } as Step, fill('3.4'), save], observations: [hoursObs(), hoursObs(), hoursObs('3:24', 12240)] };
+  const noInput = { steps: [{ kind: 'goto', path: '/hours' } as Step, save], observations: [hoursObs(), hoursObs('3:24', 12240)] };
+  const rel: Law = {
+    id: 'L1', text: 'Hours typed become h:mm', status: 'draft', kind: 'relation', endpoints: ['POST /api/hours'], observes: [], source: 'relation',
+    input: { page: '/hours', locator: { kind: 'label', value: 'Hours' } }, probes: [{ same: ['3.4', '3:24'] }, { values: ['2'] }],
+  };
+
+  it('ввод был, порча не замечена — no-consistent-detected, а не no-input-story', async () => {
+    const o = await compileOracle(await src('hours-ignores-input'));
+    const { rows } = relationSelfCheck(o, [rel], [noInput, withInput]);
+    expect(rows.get('L1')).toEqual({ lawId: 'L1', sighted: false, reason: 'no-consistent-detected' });
+    expect(relationSelfCheck(o, [rel], [noInput]).rows.get('L1')).toEqual({ lawId: 'L1', sighted: false, reason: 'no-input-story' });
+    // finalSelfCheck: the walk's no-input-story gives way to the story's reason
+    const fin = finalSelfCheck(o, [rel], [{ lawId: 'L1', sighted: false, reason: 'no-input-story' }], [withInput], new Set(['L1']));
+    expect(fin.rows).toEqual([{ lawId: 'L1', sighted: false, reason: 'no-consistent-detected' }]);
+  });
+
+  it('честный оракул: зрячее; исчерпанный срок — непроверенные слепы с oracle-error', async () => {
+    const o = await compileOracle(await src('hours-honest'));
+    expect(relationSelfCheck(o, [rel], [withInput]).rows.get('L1')).toEqual({ lawId: 'L1', sighted: true });
+    expect(relationSelfCheck(o, [rel], [withInput], 0)).toEqual({ rows: new Map([['L1', { lawId: 'L1', sighted: false, reason: 'oracle-error' }]]), exhausted: true });
   });
 });

@@ -68,6 +68,13 @@ describe('отчёт оракула', () => {
     expect(html).toContain('Слепые законы');
   });
 
+  it('слепой закон без истории ввода и плашка relations — по-русски', () => {
+    const html = renderOracleHtml(report({ blindLaws: [{ lawId: 'L1', reason: 'no-input-story' }], degraded: ['relations'] }));
+    expect(html).not.toContain('no-input-story');
+    expect(html).toContain('нет проигранной истории, где вводится поле закона');
+    expect(html).toContain('новые законы-отношения в этом прогоне не составлены');
+  });
+
   it('суиты: тексты вердиктов', () => {
     expect(suiteText({ kind: 'catches', tests: ['a::b'] })).toContain('ловит');
     expect(suiteText({ kind: 'misses' })).toContain('не ловит');

@@ -34,6 +34,7 @@ import {
 } from '@greenproof/engine';
 import { runCheck } from './check.js';
 import { runInit } from './init.js';
+import { draftsNote, failOnHit, oracleSummary } from './oracle-summary.js';
 import { UserError, changedTestFiles, exploreWalkOptions, confirmEstimate, defaultBaseRef, gitBase, installStopHandlers, localSummaryLines, openReport, probeStand, shouldOpenReport, softStopAllowed, stopExitCode } from './local.js';
 import {
   LoginError,
@@ -396,36 +397,6 @@ function exploreSummary(r: ExploreReport, htmlPath: string, laws: boolean): stri
   return lines.join('\n');
 }
 
-function oracleSummary(r: OracleReport, htmlPath: string): string {
-  const main = r.findings.filter((f) => f.repeat === 'confirmed');
-  const doubtful = r.findings.length - main.length;
-  const lines = [pc.bold(`Оракул области ${r.area}${r.replay ? ' (повтор без модели)' : ''}: историй ${r.stories.played} из ${r.stories.total}, багов ${main.length}`)];
-  if (!r.oracle.built) lines.push(pc.yellow('Оракул не построен: законы проверить не удалось.'));
-  for (const f of main) {
-    lines.push(`${f.id} (закон ${f.law}, история ${f.story}): ${f.expected} -> ${f.actual}; ${suiteText(f.suite)}${f.replay === 'regressed' ? ' [регрессия]' : ''}`);
-  }
-  if (r.replay) lines.push(`Известных ${r.counts.known}, починено ${r.counts.fixed}, регрессий ${r.counts.regressed}`);
-  if (doubtful > 0) lines.push(`Сомнительных (не повторились): ${doubtful}`);
-  if (r.blindLaws.length > 0) lines.push(pc.yellow(`Слепых законов: ${r.blindLaws.map((b) => b.lawId).join(', ')} (находки по ним не показываются)`));
-  if (r.model.called) {
-    const m = r.model;
-    lines.push(`Модель ${m.id}: ${m.costKnown ? `$${m.spentUsd.toFixed(4)} из $${m.budgetUsd}` : 'стоимость неизвестна'}; ${m.spentTokens} токенов из ${m.budgetTokens}`);
-    for (const w of m.warnings) lines.push(pc.yellow(`Предупреждение модели: ${w}`));
-  }
-  if (r.degraded.includes('model-budget')) lines.push(pc.yellow('Бюджет модели исчерпан: отчёт частичный.'));
-  if (r.degraded.includes('no-reset')) lines.push(pc.yellow('Нет explore.reset: истории могли влиять друг на друга.'));
-  if (r.partial && !r.degraded.includes('model-budget')) lines.push(pc.yellow('Проверено частично: сработал один из бюджетов.'));
-  lines.push(`Отчёт: ${htmlPath}`);
-  return lines.join('\n');
-}
-
-/** `--fail-on new`: находки new и confirmed в основном списке; `any`: все, кроме false_alarm и fixed. */
-function failOnHit(r: OracleReport, mode: 'new' | 'any'): boolean {
-  return r.findings
-    .filter((f) => f.repeat === 'confirmed')
-    .some((f) => (mode === 'new' ? f.status === 'new' || f.status === 'confirmed' : f.status !== 'false_alarm' && f.status !== 'fixed'));
-}
-
 /** Ждёт Enter на TTY; Ctrl-C на паузе — как сигнал (код 130). */
 async function waitEnter(file: string): Promise<void> {
   const rl = createInterface({ input: process.stdin, output: process.stderr });
@@ -608,7 +579,7 @@ program
           process.exitCode = 4;
           return;
         }
-        if (drafts() > 0) console.error(`Черновиков в файле: ${drafts()}; в работу идут только принятые законы.`);
+        if (drafts() > 0) console.error(draftsNote(laws?.laws ?? []));
       }
 
       if (!o.lawsOnly && !partialModel && accepted() > 0) {

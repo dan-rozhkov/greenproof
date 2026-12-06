@@ -61,6 +61,23 @@ function selectOptions(aria: string): Set<string> {
   return new Set([...aria.matchAll(/-\s*option\s+"((?:[^"\\]|\\.)*)"/g)].map((m) => m[1]!));
 }
 
+/**
+ * Seed for the probe suffix counter: the highest ` p<n>` suffix in fill values of the corpus probe stories, so new probes
+ * on a stand without reset never repeat a suffix (ids of removed probes leave gaps). Fallback: the probe story count.
+ */
+export function probeSeqSeed(corpus: Story[]): number {
+  const probes = corpus.filter((s) => s.probe);
+  let max = probes.length;
+  for (const s of probes) {
+    for (const step of s.steps) {
+      if (step.kind !== 'fill') continue;
+      const m = / p(\d+)$/.exec(step.value);
+      if (m) max = Math.max(max, Number(m[1]));
+    }
+  }
+  return max;
+}
+
 export function probeStories(
   law: Law,
   sources: { story: Story; recorded: Rec }[],
