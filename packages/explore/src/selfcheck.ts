@@ -263,7 +263,7 @@ export function selfCheck(
     const k = new Map<string, Vio[]>();
     for (const v of base!.violations.filter((x) => x.law === law.id)) k.set(slot(v), [...(k.get(slot(v)) ?? []), v]);
     const ok = mine.filter((r) => r.error === undefined);
-    if (ok.some((r) => r.violations.some((v) => v.law === law.id && isNew(v, k)))) verdict.set(law.id, { lawId: law.id, sighted: true });
+    if (ok.some((r) => r.violations.some((v) => v.law === law.id && isNewRelation(v, k)))) verdict.set(law.id, { lawId: law.id, sighted: true });
     else verdict.set(law.id, blind(law.id, ok.length === 0 ? 'oracle-error' : 'no-consistent-detected'));
   }
 
