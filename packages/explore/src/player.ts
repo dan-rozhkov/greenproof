@@ -8,7 +8,16 @@ import { attachCollector, observe, type Locator, type Observation, type Step } f
 import { maskSecretValues } from './redact.js';
 import { LoginError, doLogin, nameMatches, resolveStorageState } from './walk.js';
 
-export interface Story { id: string; laws: string[]; steps: Step[]; finding?: string }
+export interface Story {
+  id: string;
+  laws: string[];
+  steps: Step[];
+  finding?: string;
+  /** Set on probes of relation laws: the source story and the substituted input value. */
+  probe?: { law: string; of: string; value: string };
+  /** Final answer of the agent that recorded the story; ignored by the player. */
+  agent?: { answer: string; qa?: unknown };
+}
 
 export type SkipReason = 'forbid' | 'locator-not-found' | 'locator-ambiguous' | 'timeout';
 export interface PlayOptions {
