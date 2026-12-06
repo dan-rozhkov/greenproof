@@ -27,7 +27,7 @@ describe('demo hours page', () => {
     app = await startDemoApp(0, { fixed: [] });
     expect((await save('1.15')).seconds).toBe(4139);
     expect((await save('2.15', 'probe')).seconds).toBe(7739);
-    const page = await fetch(`${app.url}/hours`, { headers: { cookie: 'session=demo' } });
+    const page = await fetch(`${app!.url}/hours`, { headers: { cookie: 'session=demo' } });
     expect(page.status).toBe(200);
     expect(await page.text()).toContain('<tr><td>probe</td><td>2:08</td></tr>');
   });
@@ -36,7 +36,7 @@ describe('demo hours page', () => {
     app = await startDemoApp(0, { fixed: [4] });
     expect((await save('1.15')).seconds).toBe(4140);
     expect((await save('2.15', 'probe')).seconds).toBe(7740);
-    const page = await fetch(`${app.url}/hours`, { headers: { cookie: 'session=demo' } });
+    const page = await fetch(`${app!.url}/hours`, { headers: { cookie: 'session=demo' } });
     expect(await page.text()).toContain('<tr><td>probe</td><td>2:09</td></tr>');
   });
 
@@ -55,13 +55,13 @@ describe('demo hours page', () => {
     expect(before[0]!.seconds).toBe(4139);
     await save('2');
     expect(await list()).toHaveLength(2);
-    await fetch(`${app.url}/api/test/reset`, { method: 'POST' });
+    await fetch(`${app!.url}/api/test/reset`, { method: 'POST' });
     expect(await list()).toEqual(before);
   });
 
   it('/hours redirects to login without a session', async () => {
     app = await startDemoApp(0, { fixed: [] });
-    const r = await fetch(`${app.url}/hours`, { redirect: 'manual' });
+    const r = await fetch(`${app!.url}/hours`, { redirect: 'manual' });
     expect(r.status).toBe(302);
   });
 });
