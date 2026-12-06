@@ -177,6 +177,9 @@ function inputFields(played: PlayedRec[]): { key: string; keywords: string[] }[]
   return [...out].map(([key, keywords]) => ({ key, keywords }));
 }
 
+/** Locator keys of the input fields of the played stories (what `draftRelations` would show the model). */
+export const inputKeys = (played: PlayedRec[]): Set<string> => new Set(inputFields(played).map((f) => f.key));
+
 /** Searches the app's repository for the fields and caches the excerpts on the context; searches again only for fields not covered yet. */
 export async function loadSpec(ctx: AreaContext, fields: { key: string; keywords: string[] }[]): Promise<void> {
   if (!ctx.repoRoot) {

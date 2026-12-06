@@ -28,7 +28,7 @@ import { playStory, type PlayOptions, type PlayResult, type Story } from './play
 import type { recordGoal } from './recorder.js';
 import { withRelations } from './relation-check.js';
 import { MAX_PROBES_PER_RUN, MAX_RELATIONS, probeSeqSeed, probeStories, saveIndex } from './relation.js';
-import { draftRelations, type PlayedRec } from './relations-draft.js';
+import { draftRelations, inputKeys, type PlayedRec } from './relations-draft.js';
 import { FINAL_SELF_CHECK_BUDGET_MS, selfCheck, type BlindReason, type SelfCheckRow } from './selfcheck.js';
 import { checkSuite, type CheckSuiteOptions, type SuiteVerdict } from './suitecheck.js';
 import { walkArea, type WalkResult } from './walk.js';
@@ -393,6 +393,9 @@ async function suiteFor(c: Ctx, f: Finding, i: number): Promise<SuiteVerdict> {
 
 interface Candidate { story: Story; finding: Finding }
 
+/** Result of a relations call settled into a value: a background call must never reject unobserved. */
+type RelOutcome = { ok: true; result: Awaited<ReturnType<typeof draftRelations>>; truncated: boolean } | { ok: false; error: unknown };
+
 /** Находки, которые нельзя показывать: ложные тревоги человека. */
 const hidden = (file: FindingsFile | null, f: Finding): boolean =>
   !!file?.findings.some((x) => x.status === 'false_alarm' && findingKey(x) === findingKey(f));
@@ -722,7 +725,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     }
     let goalNo = 0;
     /** Цели по очереди записывает агент; записанные истории идут через `adopt`. `budget` — бюджет модели кончился: следующие цели не записываются. */
-    const recordGoals = async (goals: { goal: string; laws: string[] }[]): Promise<{ adopted: Story[]; budget: boolean }> => {
+    const recordGoals = async (goals: { goal: string; laws: string[] }[], onStory?: (story: Story) => Promise<void>): Promise<{ adopted: Story[]; budget: boolean }> => {
       const adopted: Story[] = [];
       for (const g of goals) {
         if (c.signal?.aborted) throw new Error('aborted');
@@ -754,6 +757,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
           if (story) {
             adopted.push(story);
             progress(`История ${story.id}: записана (${r.steps.length} шагов)${r.cut ? `, обрыв: ${r.cut}` : ''}`);
+            await onStory?.(story);
           } else {
             progress(`Цель ${id} не записана: такая история уже взята`);
           }
@@ -766,6 +770,21 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     };
 
     let round1: Story[];
+    /** false: the browser budget ran out while playing stories one by one. */
+    let round1Ok = true;
+    /** The relations call: started in the background during round 1, or at once after it. Settles, never rejects. */
+    let relJob: { promise: Promise<RelOutcome>; keys: Set<string> } | undefined;
+    const relationsAllowed = (): boolean => !c.signal?.aborted && !c.degraded.has('model-budget') && !model.exhausted();
+    const startRelations = (): NonNullable<typeof relJob> => {
+      progress('Отношения: модель предлагает');
+      const recs = playedRecs();
+      const truncatedBefore = context.truncated.length;
+      const promise = draftRelations(context, allLaws, recs, model, o.area, o.secrets).then(
+        (result): RelOutcome => ({ ok: true, result, truncated: context.truncated.length > truncatedBefore }),
+        (error: unknown): RelOutcome => ({ ok: false, error }),
+      );
+      return { promise, keys: inputKeys(recs) };
+    };
     if (agentModel) {
       let goals: { goal: string; laws: string[] }[] = [];
       const n = Math.min(MAX_GOALS_PER_ROUND, limit);
@@ -779,7 +798,19 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
           c.degraded.add('model-budget');
         }
       }
-      const rec = await recordGoals(goals);
+      let rec: { adopted: Story[]; budget: boolean };
+      try {
+        // each story is played right after it is recorded; the relations call starts as soon as one has an input and a save
+        rec = await recordGoals(goals, async (story) => {
+          if (!(await playAll([story]))) round1Ok = false;
+          const last = played[played.length - 1];
+          if (!relJob && last?.story === story && hasInputSave(last.res.recorded) && relationsAllowed()) relJob = startRelations();
+        });
+      } catch (e) {
+        // never leave the background call dangling: it settles without rejecting
+        await relJob?.promise;
+        throw e;
+      }
       if (rec.budget) {
         c.partial = true;
         c.degraded.add('model-budget');
@@ -804,50 +835,56 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       }
       round1 = adopt(proposed);
     }
-    round1.push(...adoptBaseline(undefined, limit - stories.length));
-    let budgetOk = await playAll(round1);
+    const baseline = adoptBaseline(undefined, limit - stories.length);
+    round1.push(...baseline);
+    // agent mode played the recorded goals already; model mode plays the whole round here
+    let budgetOk = round1Ok && (await playAll(agentModel ? baseline : round1));
 
-    // 6a. Relation laws: one model call over the played stories (whoever recorded them); drafts take part in this run as provisional laws
-    if (!c.signal?.aborted && !c.degraded.has('model-budget') && !model.exhausted() && played.some((p) => hasInputSave(p.res.recorded))) {
-      try {
-        progress('Отношения: модель предлагает');
-        const truncatedBefore = context.truncated.length;
-        const { drafts, dropped, skipped } = await draftRelations(context, allLaws, playedRecs(), model, o.area, o.secrets);
-        if (context.truncated.length > truncatedBefore) c.degraded.add('context-truncated');
-        if (skipped) progress('Отношения: нет спецификаций и тестов для полей');
-        let kept = 0;
-        if (drafts.length > 0) {
-          const file = lawsPath(o.dir, o.area);
-          const prev = (await loadLaws(file, o.area)) ?? { area: o.area, laws: allLaws };
-          const merged = mergeDraft(prev, o.area, drafts, 'relation');
-          // mergeDraft replaces earlier drafts of the same kind; draft relations stay active until a human decides, so they are kept
-          const ids = new Set(merged.laws.map((l) => l.id));
-          const earlier = prev.laws.filter((l) => l.status === 'draft' && isRelation(l) && !ids.has(l.id));
-          const next = { area: merged.area, laws: [...merged.laws, ...earlier].sort((a, b) => idNum(a.id) - idNum(b.id)) };
-          await saveLaws(file, next);
-          const before = new Set(prev.laws.map((l) => l.id));
-          const fresh = next.laws.filter((l) => !before.has(l.id));
-          kept = fresh.length;
-          const known = new Set(allLaws.map((l) => l.id));
-          allLaws = [...allLaws, ...fresh.filter((l) => !known.has(l.id))];
-          // at most MAX_RELATIONS draft relations stay active (activeLaws): the oldest ones beyond the cap leave this run
-          const wasActive = new Set(laws.map((l) => l.id));
-          laws = activeLaws([...laws, ...fresh]);
-          const active = new Set(laws.map((l) => l.id));
-          const retired = [...wasActive].filter((id) => !active.has(id));
-          if (retired.length > 0) {
-            rows = rows.filter((r) => active.has(r.lawId));
-            for (const id of retired) sighted.delete(id);
-            sightedLaws = laws.filter((l) => sighted.has(l.id));
-            progress(`Отношения: черновых отношений больше ${MAX_RELATIONS}, в этом прогоне не участвуют старые: ${retired.join(', ')}`);
-          }
-          const freshActive = fresh.filter((l) => active.has(l.id));
-          for (const l of freshActive) provisional.add(l.id);
-          // the code check sees them from now on: probes and self-check use the re-wrapped oracle
-          c.oracle = withRelations(c.oracle, laws);
-          rows.push(...selfCheck(c.oracle, freshActive, recorded));
+    // 6a. Relation laws: model calls over the played stories (whoever recorded them); drafts take part in this run as provisional laws
+    const applyDrafts = async ({ drafts, dropped, skipped }: Awaited<ReturnType<typeof draftRelations>>): Promise<void> => {
+      if (skipped) progress('Отношения: нет спецификаций и тестов для полей');
+      let kept = 0;
+      if (drafts.length > 0) {
+        const file = lawsPath(o.dir, o.area);
+        const prev = (await loadLaws(file, o.area)) ?? { area: o.area, laws: allLaws };
+        const merged = mergeDraft(prev, o.area, drafts, 'relation');
+        // mergeDraft replaces earlier drafts of the same kind; draft relations stay active until a human decides, so they are kept
+        const ids = new Set(merged.laws.map((l) => l.id));
+        const earlier = prev.laws.filter((l) => l.status === 'draft' && isRelation(l) && !ids.has(l.id));
+        const next = { area: merged.area, laws: [...merged.laws, ...earlier].sort((a, b) => idNum(a.id) - idNum(b.id)) };
+        await saveLaws(file, next);
+        const before = new Set(prev.laws.map((l) => l.id));
+        const fresh = next.laws.filter((l) => !before.has(l.id));
+        kept = fresh.length;
+        const known = new Set(allLaws.map((l) => l.id));
+        allLaws = [...allLaws, ...fresh.filter((l) => !known.has(l.id))];
+        // at most MAX_RELATIONS draft relations stay active (activeLaws): the oldest ones beyond the cap leave this run
+        const wasActive = new Set(laws.map((l) => l.id));
+        laws = activeLaws([...laws, ...fresh]);
+        const active = new Set(laws.map((l) => l.id));
+        const retired = [...wasActive].filter((id) => !active.has(id));
+        if (retired.length > 0) {
+          rows = rows.filter((r) => active.has(r.lawId));
+          for (const id of retired) sighted.delete(id);
+          sightedLaws = laws.filter((l) => sighted.has(l.id));
+          progress(`Отношения: черновых отношений больше ${MAX_RELATIONS}, в этом прогоне не участвуют старые: ${retired.join(', ')}`);
         }
-        if (!skipped) progress(`Отношения: ${kept} (отброшено ${dropped.length + drafts.length - kept})`);
+        const freshActive = fresh.filter((l) => active.has(l.id));
+        for (const l of freshActive) provisional.add(l.id);
+        // the code check sees them from now on: probes and self-check use the re-wrapped oracle
+        c.oracle = withRelations(c.oracle, laws);
+        rows.push(...selfCheck(c.oracle, freshActive, recorded));
+      }
+      if (!skipped) progress(`Отношения: ${kept} (отброшено ${dropped.length + drafts.length - kept})`);
+    };
+    /** Awaits a relations call and applies its result; fatal errors and abort are rethrown, the rest only degrade the report. */
+    const settleRelations = async (job: NonNullable<typeof relJob>): Promise<void> => {
+      const out = await job.promise;
+      try {
+        if (!out.ok) throw out.error;
+        if (c.signal?.aborted) return;
+        if (out.truncated) c.degraded.add('context-truncated');
+        await applyDrafts(out.result);
       } catch (e) {
         if (c.signal?.aborted || isFatalModelError(e)) throw e;
         if (e instanceof ModelBudgetError) {
@@ -857,6 +894,15 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
           progress(`Предупреждение: законы-отношения не получены (${firstLine(e)})`);
         }
       }
+    };
+    if (relJob) {
+      const first = relJob;
+      await settleRelations(first);
+      // a later goal brought input fields the first call did not see: one more call over all played stories
+      const later = inputKeys(playedRecs());
+      if (relationsAllowed() && [...later].some((k) => !first.keys.has(k))) await settleRelations(startRelations());
+    } else if (relationsAllowed() && played.some((p) => hasInputSave(p.res.recorded))) {
+      await settleRelations(startRelations());
     }
 
     // 6b. Round 2: screens that appeared only after actions (absent from the walk snapshots) and probes of relation laws.
