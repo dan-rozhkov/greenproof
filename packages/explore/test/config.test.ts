@@ -21,6 +21,13 @@ describe('loadExploreConfig', () => {
     expect(c.login).toBeUndefined();
   });
 
+  it('stories: по умолчанию agent, model принимается, прочее — ошибка с путём', () => {
+    const raw = { areas: { a: { entry: '/a' } } };
+    expect(loadExploreConfig(raw).stories).toBe('agent');
+    expect(loadExploreConfig({ ...raw, stories: 'model' }).stories).toBe('model');
+    expect(() => loadExploreConfig({ ...raw, stories: 'bogus' })).toThrow(/Некорректный блок explore: stories/);
+  });
+
   it('rejects unknown area key with path', () => {
     expect(() => loadExploreConfig({ areas: { billing: { entry: '/billing', foo: 1 } } })).toThrow(
       /Некорректный блок explore: .*areas\.billing/,

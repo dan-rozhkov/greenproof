@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><title>Локаторы</title></head>
+<body>
+  <h1>Фикстура локаторов</h1>
+  <label for="period">Период</label>
+  <select id="period">
+    <option value="day">День</option>
+    <option value="week">Неделя</option>
+  </select>
+  <p id="chosen">выбрано: day</p>
+
+  <input role="combobox" aria-label="Проект" aria-expanded="false" id="project" autocomplete="off">
+  <div id="host"></div>
+  <p id="picked">проект не выбран</p>
+
+  <dialog open aria-label="Длительность">
+    <label for="dur">Duration</label>
+    <input id="dur">
+    <button>Save</button>
+  </dialog>
+  <ul id="rows" aria-label="Строки"></ul>
+  <button style="display:none">Save</button>
+
+  <button>Дубль</button>
+  <button>Дубль</button>
+
+  <input data-testid="search-box" placeholder="Поиск по сайту">
+  <button data-qa="export-btn">Экспорт</button>
+  <p id="exported"></p>
+  <p id="key"></p>
+
+  <script>
+    document.getElementById('period').addEventListener('change', (e) => {
+      document.getElementById('chosen').textContent = 'выбрано: ' + e.target.value;
+    });
+    const input = document.getElementById('project');
+    input.addEventListener('input', () => {
+      setTimeout(() => {
+        input.setAttribute('aria-expanded', 'true');
+        const host = document.getElementById('host');
+        host.innerHTML = '<div class="ts-dropdown"><div>Website Relaunch</div><div>Mobile App</div></div>';
+        host.querySelector('.ts-dropdown').addEventListener('click', (e) => {
+          document.getElementById('picked').textContent = 'проект: ' + e.target.textContent;
+        });
+      }, 500);
+    });
+    document.querySelector("dialog button").addEventListener('click', () => {
+      const li = document.createElement('li');
+      li.textContent = 'строка: ' + document.getElementById('dur').value + ' · ' + document.getElementById('picked').textContent + ' · ' + document.getElementById('chosen').textContent;
+      document.getElementById('rows').appendChild(li);
+    });
+    document.querySelector('[data-qa=export-btn]').addEventListener('click', () => {
+      document.getElementById('exported').textContent = 'экспортировано';
+    });
+    document.querySelector('[data-testid=search-box]').addEventListener('keydown', (e) => {
+      document.getElementById('key').textContent = 'клавиша: ' + e.key;
+    });
+  </script>
+</body>
+</html>

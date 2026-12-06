@@ -11,6 +11,8 @@ export interface ExploreConfig {
   forbid: ForbidRule[];
   login?: ExploreLogin;
   budget: { model_usd: number; model_tokens: number; browser_minutes: number; stories: number };
+  /** Кто пишет истории: пошаговый агент на живой странице (`agent`, по умолчанию) или модель области шагами (`model`). */
+  stories: 'agent' | 'model';
   model: {
     /** Адрес OpenAI-совместимого API; по умолчанию GREENPROOF_LLM_BASE_URL. */
     base_url?: string;
@@ -75,6 +77,7 @@ const schema = z
       })
       .default([]),
     login: login.optional(),
+    stories: z.enum(['agent', 'model']).default('agent'),
     budget: z
       .object({
         model_usd: z.number().positive().default(5),

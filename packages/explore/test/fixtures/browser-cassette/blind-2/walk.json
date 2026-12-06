@@ -1,0 +1,56 @@
+{
+ "pages": [
+  {
+   "path": "/cart",
+   "aria": "- heading \"Корзина\" [level=1]\n- paragraph:\n  - link \"Дашборд\":\n    - /url: /dashboard\n- button \"Добавить яблоко\"\n- button \"Добавить грушу\"\n- list \"Позиции\":\n  - listitem:\n    - text: Яблоко 100\n    - button \"Удалить Яблоко\"\n- status \"Итог\": \"90\"\n- status \"Позиций\": \"1\""
+  },
+  {
+   "path": "/dashboard",
+   "aria": "- main:\n  - heading \"Pro\" [level=1]"
+  }
+ ],
+ "responses": [
+  {
+   "method": "GET",
+   "path": "/api/cart",
+   "status": 200,
+   "contentType": "application/json",
+   "json": {
+    "items": [
+     {
+      "id": 1,
+      "sku": "apple",
+      "name": "Яблоко",
+      "price": 100
+     }
+    ],
+    "discount": 10,
+    "total": 90,
+    "count": 1
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/plan",
+   "status": 200,
+   "contentType": "application/json",
+   "json": {
+    "plan": "pro",
+    "seats": 5
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/cart",
+   "status": 200,
+   "contentType": "text/html; charset=utf-8"
+  },
+  {
+   "method": "GET",
+   "path": "/dashboard",
+   "status": 200,
+   "contentType": "text/html; charset=utf-8"
+  }
+ ],
+ "skipped": []
+}

@@ -50,6 +50,8 @@ export async function env(dir: string, app: App, patch?: (raw: Record<string, un
   vi.stubEnv('BASE_URL', app.url);
   const config = await loadConfig(dir);
   const raw = structuredClone(config.explore) as Record<string, unknown>;
+  // старые кассетные тесты идут прежним путём: истории пишет модель области
+  raw.stories ??= 'model';
   patch?.(raw);
   return { dir, app, config, cfg: loadExploreConfig(raw) };
 }
@@ -67,6 +69,8 @@ export function cassetteModel(e: Env, name: string, extra: { budgetTokens?: numb
       extra.spy?.(req);
       return real.generate(req);
     },
+    charge: (u) => real.charge(u),
+    exhausted: () => real.exhausted(),
     get spentUsd() { return real.spentUsd; },
     get spentTokens() { return real.spentTokens; },
     get costKnown() { return real.costKnown; },
@@ -98,6 +102,8 @@ export function modelFromDir(e: Env, dir: string, spy?: (req: unknown) => void):
       spy?.(req);
       return real.generate(req);
     },
+    charge: (u) => real.charge(u),
+    exhausted: () => real.exhausted(),
     get spentUsd() { return real.spentUsd; },
     get spentTokens() { return real.spentTokens; },
     get costKnown() { return real.costKnown; },

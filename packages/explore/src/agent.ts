@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { AreaContext } from './context.js';
 import type { Law } from './laws.js';
-import { ModelOutputError, type ModelClient } from './model.js';
+import { ModelAuthError, ModelConfigError, ModelOutputError, type ModelClient } from './model.js';
 import { TRUNCATED_MARK, truncateAria, type Observation, type Step } from './observe.js';
 import { checkStory, compileOracle } from './oracle.js';
 import type { Story } from './player.js';
@@ -22,7 +22,8 @@ export const ORACLE_SYSTEM_PROMPT = `Ты пишешь оракул област
   };
 Состояние, аргументы и результаты должны быть JSON-совместимыми (без Map, Set, классов, функций). Типы можно писать, но импортировать нечего: опиши их прямо в файле или используй any.
 Наблюдение obs: { path, aria, net }. aria — снимок экрана Playwright ariaSnapshot (строки вида \`- status "Итог": "90"\`, вложенные элементы с отступом); net — ответы стенда за шаг: [{ method, path, status, json? }].
-Шаг step: { kind: 'goto', path } | { kind: 'click', role, name } | { kind: 'fill', role, name, value } | { kind: 'back' } | { kind: 'reload' } | { kind: 'wait', ms }.
+Шаг step: { kind: 'goto', path } | { kind: 'click', role, name } | { kind: 'fill', role, name, value } | { kind: 'click', locator } | { kind: 'fill', locator, value } | { kind: 'select', locator, value } | { kind: 'press', key, locator? } | { kind: 'back' } | { kind: 'reload' } | { kind: 'wait', ms }.
+locator (шаги, записанные браузерным агентом): { kind: 'role', role, name? } | { kind: 'testid' | 'placeholder' | 'label' | 'alt' | 'text' | 'title' | 'css', value } | { kind: 'attr', name, value }. Имя элемента бери как step.name ?? step.locator?.name ?? step.locator?.value; у css-локатора имени нет. select.value — значение выбранного варианта.
 Нарушение: { law, expected, actual, facts, evidence } — law это id закона (L1), expected и actual — короткие строки по-русски для человека, evidence — массив строк вроде ["GET /api/cart"].
 facts — массив (не объект) мест расхождения, обычно из одного элемента; элемент: { kind: 'net', method, path, json, expected, actual } (json — путь вида $.total в теле ответа, expected и actual — значения) или { kind: 'screen', role, name, expected, actual } (роль и имя элемента из aria, строки).
 Правила:
@@ -42,8 +43,11 @@ export const STORIES_SYSTEM_PROMPT = `Ты предлагаешь истории
 - Придумывай не только «счастливый путь»: пустые и предельные значения, «отмени и повтори», «дважды подряд», «вернись назад (back) и проверь», «перезагрузи (reload) посреди».
 - Если в снимках (walk.pages или screens) видны элементы, которыми можно отменить сделанное (удалить, убрать, очистить), используй их: удали добавленное и проверь итог и счётчики после удаления. Не выдумывай элементов, которых нет в снимках.
 - Не нажимай «удалить аккаунт», оплату, выход из системы.
+- Если в payload есть previous, прочитай previous.problem и предложи НОВЫЕ истории с действиями click/fill, не повторяя previous.stories.
 - Каждая история ссылается на законы (laws) из списка, которые она проверяет. Начинай историю с goto на страницу области.
 - Если у стенда нет сброса состояния, создавай свои данные с уникальными метками.
+- Баги обычно прячутся там, где пользователь создаёт или меняет данные: заполни форму до конца и сохрани её (кнопка сохранения из снимка), потом открой список или страницу, где видно результат, и проверь его. Форма, закрытая без сохранения, ничего не проверяет.
+- Если передан hints (сценарий от человека), первая история повторяет его целиком, с сохранением форм и теми же значениями; остальные — его вариации (другие предельные значения, повтор, reload, back).
 Ответ — JSON по схеме.`;
 
 const oracleSchema = z.object({ source: z.string().min(1) });
@@ -193,7 +197,20 @@ export function newScreens(
   return out;
 }
 
-/** Просит у модели истории (шаг 5); невалидные и пустые отбрасываются, id `S1…` по порядку. Раунд 2 получает ещё `screens`. */
+/** Меньше стольких историй с действием (click/fill) — ответ слабый: модель просят повторить один раз. */
+export const MIN_ACTION_STORIES = 3;
+const WEAK_PROBLEM = `мало историй с действиями: нужно не меньше ${MIN_ACTION_STORIES} историй с click/fill`;
+
+const hasAction = (s: Story): boolean => s.steps.some((x) => x.kind === 'click' || x.kind === 'fill' || x.kind === 'select');
+
+/**
+ * Просит у модели истории (шаг 5); невалидные и пустые отбрасываются, id `S1…` по порядку. Раунд 2 получает ещё `screens`.
+ * `limit` = реальный бюджет историй + 1: лишняя история первого ответа даёт вызывающему признак переполнения (длина результата больше бюджета).
+ * Реальный бюджет — `limit - 1`.
+ * Если историй с действиями меньше min(MIN_ACTION_STORIES, бюджет), один раз повторяет запрос с `previous` и объединяет ответы (дубли по шагам отброшены).
+ * Повтор не шлётся, если первый ответ уже превысил бюджет; объединённый список режется до бюджета, так что повтор переполнения не сигналит.
+ * Сбой повтора не фатален: остаётся первый ответ, причина уходит в `onRetryError`; отмена и ошибка ключа выходят наружу.
+ */
 export async function proposeStories(
   laws: Law[],
   oracleSource: string,
@@ -201,24 +218,94 @@ export async function proposeStories(
   model: ModelClient,
   area: string,
   limit: number,
-  opts: { screens?: Screen[]; round?: 1 | 2 } = {},
+  opts: { screens?: Screen[]; round?: 1 | 2; hints?: string; signal?: AbortSignal; onRetryError?: (e: unknown) => void } = {},
 ): Promise<Story[]> {
   const accepted = laws.filter((l) => l.status === 'accepted');
   const known = new Set(accepted.map((l) => l.id));
-  const res = await model.generate({
-    purpose: `stories-${area}-${opts.round ?? 1}`,
-    system: STORIES_SYSTEM_PROMPT,
-    payload: { area, laws: accepted.map(lawView), oracle: oracleSource, walk, ...(opts.screens ? { screens: opts.screens } : {}), limit },
-    schema: storiesSchema,
-    maxTokens: AGENT_MAX_TOKENS,
-  });
-  const out: Story[] = [];
-  for (const raw of res.stories) {
-    if (out.length >= limit) break;
-    if (raw.steps.length === 0 || raw.laws.length === 0 || !raw.laws.every((l) => known.has(l))) continue;
-    const steps = raw.steps.map(toStep);
-    if (steps.some((s) => s === null)) continue;
-    out.push({ id: `S${out.length + 1}`, laws: [...new Set(raw.laws)], steps: steps as Step[] });
+  const round = opts.round ?? 1;
+  const base = { area, laws: accepted.map(lawView), oracle: oracleSource, walk, ...(opts.screens ? { screens: opts.screens } : {}), ...(opts.hints ? { hints: opts.hints } : {}), limit };
+  const parse = (res: z.infer<typeof storiesSchema>): Omit<Story, 'id'>[] => {
+    const out: Omit<Story, 'id'>[] = [];
+    for (const raw of res.stories) {
+      if (raw.steps.length === 0 || raw.laws.length === 0 || !raw.laws.every((l) => known.has(l))) continue;
+      const steps = raw.steps.map(toStep);
+      if (steps.some((s) => s === null)) continue;
+      out.push({ laws: [...new Set(raw.laws)], steps: steps as Step[] });
+    }
+    return out;
+  };
+  const budget = Math.max(0, limit - 1);
+  const number = (list: Omit<Story, 'id'>[], cap: number): Story[] => list.slice(0, cap).map((s, i) => ({ id: `S${i + 1}`, ...s }));
+
+  const first = await model.generate({ purpose: `stories-${area}-${round}`, system: STORIES_SYSTEM_PROMPT, payload: base, schema: storiesSchema, maxTokens: AGENT_MAX_TOKENS });
+  const got = parse(first);
+  const firstOut = number(got, limit);
+  if (firstOut.length > budget || firstOut.filter(hasAction).length >= Math.min(MIN_ACTION_STORIES, budget)) return firstOut;
+
+  try {
+    const retry = await model.generate({
+      purpose: `stories-${area}-${round}-retry`,
+      system: STORIES_SYSTEM_PROMPT,
+      payload: { ...base, previous: { stories: first.stories, problem: WEAK_PROBLEM } },
+      schema: storiesSchema,
+      maxTokens: AGENT_MAX_TOKENS,
+    });
+    const merged = [...got];
+    for (const s of parse(retry)) if (!merged.some((x) => JSON.stringify(x.steps) === JSON.stringify(s.steps))) merged.push(s);
+    return number(merged, budget);
+  } catch (e) {
+    if (opts.signal?.aborted || (e instanceof ModelAuthError && !(e instanceof ModelConfigError))) throw e;
+    opts.onRetryError?.(e);
+    return firstOut;
   }
-  return out;
+}
+
+export const GOALS_SYSTEM_PROMPT = `Ты предлагаешь цели для живого браузерного агента: короткие сценарии обычного пользователя области веб-приложения. Агент выполнит каждую цель в браузере сам, а законы области проверят то, что он увидит.
+Ответ: { "goals": [{ "goal": string, "laws": string[] }] }, laws — id принятых законов, которые цель проверяет.
+
+Правила:
+- Каждая цель — сценарий, который МЕНЯЕТ данные: создать, изменить, удалить или повторить действие. Закрыть форму, ничего не сохранив, или просто открыть страницу — не цель.
+- Цель заканчивается на экране, где виден результат изменения и значения, которые проверяют законы (список, итог, карточка, счётчик). Прямо назови этот экран в конце цели.
+- Бери предельные значения: дробные числа, ноль, очень длинный текст, одно и то же действие дважды подряд. Ошибки обычно прячутся там.
+- Если в payload есть hints, первая цель повторяет его по смыслу.
+- Не предлагай выход из аккаунта, удаление аккаунта, оплату и другие необратимые действия вне области.
+- Цели короткие: до 300 символов каждая, на языке интерфейса приложения (по тексту aria страниц и тестов).
+- Опирайся на законы, tests, source и страницы обхода (пути и aria); не выдумывай кнопки и страницы, которых там нет. Если есть screens, цели могут начинаться с этих экранов.
+- Не больше limit целей.`;
+
+const goalsSchema = z.object({
+  goals: z.array(z.object({ goal: z.string(), laws: z.array(z.string()) })),
+});
+
+/** Просит у модели цели для браузерного агента вместо готовых шагов; цели с неизвестными законами и пустые отбрасываются, список режется до `limit`. */
+export async function proposeGoals(
+  laws: Law[],
+  ctx: AreaContext,
+  walk: WalkResult,
+  model: ModelClient,
+  area: string,
+  limit: number,
+  opts: { screens?: Screen[]; round?: 1 | 2 } = {},
+): Promise<{ goal: string; laws: string[] }[]> {
+  const accepted = laws.filter((l) => l.status === 'accepted');
+  const known = new Set(accepted.map((l) => l.id));
+  const round = opts.round ?? 1;
+  const payload = {
+    area,
+    laws: accepted.map(lawView),
+    ...(ctx.hints ? { hints: ctx.hints } : {}),
+    tests: ctx.tests,
+    source: ctx.source,
+    pages: walk.pages.map((p) => ({ path: p.path, aria: p.aria })),
+    ...(opts.screens ? { screens: opts.screens } : {}),
+    limit,
+  };
+  const res = await model.generate({ purpose: `goals-${area}-${round}`, system: GOALS_SYSTEM_PROMPT, payload, schema: goalsSchema, maxTokens: AGENT_MAX_TOKENS });
+  const out: { goal: string; laws: string[] }[] = [];
+  for (const g of res.goals) {
+    const goal = g.goal.trim();
+    if (!goal || g.laws.length === 0 || !g.laws.every((l) => known.has(l))) continue;
+    out.push({ goal, laws: [...new Set(g.laws)] });
+  }
+  return out.slice(0, limit);
 }

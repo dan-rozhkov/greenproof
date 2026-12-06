@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { AGENT_MAX_TOKENS, MAX_SCREENS, MAX_SCREENS_PER_STORY, MAX_SCREEN_ARIA_CHARS, newScreens, proposeStories, writeOracle } from '../src/agent.js';
+import { AGENT_MAX_TOKENS, MAX_SCREENS, MAX_SCREENS_PER_STORY, MAX_SCREEN_ARIA_CHARS, newScreens, proposeGoals, proposeStories, writeOracle } from '../src/agent.js';
 import type { AreaContext } from '../src/context.js';
 import type { ExploreConfig } from '../src/config.js';
 import type { Law } from '../src/laws.js';
@@ -216,5 +216,101 @@ describe('proposeStories, раунд 2', () => {
     const r1 = client([{ stories: [st] }]);
     await proposeStories(laws, honest, walk, r1.model, 'cart', 3);
     expect(r1.spy.mock.calls[0]![0].user).not.toContain('"screens"');
+  });
+});
+
+describe('proposeStories: повтор слабого ответа', () => {
+  const goto = { kind: 'goto', path: '/cart' };
+  const act = (n: string) => ({ laws: ['L1'], steps: [goto, { kind: 'click', role: 'button', name: n }] });
+  const trivial = { laws: ['L1'], steps: [goto] };
+  const trivial2 = { laws: ['L1'], steps: [goto, { kind: 'wait', ms: 1 }] };
+  const trivial3 = { laws: ['L1'], steps: [goto, { kind: 'wait', ms: 2 }] };
+
+  it('одна тривиальная история: второй запрос stories-cart-1-retry с previous, результаты объединены без дублей', async () => {
+    const { spy, model: m } = client([{ stories: [trivial] }, { stories: [trivial, act('A'), act('B'), act('C')] }]);
+    const s = await proposeStories(laws, honest, walk, m, 'cart', 10);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy.mock.calls[1]![0].purpose).toBe('stories-cart-1-retry');
+    const payload = JSON.parse(spy.mock.calls[1]![0].user);
+    expect(payload.previous.stories).toEqual([trivial]);
+    expect(payload.previous.problem).toMatch(/не меньше 3 историй с click\/fill/);
+    expect(s.map((x) => x.id)).toEqual(['S1', 'S2', 'S3', 'S4']);
+    expect(s).toHaveLength(4);
+  });
+
+  it('достаточно историй с действиями: повтора нет; раунд 2 даёт purpose …-2-retry', async () => {
+    const ok3 = client([{ stories: [act('A'), act('B'), act('C')] }]);
+    await proposeStories(laws, honest, walk, ok3.model, 'cart', 10);
+    expect(ok3.spy).toHaveBeenCalledTimes(1);
+    const r2 = client([{ stories: [trivial] }]);
+    await proposeStories(laws, honest, walk, r2.model, 'cart', 10, { round: 2 });
+    expect(r2.spy.mock.calls[1]![0].purpose).toBe('stories-cart-2-retry');
+  });
+
+  it('бюджет 2 (limit 3): две хорошие истории не вызывают повтор', async () => {
+    const r = client([{ stories: [act('A'), act('B')] }]);
+    const s = await proposeStories(laws, honest, walk, r.model, 'cart', 3);
+    expect(r.spy).toHaveBeenCalledTimes(1);
+    expect(s).toHaveLength(2);
+  });
+
+  it('повтор не даёт переполнения: объединённый список режется до реального бюджета (limit - 1)', async () => {
+    const r = client([{ stories: [trivial] }, { stories: [act('A'), act('B'), act('C'), act('D')] }]);
+    const s = await proposeStories(laws, honest, walk, r.model, 'cart', 4);
+    expect(r.spy).toHaveBeenCalledTimes(2);
+    expect(s).toHaveLength(3);
+  });
+
+  it('переполнение первым ответом сохраняется (длина больше бюджета), повтора нет', async () => {
+    const r = client([{ stories: [trivial, trivial2, trivial3] }]);
+    const s = await proposeStories(laws, honest, walk, r.model, 'cart', 3);
+    expect(r.spy).toHaveBeenCalledTimes(1);
+    expect(s).toHaveLength(3);
+  });
+
+  it('ошибка повтора нефатальна: остаётся первый ответ, причина в onRetryError', async () => {
+    let n = 0;
+    const spy = vi.fn<Transport>(() => (n++ === 0 ? ok({ stories: [trivial] }) : Promise.resolve({ value: null, inputTokens: 1, outputTokens: 1, stop: 'max_tokens' as const })));
+    const m = createModelClient({ model, budgetUsd: 5, secrets: [], transport: spy });
+    const errs: unknown[] = [];
+    const s = await proposeStories(laws, honest, walk, m, 'cart', 10, { onRetryError: (e) => errs.push(e) });
+    expect(s).toHaveLength(1);
+    expect(errs).toHaveLength(1);
+  });
+
+  it('отмена на повторе выходит наружу', async () => {
+    let n = 0;
+    const spy = vi.fn<Transport>(() => (n++ === 0 ? ok({ stories: [trivial] }) : Promise.reject(new Error('aborted'))));
+    const m = createModelClient({ model, budgetUsd: 5, secrets: [], transport: spy });
+    const ac = new AbortController();
+    ac.abort();
+    await expect(proposeStories(laws, honest, walk, m, 'cart', 10, { signal: ac.signal })).rejects.toThrow();
+  });
+});
+
+describe('proposeGoals', () => {
+  const gctx: AreaContext = { ...ctx, hints: 'Создай заказ с дробным количеством', tests: [{ file: 'cart.spec.ts', text: 'test-body-42' }], source: [{ file: 'cart.ts', text: 'src-body-7' }] };
+
+  it('payload содержит hints, tests, source и только принятые законы; purpose goals-case-1', async () => {
+    const { spy, model: m } = client([{ goals: [{ goal: 'Добавить яблоко и открыть корзину', laws: ['L1'] }] }]);
+    const g = await proposeGoals(laws, gctx, walk, m, 'case', 5);
+    expect(g).toEqual([{ goal: 'Добавить яблоко и открыть корзину', laws: ['L1'] }]);
+    const call = spy.mock.calls[0]![0];
+    expect(call.purpose).toBe('goals-case-1');
+    expect(call.maxTokens).toBe(AGENT_MAX_TOKENS);
+    expect(call.user).toContain('Создай заказ с дробным количеством');
+    expect(call.user).toContain('test-body-42');
+    expect(call.user).toContain('src-body-7');
+    expect(call.user).toContain('Корзина');
+    expect(call.user).not.toContain('Дублей позиций нет');
+  });
+
+  it('неизвестный закон и пустая цель отброшены, limit соблюдён, round уходит в purpose', async () => {
+    const ok1 = { goal: 'Цель', laws: ['L1'] };
+    const { spy, model: m } = client([{ goals: [{ goal: 'Чужая', laws: ['L9'] }, { goal: '  ', laws: ['L1'] }, { goal: 'Без законов', laws: [] }, ok1, ok1, ok1] }]);
+    const g = await proposeGoals(laws, gctx, walk, m, 'case', 2, { round: 2, screens: [{ path: '/x', aria: '- main', steps: [] }] });
+    expect(g).toHaveLength(2);
+    expect(spy.mock.calls[0]![0].purpose).toBe('goals-case-2');
+    expect(spy.mock.calls[0]![0].user).toContain('/x');
   });
 });

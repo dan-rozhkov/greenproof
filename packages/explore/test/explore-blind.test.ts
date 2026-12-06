@@ -9,6 +9,7 @@ import { runExplore, runReplay, loadStories, oracleFingerprint } from '../src/ex
 import { findingsPath, loadFindings, saveFindings } from '../src/findings.js';
 import { oraclePath } from '../src/oracle.js';
 import { byLaw, cassetteModel, cassetteWithOracle2, cassettes, copies, env, laws, modelFromDir, noModelEnv, opts, root, start, suiteCopy, useExploreLifecycle } from './explore-helpers.js';
+import { withBrowserCassette } from './browser-cassette.js';
 
 useExploreLifecycle();
 
@@ -17,7 +18,7 @@ describe('explore: слепые законы, обход, бюджеты', () =>
     const dir = await suiteCopy();
     const app = await start([]);
     const e = await env(dir, app);
-    const r = await runExplore(opts(e, { laws: laws(['L1']), model: cassetteModel(e, 'oracle-cart-tautology') }));
+    const r = await runExplore(await withBrowserCassette('blind-1', opts(e, { laws: laws(['L1']), model: cassetteModel(e, 'oracle-cart-tautology') })));
     expect(r.blindLaws).toEqual([{ lawId: 'L1', reason: 'no-consistent-detected' }]);
     expect(r.findings.filter((f) => f.law === 'L1')).toEqual([]);
     expect(r.findings).toEqual([]);
@@ -32,7 +33,8 @@ describe('explore: слепые законы, обход, бюджеты', () =>
       delete raw.reset;
     });
     const purposes: string[] = [];
-    const r = await runExplore(opts(e, { laws: laws(['L3']), model: cassetteModel(e, 'oracle-cart-walkbug', { spy: (req) => purposes.push((req as { purpose: string }).purpose) }) }));
+    const lines: string[] = [];
+    const r = await runExplore(await withBrowserCassette('blind-2', opts(e, { laws: laws(['L3']), onProgress: (l) => lines.push(l), model: cassetteModel(e, 'oracle-cart-walkbug', { spy: (req) => purposes.push((req as { purpose: string }).purpose) }) })));
     expect(purposes.filter((p) => p.startsWith('oracle-'))).toEqual(['oracle-cart-1']);
     const cassette = JSON.parse(await readFile(join(cassettes, 'oracle-cart-walkbug/oracle-cart-1.json'), 'utf8')) as { value: { source: string } };
     const written = await readFile(oraclePath(dir, 'cart'), 'utf8');
@@ -42,6 +44,8 @@ describe('explore: слепые законы, обход, бюджеты', () =>
     const f = r.findings.filter((x) => x.repeat === 'confirmed');
     expect(f).toHaveLength(1);
     expect(f[0]).toMatchObject({ law: 'L3', story: 'walk', step: 0 });
+    // без reset базовые истории не играются: они меняли бы стенд и ломали повтор находки обхода
+    expect(lines.some((l) => l.startsWith('Базовые истории:'))).toBe(false);
   });
 
   it('model_tokens 1: отчёт создан, partial; секрет формы входа не доходит до модели', { timeout: 900_000 }, async () => {
@@ -54,10 +58,10 @@ describe('explore: слепые законы, обход, бюджеты', () =>
     });
     const calls: string[] = [];
     const model = cassetteModel(e, 'oracle-cart', { budgetTokens: 1, spy: (req) => calls.push(JSON.stringify(req)) });
-    const r = await runExplore(opts(e, { model, secrets: ['pw-secret-777'] }));
+    const r = await runExplore(await withBrowserCassette('blind-3', opts(e, { model, secrets: ['pw-secret-777'] })));
     expect(r.partial).toBe(true);
     expect(r.degraded).toContain('model-budget');
-    expect(r.stories.total).toBe(0);
+    expect(r.stories.total).toBe(8); // модель недоступна, но базовые истории (без модели) сыграны: две кнопки × 4 приёма
     expect(calls.length).toBeGreaterThan(0);
     expect(calls.join('\n')).not.toContain('pw-secret-777');
     expect(JSON.stringify(r)).not.toContain('pw-secret-777');

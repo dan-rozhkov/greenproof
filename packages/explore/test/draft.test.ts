@@ -26,6 +26,7 @@ afterEach(() => {
 
 const fake = (laws: unknown): ModelClient => ({
   spentUsd: 0,
+  charge() {}, exhausted: () => false,
   async generate<T>(req: { schema: z.ZodType<T> }) { return req.schema.parse({ laws }); },
 });
 
@@ -106,16 +107,16 @@ describe('draftLaws', () => {
 
   it('схема ответа без minItems/maxItems; known уходит в payload', async () => {
     let seen: { schema: z.ZodType; payload: any } | undefined;
-    const spy: ModelClient = { spentUsd: 0, async generate<T>(req: { schema: z.ZodType<T>; payload: unknown }) { seen = { schema: req.schema, payload: req.payload }; return req.schema.parse({ laws: [] }); } };
+    const spy: ModelClient = { spentUsd: 0, charge() {}, exhausted: () => false, async generate<T>(req: { schema: z.ZodType<T>; payload: unknown }) { seen = { schema: req.schema, payload: req.payload }; return req.schema.parse({ laws: [] }); } };
     await draftLaws(ctx, spy, 'dashboard', { accepted: ['принят'], rejected: ['отклонён'] });
     expect(JSON.stringify(z.toJSONSchema(seen!.schema))).not.toMatch(/maxItems|minItems/);
     expect(seen!.payload.known).toEqual({ accepted: ['принят'], rejected: ['отклонён'] });
   });
 
   it('ошибки клиента модели пробрасываются', async () => {
-    const budget: ModelClient = { spentUsd: 5, async generate() { throw new ModelBudgetError('бюджет'); } };
+    const budget: ModelClient = { spentUsd: 5, charge() {}, exhausted: () => false, async generate() { throw new ModelBudgetError('бюджет'); } };
     await expect(draftLaws(ctx, budget, 'dashboard')).rejects.toBeInstanceOf(ModelBudgetError);
-    const refusal: ModelClient = { spentUsd: 0, async generate() { throw new ModelRefusalError('отказ'); } };
+    const refusal: ModelClient = { spentUsd: 0, charge() {}, exhausted: () => false, async generate() { throw new ModelRefusalError('отказ'); } };
     await expect(draftLaws(ctx, refusal, 'dashboard')).rejects.toBeInstanceOf(ModelRefusalError);
   });
 

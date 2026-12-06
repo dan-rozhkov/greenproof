@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
-import { checkStory, compileOracle, oraclePath } from '../src/oracle.js';
+import { createHash } from 'node:crypto';
+import { oracleFingerprint } from '../src/explore.js';
+import { checkStories, checkStory, compileOracle, oraclePath, oracleSteps, RUN_BUDGET_MS } from '../src/oracle.js';
 import type { Observation, Step } from '../src/observe.js';
 
 const honest = await readFile(fileURLToPath(new URL('./fixtures/oracles/cart-honest.ts', import.meta.url)), 'utf8');
@@ -68,11 +70,11 @@ describe('оракул', () => {
     await expect(compileOracle(bad("import('node:fs');"))).rejects.toThrow(/import/);
   });
 
-  it('бесконечный цикл: ошибка не позже чем через 2 с', async () => {
+  it('бесконечный цикл: ошибка не позже чем через 6 с (два таймаута по 2 с: повтор)', async () => {
     const o = await compileOracle(bad('while (true) {}'));
     const t = Date.now();
     const res = checkStory(o, [{ kind: 'goto', path: '/cart' }], [cartObs([], 0)]);
-    expect(Date.now() - t).toBeLessThan(2000);
+    expect(Date.now() - t).toBeLessThan(6000);
     expect(res.error).toBeTruthy();
     expect(res.violations).toEqual([]);
   });
@@ -150,8 +152,182 @@ describe('оракул', () => {
     });
   });
 
+
+  describe('хост-сторона: код оракула не исполняется вне таймаута', () => {
+    const okRun = { steps: [{ kind: 'goto', path: '/cart' }] as Step[], observations: [cartObs([], 0)] };
+    const withTop = (top: string, body = '') => `${top}\nexport default { initial() { return {}; }, apply(s: unknown) { return s; }, check() { ${body} return []; } };`;
+    const batch = async (src: string) => {
+      const o = await compileOracle(src).catch(() => undefined);
+      return o;
+    };
+    /** Прогон с оракулом-атакой плюс нормальный прогон честного оракула в том же пакете не смешиваются: проверяем, что атака даёт ошибку быстро. */
+    const attack = async (src: string): Promise<{ ms: number; res: ReturnType<typeof checkStories> }> => {
+      const o = await batch(src);
+      if (!o) return { ms: 0, res: [{ violations: [], error: 'не загрузился' }] };
+      const t = Date.now();
+      const res = checkStories(o, [okRun, okRun, okRun]);
+      return { ms: Date.now() - t, res };
+    };
+
+    it('аксессор-сеттер на канале __s с configurable:false: быстрая ошибка, не зависание', async () => {
+      const a = await attack(withTop("Object.defineProperty(globalThis, '__s', { set() { for (;;); }, configurable: false });"));
+      expect(a.ms).toBeLessThan(8000);
+      expect(a.res.every((r) => r.error !== undefined)).toBe(true);
+    }, 30_000);
+
+    it('канал заблокирован после загрузки (freeze / writable:false): ошибка прогона, а не зависание', async () => {
+      for (const top of ["Object.freeze(globalThis);", "Object.defineProperty(globalThis, '__s', { writable: false, value: 'x' });", "Object.defineProperty(globalThis, '__m', { writable: false, value: 'x' });"]) {
+        const a = await attack(withTop(top));
+        expect(a.ms).toBeLessThan(8000);
+        expect(a.res.every((r) => r.error !== undefined)).toBe(true);
+      }
+    }, 60_000);
+
+    it('в пакете атакующий оракул не мешает остальным прогонам', async () => {
+      // оракул атакует только на прогоне с path === "/evil"; канал блокируется внутри check, следующий вызов упирается в ошибку
+      const o = await compileOracle(withTop('', "if (obs.path === '/evil') Object.freeze(globalThis);").replace('check()', 'check(s: unknown, obs: { path: string })'));
+      const evil = { steps: okRun.steps, observations: [{ ...cartObs([], 0), path: '/evil' }] };
+      const res = checkStories(o, [okRun, evil, okRun]);
+      expect(res[0]).toEqual({ violations: [] });
+      expect(res[2]).toEqual({ violations: [] });
+      // сам evil: initial/check отработали до заморозки, ошибки может не быть; главное — пакет жив
+      expect(res).toHaveLength(3);
+    }, 30_000);
+
+    it('огромный ответ одного прогона: ошибка только у него, соседи по пакету целы', async () => {
+      const o = await compileOracle(`export default { initial() { return {}; }, apply(s: unknown) { return s; },
+        check(s: unknown, obs: { path: string }) { return obs.path === '/big'
+          ? [{ law: 'L1', expected: 'x', actual: 'y'.repeat(3145728), facts: [], evidence: [] }] : []; } };`);
+      const big = { steps: okRun.steps, observations: [{ ...cartObs([], 0), path: '/big' }] };
+      const res = checkStories(o, [okRun, big, okRun, okRun]);
+      expect(res[1]).toMatchObject({ error: expect.stringMatching(/слишком большой ответ/) });
+      expect([res[0], res[2], res[3]]).toEqual([{ violations: [] }, { violations: [] }, { violations: [] }]);
+    }, 60_000);
+
+    it('__call, возвращающий объект с зацикленным toString: ошибка прогона', async () => {
+      const a = await attack(withTop("globalThis.__call = function () { return { toString() { for (;;); } }; };"));
+      expect(a.ms).toBeLessThan(15_000);
+      expect(a.res.every((r) => r.error !== undefined)).toBe(true);
+    }, 30_000);
+
+    it('__prep и __call подменены на цикл: ошибка по таймауту vm', async () => {
+      const o = await compileOracle(withTop("globalThis.__prep = function () { for (;;); };"));
+      const t = Date.now();
+      const res = checkStories(o, [okRun]);
+      expect(Date.now() - t).toBeLessThan(15_000);
+      expect(res[0]!.error).toBeTruthy();
+    }, 30_000);
+
+    it('исключение с зацикленным геттером message (в check и при загрузке): быстрая ошибка', async () => {
+      const inCheck = await attack(withTop('', "throw { get message() { for (;;); } };"));
+      expect(inCheck.ms).toBeLessThan(15_000);
+      expect(inCheck.res.every((r) => r.error !== undefined)).toBe(true);
+      const atLoad = await compileOracle(withTop('throw { get message() { for (;;); } };')).then(() => 'ok', (e: Error) => e.message);
+      expect(atLoad).toMatch(/Оракул/);
+    }, 60_000);
+
+    it('исключение-Proxy с зацикленной ловушкой при загрузке: не зависает', async () => {
+      const t = Date.now();
+      const msg = await compileOracle(withTop("throw new Proxy({}, { getOwnPropertyDescriptor() { for (;;); }, get() { for (;;); } });")).then(() => 'ok', (e: Error) => e.message);
+      expect(Date.now() - t).toBeLessThan(10_000);
+      expect(msg).toMatch(/Оракул/);
+    }, 30_000);
+
+    it('подмена JSON.parse/JSON.stringify в песочнице не влияет на разбор у хоста', async () => {
+      const o = await compileOracle(withTop('JSON.parse = JSON.stringify = function () { for (;;); };'));
+      expect(checkStories(o, [okRun])).toEqual([{ violations: [] }]);
+    }, 30_000);
+
+    it('бюджет прогона: медленные вызовы суммарно упираются в RUN_BUDGET_MS, повтора нет', async () => {
+      const o = await compileOracle(withTop('', 'const t = Date.now(); while (Date.now() - t < 800) {}'));
+      const steps: Step[] = [{ kind: 'goto', path: '/' }, ...Array.from({ length: 29 }, () => ({ kind: 'click', role: 'button', name: 'x' }) as Step)];
+      const long = { steps, observations: steps.map(() => cartObs([], 0)) };
+      const t = Date.now();
+      const res = checkStories(o, [long, okRun]);
+      const ms = Date.now() - t;
+      expect(res[0]!.error).toMatch(/бюджет/);
+      expect(ms).toBeLessThan(RUN_BUDGET_MS + 6000);
+      expect(res[1]).toEqual({ violations: [] });
+    }, 60_000);
+  });
+
+  describe('пакет: построчные результаты, убитый процесс не теряет сделанное', () => {
+    const loopSrc = `export default { initial() { return {}; }, apply(s) { return s; },
+      check(s, obs) { if (obs.path === '/loop') for (;;); return []; } };`;
+    const ok = { steps: [{ kind: 'goto', path: '/' }] as Step[], observations: [cartObs([], 0)] };
+    const loop = { steps: ok.steps, observations: [{ ...cartObs([], 0), path: '/loop' }] };
+
+    it('8 зацикленных и 2 нормальных прогона: нормальные успешны', async () => {
+      const o = await compileOracle(loopSrc);
+      const runs = [ok, loop, loop, loop, loop, ok, loop, loop, loop, loop];
+      const res = checkStories(o, runs);
+      expect(res.map((r) => r.error === undefined)).toEqual([true, false, false, false, false, true, false, false, false, false]);
+    }, 120_000);
+
+    it('общий SIGKILL: завершённые результаты сохранены, зависший помечен ошибкой, остальные доехали в свежем процессе', async () => {
+      const o = await compileOracle(loopSrc);
+      const res = checkStories(o, [ok, loop, ok, ok], { hardTimeoutMs: () => 3000 });
+      expect(res[0]).toEqual({ violations: [] });
+      expect(res[1]!.error).toBeTruthy();
+      expect(res[2]).toEqual({ violations: [] });
+      expect(res[3]).toEqual({ violations: [] });
+    }, 60_000);
+
+    it('больше 20 прогонов: делится на несколько процессов, порядок сохранён', async () => {
+      const o = await compileOracle(`export default { initial() { return {}; }, apply(s) { return s; },
+        check(s, obs) { return obs.path === '/b' ? [{ law: 'L', expected: 'e', actual: 'a', facts: [] }] : []; } };`);
+      const runs = Array.from({ length: 45 }, (_, i) => ({ steps: ok.steps, observations: [{ ...cartObs([], 0), path: i % 7 === 0 ? '/b' : '/a' }] }));
+      const res = checkStories(o, runs);
+      expect(res).toHaveLength(45);
+      res.forEach((r, i) => expect(r.violations.length).toBe(i % 7 === 0 ? 1 : 0));
+    }, 60_000);
+  });
+
   it('oraclePath', () => {
     expect(oraclePath('/r', 'cart')).toBe('/r/greenproof/oracles/cart.ts');
     expect(() => oraclePath('/r', '../x')).toThrow();
+  });
+});
+
+describe('вид шагов для оракула', () => {
+  it('шаг с локатором получает role и name; старый шаг и шаг без локатора не меняются', () => {
+    const src: Step[] = [
+      { kind: 'goto', path: '/' },
+      { kind: 'click', role: 'button', name: 'Старый' },
+      { kind: 'click', locator: { kind: 'role', role: 'button', name: 'Сохранить' } },
+      { kind: 'fill', locator: { kind: 'label', value: 'Название' }, value: 'gp-1' },
+      { kind: 'select', locator: { kind: 'attr', name: 'data-test', value: 'period' }, value: 'week' },
+      { kind: 'press', key: 'Enter' },
+    ];
+    const before = JSON.stringify(src);
+    const v = oracleSteps(src) as unknown as Record<string, unknown>[];
+    expect(JSON.stringify(src)).toBe(before);
+    expect(v[0]).toBe(src[0]);
+    expect(v[1]).toBe(src[1]);
+    expect(v[2]).toMatchObject({ role: 'button', name: 'Сохранить', locator: { kind: 'role' } });
+    expect(v[3]).toMatchObject({ name: 'Название', value: 'gp-1' });
+    expect(v[3]!.role).toBeUndefined();
+    expect(v[4]).toMatchObject({ name: 'period', value: 'week' });
+    expect(v[5]).toBe(src[5]);
+  });
+
+  it('оракул, читающий step.name, видит имя шага с локатором', async () => {
+    const o = await compileOracle(
+      "export default { initial() { return { n: [] }; }, apply(s: any, step: any) { return { n: [...s.n, step.role + ':' + step.name] }; }, check(s: any) { return s.n.length > 0 ? [{ law: 'L1', expected: s.n.join(','), actual: '', facts: [] }] : []; } };",
+    );
+    const obs: Observation = { path: '/', aria: '', net: [] };
+    const res = checkStory(o, [{ kind: 'goto', path: '/' }, { kind: 'click', locator: { kind: 'role', role: 'button', name: 'Сохранить' } }], [obs, obs]);
+    expect(res.error).toBeUndefined();
+    expect(res.violations[0]!.expected).toBe('button:Сохранить');
+  });
+
+  it('отпечаток оракула включает версию вида шагов: оракул со старым отпечатком переписывается', () => {
+    const laws = [{ id: 'L1', text: 'Итог равен сумме', observes: ['net'], status: 'accepted' }] as unknown as Parameters<typeof oracleFingerprint>[0];
+    // формула отпечатка до версии вида шагов
+    const old = createHash('sha256')
+      .update(JSON.stringify({ laws: laws.map((l) => ({ id: l.id, text: l.text, observes: l.observes })), falseAlarms: [] }))
+      .digest('hex')
+      .slice(0, 16);
+    expect(oracleFingerprint(laws, [])).not.toBe(old);
   });
 });

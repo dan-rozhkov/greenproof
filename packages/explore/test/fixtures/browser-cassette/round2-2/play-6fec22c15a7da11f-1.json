@@ -1,0 +1,73 @@
+{
+ "observations": [
+  {
+   "path": "/cart",
+   "aria": "- heading \"Корзина\" [level=1]\n- paragraph:\n  - link \"Дашборд\":\n    - /url: /dashboard\n- button \"Добавить яблоко\"\n- button \"Добавить грушу\"\n- list \"Позиции\"\n- status \"Итог\": \"0\"\n- status \"Позиций\": \"0\"",
+   "net": [
+    {
+     "method": "GET",
+     "path": "/cart",
+     "status": 200
+    },
+    {
+     "method": "GET",
+     "path": "/api/cart",
+     "status": 200,
+     "json": {
+      "items": [],
+      "discount": 0,
+      "total": 0,
+      "count": 0
+     }
+    }
+   ]
+  },
+  {
+   "path": "/cart",
+   "aria": "- heading \"Корзина\" [level=1]\n- paragraph:\n  - link \"Дашборд\":\n    - /url: /dashboard\n- button \"Добавить яблоко\"\n- button \"Добавить грушу\"\n- list \"Позиции\"\n- status \"Итог\": \"0\"\n- status \"Позиций\": \"0\"",
+   "net": []
+  },
+  {
+   "path": "/cart",
+   "aria": "- heading \"Корзина\" [level=1]\n- paragraph:\n  - link \"Дашборд\":\n    - /url: /dashboard\n- button \"Добавить яблоко\"\n- button \"Добавить грушу\"\n- list \"Позиции\"\n- status \"Итог\": \"0\"\n- status \"Позиций\": \"0\"",
+   "net": []
+  }
+ ],
+ "executed": 2,
+ "skipped": [
+  {
+   "index": 1,
+   "reason": "locator-not-found"
+  }
+ ],
+ "proxyLog": [
+  {
+   "method": "GET",
+   "host": "127.0.0.1:62424",
+   "path": "/cart",
+   "status": 200,
+   "contentType": "text/html; charset=utf-8"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:62424",
+   "path": "/api/cart",
+   "status": 200,
+   "contentType": "application/json"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:62424",
+   "path": "/cart",
+   "status": 200,
+   "contentType": "text/html; charset=utf-8"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:62424",
+   "path": "/api/cart",
+   "status": 200,
+   "contentType": "application/json"
+  }
+ ]
+}

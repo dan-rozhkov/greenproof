@@ -15,10 +15,15 @@
     }
   },
   "dependencies": {
+    "@ai-sdk/openai-compatible": "^3.0.100",
     "@greenproof/engine": "*",
+    "ai": "^7.1.1",
     "openai": "^7.71.0",
     "playwright": "^1.65.2",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
+  },
+  "optionalDependencies": {
+    "@sideform/browser-agent": "file:../../vendor/sideform-browser-agent-0.4.12.tgz"
   }
 }
