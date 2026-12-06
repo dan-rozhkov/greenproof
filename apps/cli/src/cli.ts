@@ -299,6 +299,7 @@ program
     try {
       const report = await runSensitivity({ dir, config, workDir, signal: handlers.hard, stop: handlers.stop, onEstimate: (e) => confirmEstimate(e, { yes: o.yes === true }), ...(proxyPort !== undefined ? { proxyPort } : {}), ...(egressProxy ? { egressProxy } : {}), ...(targetFiles !== undefined ? { targetFiles } : {}), ...(standAuth ? { standAuth } : {}) });
       finished = report;
+      handlers.escalate();
       const out = await writeReport(resolve(o.out), report);
       console.log(o.json ? JSON.stringify(report, null, 2) : summary(report, out.html));
       if (shouldOpenReport({ isTTY: process.stdout.isTTY === true, noOpen: o.open === false, json: o.json === true, ci: process.env.CI })) openReport(out.html);

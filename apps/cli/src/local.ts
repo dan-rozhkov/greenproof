@@ -103,6 +103,8 @@ export interface StopHandlers {
   hard: AbortSignal;
   /** Какой сигнал пришёл первым. */
   signalled(): NodeJS.Signals | undefined;
+  /** Отчёт готов: мягкой остановки больше нет, первый сигнал сразу жёсткий (прерывает загрузку и т. п.). */
+  escalate(): void;
   dispose(): void;
 }
 
@@ -115,9 +117,13 @@ export function installStopHandlers(opts: { onForceExit?: () => void } = {}): St
   const hard = new AbortController();
   let first: NodeJS.Signals | undefined;
   let count = 0;
+  let escalated = false;
   const onSignal = (sig: NodeJS.Signals) => {
     count++;
-    if (count === 1) {
+    if (escalated && count === 1) {
+      first = sig;
+      hard.abort();
+    } else if (count === 1) {
       first = sig;
       console.error('Останавливаюсь после текущей проверки, пишу частичный отчёт. Ещё раз Ctrl-C — выйти сразу');
       stop.abort();
@@ -137,6 +143,7 @@ export function installStopHandlers(opts: { onForceExit?: () => void } = {}): St
     stop: stop.signal,
     hard: hard.signal,
     signalled: () => first,
+    escalate() { escalated = true; },
     dispose() {
       process.off('SIGINT', onInt);
       process.off('SIGTERM', onTerm);

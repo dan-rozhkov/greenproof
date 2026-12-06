@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { Report } from '@greenproof/engine';
-import { changedTestFiles, defaultBaseRef, localSummaryLines, shouldOpenReport, stopExitCode } from '../src/local.js';
+import { installStopHandlers, changedTestFiles, defaultBaseRef, localSummaryLines, shouldOpenReport, stopExitCode } from '../src/local.js';
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, stdio: 'pipe' }).toString();
 function repo(branch: string | null): string {
@@ -112,5 +112,25 @@ describe('stopExitCode', () => {
     expect(stopExitCode('SIGINT', {}, true)).toBe(130);
     expect(stopExitCode('SIGTERM', {}, true)).toBe(143);
     expect(stopExitCode('SIGINT', { partial_reason: 'budget' }, true)).toBe(130);
+  });
+});
+
+describe('installStopHandlers.escalate', () => {
+  it('после escalate первый сигнал сразу жёсткий; без него — мягкий', () => {
+    const quiet = () => { const o = console.error; console.error = () => {}; return () => { console.error = o; }; };
+    const restore = quiet();
+    const a = installStopHandlers();
+    process.emit('SIGINT');
+    expect(a.stop.aborted).toBe(true);
+    expect(a.hard.aborted).toBe(false);
+    a.dispose();
+    const b = installStopHandlers();
+    b.escalate();
+    process.emit('SIGTERM');
+    restore();
+    expect(b.hard.aborted).toBe(true);
+    expect(b.signalled()).toBe('SIGTERM');
+    expect(stopExitCode(b.signalled(), { partial_reason: undefined as never }, b.hard.aborted)).toBe(143);
+    b.dispose();
   });
 });
