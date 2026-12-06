@@ -54,3 +54,20 @@ Not allowed as truth at `blind`: any file of the e2e-bench repository (their tes
 ## Success criterion (stage 1)
 
 kimai-decimal-duration buggy: the bug is caught by the judge on at least one level (blind or hinted) with qwen/qwen4-35b-a3b and with deepseek/deepseek-v4.1-flash; then clean and decoy of the same case: at most 1 false finding each. If caught, propose the 8 dev cases run (failure criterion in docs/09-bench.md).
+
+## Added during the live check
+
+- **Implementation code is never the truth** (d7e34cb). The first live run (qwen, hinted) cited the buggy `src/Utils/Duration.php` and wrote `8.20 → 8:11` as the rule. Spec search now returns tests, docs, schemas and translations only; relations get no area source files; the prompt asks for the meaning the source states in exact arithmetic.
+- **No zero probes** (763ec9a). On Kimai a zero duration saves a running entry, not a `0:00` one, and the relation expected `0:00`: a false finding. Cost: the zero boundary is no longer probed.
+- `GREENPROOF_MODEL_LOG=<dir>` writes every model call (redacted payload and answer) for debugging.
+
+## Results (kimai-decimal-duration, hinted, 1 repeat, judge qwen/qwen4-35b-a3b)
+
+| hunter | variant | caught / false | time | cost |
+|---|---|---|---|---|
+| deepseek/deepseek-v4.1-flash | buggy | caught (8.20 → 8:11, expected 8:12, from tests/Utils/DurationTest.php); 1 extra finding on probe `0`, fixed in 763ec9a | 20m37s | $0.26 |
+| deepseek/deepseek-v4.1-flash | clean | 0 findings (relations built, 8 probes played) | 16m05s | $0.14 |
+| deepseek/deepseek-v4.1-flash | decoy | 0 findings (8 probes played) | 19m04s | $0.18 |
+| qwen/qwen4-35b-a3b | buggy | not caught: run 1 cited the implementation; run 2 (after d7e34cb) proposed no relation, cause not logged | 14m / 11m | $0.08 / $0.05 |
+
+Owner's decision 2026-12-07: deepseek/deepseek-v4.1-flash becomes the default explore model; qwen/qwen4-35b-a3b judges the bench. Blind level and the qwen miss are open.
