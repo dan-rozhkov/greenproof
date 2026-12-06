@@ -5,8 +5,6 @@ import { ModelAuthError, ModelConfigError, ModelOutputError, type ModelClient } 
 import { TRUNCATED_MARK, truncateAria, type Observation, type Step } from './observe.js';
 import { checkStory, compileOracle } from './oracle.js';
 import type { Story } from './player.js';
-import { inputFills } from './relation.js';
-import type { PlayedRec } from './relations-draft.js';
 import { maskSecretValues } from './redact.js';
 import type { WalkResult } from './walk.js';
 
@@ -34,7 +32,6 @@ facts — массив (не объект) мест расхождения, об
 - Расхождение между моделью и записанным обходом не причина править модель: оно может быть настоящим багом. Правь код только при ошибке компиляции или исключении.
 - Если передан current (прежний оракул) и falseAlarms (ложные тревоги с причиной от человека), исправь оракул так, чтобы такие расхождения не возникали, и сохрани остальные проверки.
 - Если передан screens (экраны, которые появились во время историй, у каждого steps, которыми до него дошли), расширь модель так, чтобы действия, доступные на этих экранах (например, удаление позиции), моделировались верно, а прежние проверки из current остались. Если действие нельзя смоделировать надёжно, после него модель перестаёт проверять зависимые законы, а не гадает: помечай состояние как неизвестное (например, known: false) и пропускай проверки.
-- Закон с kind 'relation' — связь «ввод → результат»: в нём input (страница и локатор поля), rule (как результат вычисляется из ввода) и output (где искать результат). Ожидание вычисляй из step.value шага fill/select, чей локатор равен input.locator, по rule и сверяй с местом output после сохранения (выдержки записанных историй — relations: шаги от заполнения до первого наблюдения после сохранения). Значения из обхода, recorded и examples не зашивай в код как ожидания: константы-«нормы» запрещены, ожидание всегда считается из ввода. Отношение проверяй только когда в истории есть шаг с этим локатором и наблюдение после сохранения; иначе нарушения нет. Если вычисленное по rule не совпало с экраном или ответом, это нарушение закона, а не повод править модель. У такого закона source и evidence указывают источник правила (spec, tests или hints): проверка следует этому источнику, а не твоим общим представлениям.
 - Для каждого активного закона опиши проверку; id закона в нарушении должен совпадать с id закона.
 Ответ — JSON по схеме: { source } с полным текстом файла.`;
 
@@ -74,47 +71,6 @@ const lawView = (l: Law) =>
     ? { id: l.id, text: l.text, endpoints: l.endpoints, observes: l.observes, kind: l.kind, input: l.input, rule: l.rule, output: l.output, examples: l.examples, source: l.source, evidence: l.evidence }
     : { id: l.id, text: l.text, endpoints: l.endpoints, observes: l.observes };
 
-export const MAX_EXCERPTS_PER_LAW = 3;
-/** Total aria budget of all excerpts (4 × MAX_SCREEN_ARIA_CHARS): beyond it observations keep path and net but lose aria. */
-export const MAX_EXCERPTS_ARIA_CHARS = 16_000;
-
-/**
- * Per relation law: the recorded slice from the first fill of the input to the first observation after the save, for the oracle to find `output`.
- * Stories listed in `law.stories` come first, then any other played story with the input (draft relations of past runs name old ids).
- */
-export function relationExcerpts(laws: Law[], played: PlayedRec[]): { law: string; story: string; steps: Step[]; observations: Observation[] }[] {
-  const out: { law: string; story: string; steps: Step[]; observations: Observation[] }[] = [];
-  let ariaLeft = MAX_EXCERPTS_ARIA_CHARS;
-  for (const law of laws) {
-    if (!isRelation(law) || !law.input) continue;
-    const listed = (p: PlayedRec): boolean => !!law.stories?.includes(p.story.id);
-    const ordered = [...played.filter(listed), ...played.filter((p) => !listed(p))];
-    let n = 0;
-    for (const { story, recorded } of ordered) {
-      if (n >= MAX_EXCERPTS_PER_LAW) break;
-      const f = inputFills(law, recorded);
-      if (!f) continue;
-      const to = f.save + 1;
-      out.push({
-        law: law.id,
-        story: story.id,
-        steps: recorded.steps.slice(f.fills[0]!, to),
-        observations: recorded.observations.slice(f.fills[0]!, to).map((o) => {
-          const aria = o.aria.length <= MAX_SCREEN_ARIA_CHARS ? o.aria : o.aria.slice(0, MAX_SCREEN_ARIA_CHARS) + TRUNCATED_MARK;
-          if (aria.length > ariaLeft) {
-            ariaLeft = 0;
-            return { ...o, aria: TRUNCATED_MARK };
-          }
-          ariaLeft -= aria.length;
-          return { ...o, aria };
-        }),
-      });
-      n++;
-    }
-  }
-  return out;
-}
-
 /** Пишет оракул (шаг 3): до трёх попыток, только при ошибке компиляции или исключении на записанном обходе. */
 export async function writeOracle(
   ctx: AreaContext,
@@ -132,11 +88,10 @@ export async function writeOracle(
     purposePrefix?: string;
     /** Дополнительные записи (проигранные истории первого раунда): оракул, падающий на любой из них, — неудачная попытка. */
     validate?: { steps: Step[]; observations: Observation[] }[];
-    /** Выдержки записей для законов-отношений (`relationExcerpts`). */
-    relations?: ReturnType<typeof relationExcerpts>;
   },
 ): Promise<{ source: string; attempts: number; built: boolean }> {
-  const accepted = activeLaws(laws);
+  // the model oracle sees fact laws only: relations are checked by code (relation-check.ts)
+  const accepted = activeLaws(laws).filter((l) => !isRelation(l));
   const steps: Step[] = recorded.map((o) => ({ kind: 'goto', path: o.path }));
   let previous: { source: string; error: string } | undefined;
   let source = '';
@@ -157,7 +112,6 @@ export async function writeOracle(
           recorded,
           ...(extra?.current ? { current: extra.current } : {}),
           ...(extra?.screens?.length ? { screens: extra.screens } : {}),
-          ...(extra?.relations?.length ? { relations: extra.relations } : {}),
           ...(extra?.falseAlarms?.length ? { falseAlarms: extra.falseAlarms } : {}),
           ...(previous ? { previous } : {}),
         },

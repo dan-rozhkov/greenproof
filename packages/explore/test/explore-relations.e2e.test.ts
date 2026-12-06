@@ -28,37 +28,6 @@ const RELATION_TEXT = 'Введённые часы показываются в �
 /** Round-1 oracle: knows nothing yet (no violations). */
 const EMPTY_ORACLE = 'export default { initial() { return {}; }, apply(s) { return s; }, check() { return []; } };';
 
-const sortedJson = (o: Record<string, unknown>): string => JSON.stringify(Object.fromEntries(Object.keys(o).sort().map((k) => [k, o[k]])));
-
-/** Honest hours oracle (fixtures/oracles/hours-honest.ts) for the relation `law` on the input `locator`: expected time from the typed input. */
-const honestOracle = (law: string, locator: Record<string, unknown>): string => `
-function minutes(raw) {
-  const v = String(raw).trim();
-  const hm = /^(\\d+):(\\d{2})$/.exec(v);
-  if (hm) return Number(hm[1]) * 60 + Number(hm[2]);
-  if (/^\\d+$/.test(v)) return Number(v) * 60;
-  if (/^\\d+[.,]\\d+$/.test(v)) return Math.round(Number(v.replace(',', '.')) * 60);
-  return undefined;
-}
-const fmt = (m) => Math.floor(m / 60) + ':' + String(m % 60).padStart(2, '0');
-const LOC = ${JSON.stringify(sortedJson(locator))};
-const key = (o) => JSON.stringify(Object.fromEntries(Object.keys(o).sort().map((k) => [k, o[k]])));
-const isHours = (step) => step.kind === 'fill' && !!step.locator && key(step.locator) === LOC;
-export default {
-  initial() { return { hours: '' }; },
-  apply(state, step) { return isHours(step) ? { hours: step.value } : state; },
-  check(state, obs) {
-    const saved = obs.net.some((n) => n.method === 'POST' && n.path === '/api/hours' && n.status === 201);
-    const m = minutes(state.hours);
-    if (!saved || m === undefined) return [];
-    const want = fmt(m);
-    const shown = [...obs.aria.matchAll(/- cell "(\\d+:\\d{2})"/g)].map((x) => x[1]).at(-1);
-    if (shown === undefined || shown === want) return [];
-    return [{ law: '${law}', expected: 'cell ' + want, actual: 'cell ' + shown, facts: [{ kind: 'screen', role: 'cell', name: want, expected: want, actual: shown }], evidence: ['POST /api/hours'] }];
-  },
-};
-`;
-
 interface Call { purpose: string; payload: any }
 
 /** Scripted model of the area keyed by purpose: oracle / oracle2 / goals / relations. */
@@ -66,10 +35,8 @@ function fakeModel(calls: Call[]): ModelClient {
   const answer = (purpose: string, payload: any): unknown => {
     const kind = purpose.replace(/-hours(-\d+)?$/, '');
     if (kind === 'oracle') return { source: EMPTY_ORACLE };
-    if (kind === 'oracle2') {
-      const rel = payload.laws.find((l: any) => l.kind === 'relation');
-      return { source: rel ? honestOracle(rel.id, rel.input.locator) : EMPTY_ORACLE };
-    }
+    // relations are checked by code: the model oracle never sees them
+    if (kind === 'oracle2') return { source: EMPTY_ORACLE };
     if (purpose === 'goals-hours-1') return { goals: [{ goal: 'Введи 3:24 в поле Hours и сохрани запись', laws: ['L1'] }] };
     if (purpose === 'goals-hours-2') return { goals: [] };
     if (kind === 'relations') {
@@ -84,6 +51,7 @@ function fakeModel(calls: Call[]): ModelClient {
           rule: 'десятичные часы d → ч:мм от round(d·60) минут; ч:мм → то же; целое n → n:00',
           output: 'последняя строка таблицы Entries, столбец Time',
           probes: [{ values: ['1.15'] }],
+          expect: [{ value: '3:24', shown: '3:24' }, { value: '1.15', shown: '1:09' }],
           examples: ['2.5 → 2:30'],
           source: 'docs/hours.md',
           evidence: 'The saved entry is shown in the Entries table as h:mm, rounded to the nearest minute.',
@@ -136,9 +104,10 @@ describe('explore: законы-отношения и пробы на стран
     const laws = await fileLaws(dir);
     const rel = laws.find((l) => l.kind === 'relation')!;
     expect(rel).toMatchObject({ id: 'L2', status: 'draft', text: RELATION_TEXT, source: 'docs/hours.md', evidence: expect.stringContaining('rounded to the nearest minute') });
-    // the round-2 oracle got the excerpts of the relation
-    const o2 = calls.find((c) => c.purpose.startsWith('oracle2-'))!;
-    expect(o2.payload.relations?.[0]).toMatchObject({ law: 'L2' });
+    // relations are checked by code: no oracle call saw them
+    const oracleCalls = calls.filter((c) => c.purpose.startsWith('oracle'));
+    expect(oracleCalls.length).toBeGreaterThan(0);
+    expect(oracleCalls.every((c) => !c.payload.relations && !c.payload.laws.some((l: any) => l.kind === 'relation'))).toBe(true);
 
     const f = r.findings.find((x) => x.law === 'L2' && x.repeat === 'confirmed');
     expect(f, JSON.stringify({ findings: r.findings, blind: r.blindLaws, lines })).toBeDefined();
@@ -169,7 +138,7 @@ describe('explore: законы-отношения и пробы на стран
     const after = await fileLaws(dir);
     expect(after.filter((l) => l.kind === 'relation')).toHaveLength(1);
     expect(after).toEqual(before);
-    // the oracle was written for this relation already: reused, not rewritten
+    // relations do not enter the oracle fingerprint: round 1 reuses the oracle (round 2 may still refresh it for new screens)
     expect(r.oracle.reused || r.oracle.refreshed, JSON.stringify(r.oracle)).toBe(true);
     expect(calls.some((c) => /^oracle-hours-/.test(c.purpose)), lines.join('\n')).toBe(false);
     const f = r.findings.find((x) => x.law === 'L2' && x.repeat === 'confirmed');
@@ -193,17 +162,15 @@ describe('explore: законы-отношения и пробы на стран
     expect(r.findings.filter((f) => f.law === 'L2')).toEqual([]);
   });
 
-  it('принятое отношение: оракул раунда 2 переписан с выдержками, находка не временная', { timeout: 900_000 }, async () => {
+  it('принятое отношение: оракул не переписывается, находка не временная', { timeout: 900_000 }, async () => {
     expect(dir).not.toBe('');
     const laws = (await fileLaws(dir)).map((l) => (l.id === 'L2' ? { ...l, status: 'accepted' as const } : l));
     const calls: Call[] = [];
     const lines: string[] = [];
     const r = await runExplore(hoursOpts(e, laws, calls, lines));
-    // accepting changes the fingerprint: round 1 rewrites the oracle without excerpts, so round 2 must refresh it with them
-    expect(calls.some((c) => c.purpose === 'oracle-hours-1'), lines.join('\n')).toBe(true);
-    const o2 = calls.find((c) => c.purpose.startsWith('oracle2-'));
-    expect(o2?.payload.relations?.[0], lines.join('\n')).toMatchObject({ law: 'L2' });
-    expect(r.oracle.refreshed).toBe(true);
+    // accepting a relation does not change the oracle fingerprint: round 1 does not rewrite the oracle, and no oracle call sees the relation
+    expect(calls.some((c) => c.purpose.startsWith('oracle-')), lines.join('\n')).toBe(false);
+    expect(calls.filter((c) => c.purpose.startsWith('oracle')).every((c) => !c.payload.laws.some((l: any) => l.kind === 'relation'))).toBe(true);
     const f = r.findings.find((x) => x.law === 'L2' && x.repeat === 'confirmed');
     expect(f, JSON.stringify({ findings: r.findings, lines })).toBeDefined();
     expect(f!.provisional).toBeUndefined();

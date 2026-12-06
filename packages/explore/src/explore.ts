@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { LanguageModel } from 'ai';
 import { proxyAppOptions, type GreenproofConfig } from '@greenproof/engine';
-import { newScreens, proposeGoals, proposeStories, relationExcerpts, writeOracle, type Screen } from './agent.js';
+import { newScreens, proposeGoals, proposeStories, writeOracle, type Screen } from './agent.js';
 import { baselineStories } from './baseline.js';
 import { AREA_NAME_RE, type ExploreConfig } from './config.js';
 import { collectContext, type AreaContext } from './context.js';
@@ -26,8 +26,9 @@ import { ORACLE_STEP_FORMAT, OracleError, checkStory, compileOracle, oraclePath,
 import { OracleReportSchema, stepSchema, type OracleReport, type ReportFinding } from './oracle-report.js';
 import { playStory, type PlayOptions, type PlayResult, type Story } from './player.js';
 import type { recordGoal } from './recorder.js';
+import { withRelations } from './relation-check.js';
 import { MAX_PROBES_PER_RUN, MAX_RELATIONS, probeSeqSeed, probeStories, saveIndex } from './relation.js';
-import { draftRelations, loadSpec, relationFields, type PlayedRec } from './relations-draft.js';
+import { draftRelations, type PlayedRec } from './relations-draft.js';
 import { FINAL_SELF_CHECK_BUDGET_MS, selfCheck, type BlindReason, type SelfCheckRow } from './selfcheck.js';
 import { checkSuite, type CheckSuiteOptions, type SuiteVerdict } from './suitecheck.js';
 import { walkArea, type WalkResult } from './walk.js';
@@ -402,16 +403,8 @@ const sortFindings = (a: { law: string; id: string }, b: { law: string; id: stri
 
 const FINGERPRINT_PREFIX = '// greenproof-fingerprint: ';
 const SCREENS_PREFIX = '// greenproof-screens: ';
+/** Marker of older oracle files (relations were once sent to the model): still stripped on read, never written. */
 const RELATIONS_PREFIX = '// greenproof-relations: ';
-
-/** Hash of the relation set an oracle was written for with excerpts: ids, input, rule and output. */
-export function relationsHash(laws: Law[]): string {
-  const data = laws
-    .filter(isRelation)
-    .map((l) => ({ id: l.id, input: l.input ?? null, rule: l.rule ?? null, output: l.output ?? null }))
-    .sort((a, b) => cmp(a.id, b.id));
-  return createHash('sha256').update(JSON.stringify(data)).digest('hex').slice(0, 16);
-}
 
 /** Хеш экранов, по которым оракул обновлён: отсортированные aria, склеенные переводом строки. */
 export function screensHash(screens: { aria: string }[]): string {
@@ -423,14 +416,15 @@ export const isFatalModelError = (e: unknown): boolean => e instanceof ModelAuth
 const firstLine = (e: unknown): string => String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 300);
 
 /**
- * Fingerprint of the oracle's input: step format version, the laws the oracle sees (`activeLaws`: accepted laws and
- * draft relations) and false alarms with reasons. Editing a relation rule or accepting it changes the fingerprint.
+ * Fingerprint of the oracle's input: step format version, the fact laws the model oracle sees and false alarms with
+ * reasons. Relation laws are checked by code and do not enter it: editing them never forces an oracle rewrite.
  */
 export function oracleFingerprint(laws: Law[], falseAlarms: { law: string; expected: string; actual: string; reason?: string }[]): string {
   const data = {
     stepFormat: ORACLE_STEP_FORMAT,
     laws: laws
-      .map((l) => ({ id: l.id, status: l.status, kind: l.kind ?? 'fact', text: l.text, observes: l.observes, input: l.input ?? null, rule: l.rule ?? null, output: l.output ?? null, examples: l.examples ?? null, ...(isRelation(l) ? { source: l.source, evidence: l.evidence ?? null } : {}) }))
+      .filter((l) => !isRelation(l))
+      .map((l) => ({ id: l.id, status: l.status, kind: l.kind ?? 'fact', text: l.text, observes: l.observes, input: l.input ?? null, rule: l.rule ?? null, output: l.output ?? null, examples: l.examples ?? null }))
       .sort((a, b) => cmp(a.id, b.id)),
     falseAlarms: falseAlarms.map((f) => [f.law, f.expected, f.actual, f.reason ?? '']).sort((a, b) => cmp(JSON.stringify(a), JSON.stringify(b))),
   };
@@ -438,19 +432,19 @@ export function oracleFingerprint(laws: Law[], falseAlarms: { law: string; expec
 }
 
 /** Oracle file → fingerprint from the first line, optional screens and relations markers, and the source without them (the model sees only the source). */
-function splitFingerprint(file: string): { fingerprint?: string; screens?: string; relations?: string; source: string } {
+function splitFingerprint(file: string): { fingerprint?: string; screens?: string; source: string } {
   const nl = file.indexOf('\n');
   const first = nl < 0 ? file : file.slice(0, nl);
   if (!first.startsWith(FINGERPRINT_PREFIX)) return { source: file };
   const fingerprint = first.slice(FINGERPRINT_PREFIX.length).trim();
   let rest = nl < 0 ? '' : file.slice(nl + 1);
-  const marks: { screens?: string; relations?: string } = {};
+  const marks: { screens?: string } = {};
   for (;;) {
     const prefix = rest.startsWith(SCREENS_PREFIX) ? SCREENS_PREFIX : rest.startsWith(RELATIONS_PREFIX) ? RELATIONS_PREFIX : undefined;
     if (!prefix) break;
     const n2 = rest.indexOf('\n');
     const value = rest.slice(prefix.length, n2 < 0 ? undefined : n2).trim();
-    if (value) marks[prefix === SCREENS_PREFIX ? 'screens' : 'relations'] = value;
+    if (value && prefix === SCREENS_PREFIX) marks.screens = value;
     rest = n2 < 0 ? '' : rest.slice(n2 + 1);
   }
   return { fingerprint, ...marks, source: rest };
@@ -500,9 +494,8 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     let currentSource: string | undefined;
     let currentFingerprint: string | undefined;
     let currentScreens: string | undefined;
-    let currentRelations: string | undefined;
     try {
-      ({ source: currentSource, fingerprint: currentFingerprint, screens: currentScreens, relations: currentRelations } = splitFingerprint(await readFile(oracleFile, 'utf8')));
+      ({ source: currentSource, fingerprint: currentFingerprint, screens: currentScreens } = splitFingerprint(await readFile(oracleFile, 'utf8')));
     } catch {
       currentSource = undefined;
     }
@@ -563,8 +556,6 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
         }
       }
       if (!built) {
-        // the oracle follows the rule sources of active relation laws: they need the spec excerpts too
-        if (laws.some(isRelation)) await loadSpec(context, relationFields(laws, []));
         const res = await writeOracle(context, laws, recorded.observations, model, o.area, {
           ...(currentSource ? { current: currentSource } : {}),
           ...(falseAlarms.length ? { falseAlarms } : {}),
@@ -583,15 +574,15 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
         blindLaws: laws.map((l) => ({ lawId: l.id, reason: 'oracle-error' })),
       });
     }
-    const saveOracle = async (src: string, screensHex?: string, relationsHex?: string): Promise<void> => {
+    const saveOracle = async (src: string, screensHex?: string): Promise<void> => {
       await mkdir(dirname(oracleFile), { recursive: true });
       const body = splitFingerprint(src).source;
-      // the fingerprint of the laws the oracle was written for (relations drafted in this run included)
-      const head = `${FINGERPRINT_PREFIX}${oracleFingerprint(laws, falseAlarms)}\n${screensHex ? `${SCREENS_PREFIX}${screensHex}\n` : ''}${relationsHex ? `${RELATIONS_PREFIX}${relationsHex}\n` : ''}`;
+      // the fingerprint of the fact laws the oracle was written for
+      const head = `${FINGERPRINT_PREFIX}${oracleFingerprint(laws, falseAlarms)}\n${screensHex ? `${SCREENS_PREFIX}${screensHex}\n` : ''}`;
       await writeFile(oracleFile, `${head}${body.endsWith('\n') ? body : `${body}\n`}`);
     };
     if (!reused) await saveOracle(source);
-    const oracle = await compileOracle(source);
+    const oracle = withRelations(await compileOracle(source), laws);
 
     // 4. самопроверка
     let rows = selfCheck(oracle, laws, recorded);
@@ -686,7 +677,9 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     };
 
     /** Swaps in the refreshed oracle: self-check, candidates and oracle errors are recomputed on the recorded walk and stories (no replay). */
-    const adoptOracle = (next: CompiledOracle): void => {
+    const adoptOracle = (adopted: CompiledOracle): void => {
+      let next = adopted;
+      next = withRelations(next, laws);
       c.oracle = next;
       // facts: as on the walk; relations: sighted only when sighted on at least one played recording, otherwise blind with
       // the most telling reason of the walk and the played recordings (input seen but corruption missed: no-consistent-detected)
@@ -816,7 +809,6 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     let budgetOk = await playAll(round1);
 
     // 6a. Relation laws: one model call over the played stories (whoever recorded them); drafts take part in this run as provisional laws
-    const newRelations: Law[] = [];
     if (!c.signal?.aborted && !c.degraded.has('model-budget') && !model.exhausted() && played.some((p) => hasInputSave(p.res.recorded))) {
       try {
         progress('Отношения: модель предлагает');
@@ -837,7 +829,6 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
           const before = new Set(prev.laws.map((l) => l.id));
           const fresh = next.laws.filter((l) => !before.has(l.id));
           kept = fresh.length;
-          newRelations.push(...fresh);
           const known = new Set(allLaws.map((l) => l.id));
           allLaws = [...allLaws, ...fresh.filter((l) => !known.has(l.id))];
           // at most MAX_RELATIONS draft relations stay active (activeLaws): the oldest ones beyond the cap leave this run
@@ -853,7 +844,8 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
           }
           const freshActive = fresh.filter((l) => active.has(l.id));
           for (const l of freshActive) provisional.add(l.id);
-          // the round-1 oracle does not know them: blind until an oracle is adopted and sees them on a recording
+          // the code check sees them from now on: probes and self-check use the re-wrapped oracle
+          c.oracle = withRelations(c.oracle, laws);
           rows.push(...selfCheck(c.oracle, freshActive, recorded));
         }
         if (!skipped) progress(`Отношения: ${kept} (отброшено ${dropped.length + drafts.length - kept})`);
@@ -879,12 +871,8 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     let modelRound2 = false;
     if (sighted.size > 0 && budgetOk && !c.signal?.aborted && remaining > 0 && !c.degraded.has('model-budget')) {
       screens = newScreens(walk, played.map((p) => ({ story: p.story, recorded: p.res.recorded })), o.secrets);
-      const excerpts = relationExcerpts(laws, playedRecs());
-      if (laws.some(isRelation)) await loadSpec(context, relationFields(laws, playedRecs()));
-      const relHash = relationsHash(laws);
-      // relations need a rewrite unless the oracle file was reused and already written with excerpts for this relation set
-      const relNeedsRefresh = excerpts.length > 0 && !(reused && currentRelations === relHash);
-      if (screens.length > 0 || relNeedsRefresh || laws.some(isRelation)) {
+      // the model oracle refreshes on new screens only: relations are checked by code, so they never force a rewrite
+      if (screens.length > 0 || laws.some(isRelation)) {
         if (!browserLeft()) {
           c.partial = true;
           c.degraded.add('browser-budget');
@@ -892,24 +880,21 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
         } else {
           modelRound2 = true;
           const hash = screensHash(screens);
-          if (screens.length === 0 && !relNeedsRefresh) {
-            // only relations the current oracle was written for already
+          if (screens.length === 0) {
+            // only relations: they are checked by code, probes run with the current oracle
             refreshedOk = true;
-          } else if (reused && currentScreens === hash && !relNeedsRefresh) {
+          } else if (reused && currentScreens === hash) {
             // the oracle file was already refreshed for these screens: no rewrite, round 2 uses the current oracle
             progress('Оракул, раунд 2: уже учитывает эти экраны, обновление пропущено');
             refreshedOk = true;
           } else {
             try {
-              progress(newRelations.length === 0 && !relNeedsRefresh
-                ? `Оракул, раунд 2: обновление по новым экранам (${screens.length})`
-                : `Оракул, раунд 2: обновление (новых экранов ${screens.length}, отношений ${laws.filter(isRelation).length})`);
+              progress(`Оракул, раунд 2: обновление по новым экранам (${screens.length})`);
               const res = await writeOracle(context, laws, recorded.observations, model, o.area, {
                 current: source,
                 screens,
                 purposePrefix: 'oracle2',
                 validate: played.map((p) => ({ steps: p.res.recorded.steps, observations: p.res.recorded.observations })),
-                relations: excerpts,
                 ...(falseAlarms.length ? { falseAlarms } : {}),
               });
               if (!res.built) {
@@ -927,7 +912,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
                   progress(`Предупреждение: обновлённый оракул отвергнут (зрячих законов на обходе ${nextSighted} вместо ${prevSighted}); второй раунд историй пропущен, оракул первого раунда`);
                 } else {
                   source = res.source;
-                  await saveOracle(source, hash, excerpts.length > 0 ? relHash : undefined);
+                  await saveOracle(source, hash);
                   adoptOracle(next);
                   sightedLaws = laws.filter((l) => sighted.has(l.id));
                   refreshed = true;
@@ -1101,7 +1086,7 @@ export async function runReplay(opts: ExploreRunOptions): Promise<OracleReport> 
     }
     let oracle: CompiledOracle;
     try {
-      oracle = await compileOracle(source);
+      oracle = withRelations(await compileOracle(source), laws);
     } catch (e) {
       throw new ReplayError(`Оракул ${oraclePath(o.dir, o.area)} не загрузился: ${(e as Error).message}`);
     }

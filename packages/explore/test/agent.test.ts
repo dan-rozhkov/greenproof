@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { AGENT_MAX_TOKENS, GOALS_SYSTEM_PROMPT, MAX_EXCERPTS_ARIA_CHARS, MAX_SCREENS, ORACLE_SYSTEM_PROMPT, relationExcerpts, MAX_SCREENS_PER_STORY, MAX_SCREEN_ARIA_CHARS, newScreens, proposeGoals, proposeStories, writeOracle } from '../src/agent.js';
+import { AGENT_MAX_TOKENS, GOALS_SYSTEM_PROMPT, MAX_SCREENS, ORACLE_SYSTEM_PROMPT, MAX_SCREENS_PER_STORY, MAX_SCREEN_ARIA_CHARS, newScreens, proposeGoals, proposeStories, writeOracle } from '../src/agent.js';
 import { AGENT_RULES, agentNote } from '../src/recorder.js';
 import type { AreaContext } from '../src/context.js';
 import type { ExploreConfig } from '../src/config.js';
@@ -340,50 +340,19 @@ describe('relation laws in prompts', () => {
     },
   }];
 
-  it('ORACLE_SYSTEM_PROMPT знает отношения', () => {
-    expect(ORACLE_SYSTEM_PROMPT).toContain('relation');
-    expect(ORACLE_SYSTEM_PROMPT).toContain('step.value');
-    expect(ORACLE_SYSTEM_PROMPT).toContain('не зашивай');
+  it('ORACLE_SYSTEM_PROMPT не говорит об отношениях: их проверяет код', () => {
+    expect(ORACLE_SYSTEM_PROMPT).not.toContain("kind 'relation'");
+    expect(ORACLE_SYSTEM_PROMPT).not.toContain('step.value');
   });
 
-  it('writeOracle передаёт relations и вид отношения без probes', async () => {
+  it('writeOracle не передаёт модели законы-отношения', async () => {
     const { spy, model: m } = client([{ source: honest }]);
-    const relations = relationExcerpts([rel], played);
-    await writeOracle(ctx, [rel], [obs(0)], m, 'cart', { relations });
+    await writeOracle(ctx, [rel, laws[0]!], [obs(0)], m, 'cart', {});
     const user = spy.mock.calls[0]![0].user;
-    expect(user).toContain('"relations"');
-    expect(user).toContain('"rule"');
-    expect(user).not.toContain('"probes"');
-  });
-
-  it('writeOracle sends source and evidence of a relation so the oracle can follow them', async () => {
-    const { spy, model: m } = client([{ source: honest }]);
-    await writeOracle(ctx, [{ ...rel, source: 'docs/hours.md', evidence: 'Hours are entered as h:mm' }], [obs(0)], m, 'cart', {});
-    const user = spy.mock.calls[0]![0].user;
-    expect(user).toMatch(/"source": ?"docs\/hours.md"/);
-    expect(user).toMatch(/"evidence": ?"Hours are entered as h:mm"/);
-  });
-
-  it('relationExcerpts: срез от заполнения до наблюдения после сохранения', () => {
-    const ex = relationExcerpts([rel, laws[0]!], played);
-    expect(ex).toHaveLength(1);
-    expect(ex[0]).toMatchObject({ law: 'L3', story: 'S1' });
-    expect(ex[0]!.steps.map((s) => s.kind)).toEqual(['fill', 'click']);
-    expect(ex[0]!.observations).toHaveLength(2);
-  });
-
-  it('relationExcerpts: истории не из law.stories тоже идут; aria сверх общего предела отбрасывается', () => {
-    const big = 'x'.repeat(MAX_SCREEN_ARIA_CHARS);
-    const many = Array.from({ length: 3 }, (_, i) => ({
-      story: { id: `S${i + 10}`, laws: [], steps: [] },
-      recorded: { ...played[0]!.recorded, observations: played[0]!.recorded.observations.map((x) => ({ ...x, aria: big })) },
-    }));
-    const rels = [rel, { ...rel, id: 'L4' }, { ...rel, id: 'L5' }];
-    const ex = relationExcerpts(rels, many);
-    expect(ex.map((x) => x.story).slice(0, 3)).toEqual(['S10', 'S11', 'S12']);
-    const total = ex.flatMap((x) => x.observations).filter((x) => x.aria !== TRUNCATED_MARK).reduce((n, x) => n + x.aria.length, 0);
-    expect(total).toBeLessThanOrEqual(MAX_EXCERPTS_ARIA_CHARS);
-    expect(ex.at(-1)!.observations.every((x) => x.aria === TRUNCATED_MARK)).toBe(true);
+    expect(user).not.toContain('"relations"');
+    expect(user).not.toContain('"rule"');
+    expect(user).not.toContain('L3');
+    expect(user).toContain(laws[0]!.id);
   });
 
   it('GOALS_SYSTEM_PROMPT и proposeGoals с probes', async () => {
