@@ -44,7 +44,8 @@ export function matchGlob(pattern: string, path: string): boolean {
   return matchSegs(segments(pattern), segments(path));
 }
 
-export function matchRule(rule: Pick<CorruptionRule, 'match'>, req: { method: string; path: string }): boolean {
+export function matchRule(rule: Pick<CorruptionRule, 'match'>, req: { method: string; path: string; host?: string }): boolean {
+  if (rule.match.host !== undefined && rule.match.host !== req.host) return false;
   const m = rule.match.method;
   if (m !== '*' && m.toUpperCase() !== req.method.toUpperCase()) return false;
   return matchGlob(rule.match.path, req.path);

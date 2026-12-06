@@ -6,6 +6,13 @@ import { loadConfig } from '@greenproof/engine';
 import { loadExploreConfig } from '../src/config.js';
 
 describe('loadExploreConfig', () => {
+  it('reset: без explore.reset берётся run.reset, явный сильнее', () => {
+    const raw = { areas: { a: { entry: '/a' } } };
+    expect(loadExploreConfig(raw, { reset: 'npm run db:reset' }).reset).toBe('npm run db:reset');
+    expect(loadExploreConfig({ ...raw, reset: 'own' }, { reset: 'npm run db:reset' }).reset).toBe('own');
+    expect(loadExploreConfig(raw).reset).toBeUndefined();
+  });
+
   it('defaults', () => {
     const c = loadExploreConfig({ areas: { billing: { entry: '/billing' } } });
     expect(c.forbid).toEqual([]);

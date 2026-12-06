@@ -1,0 +1,6 @@
+app:
+  base_url: http://localhost:${FRONT_PORT}
+run:
+  command: PLAYWRIGHT_JUNIT_OUTPUT_NAME=reports/junit.xml npx playwright test --reporter=junit
+  junit: reports/junit.xml
+  single: PLAYWRIGHT_JUNIT_OUTPUT_NAME=reports/junit.xml npx playwright test {file} -g {grep} --reporter=junit

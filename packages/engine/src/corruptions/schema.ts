@@ -3,7 +3,8 @@ import { z } from 'zod';
 export interface CorruptionRule {
   id: string;
   area?: string;
-  match: { method: string; path: string };
+  /** `host` (`hostname:port`) ограничивает правило одним хостом приложения; без него — любой хост. */
+  match: { method: string; path: string; host?: string };
   action: Action;
 }
 export type Action =
@@ -49,7 +50,7 @@ export function uniqueCorruptionIds(rules: Array<{ id: string }>, ctx: z.Refinem
 export const corruptionRuleSchema: z.ZodType<CorruptionRule> = z.object({
   id: z.string().min(1),
   area: z.string().optional(),
-  match: z.object({ method: z.string().min(1), path: z.string().min(1) }),
+  match: z.object({ method: z.string().min(1), path: z.string().min(1), host: z.string().min(1).optional() }),
   action: actionSchema,
 });
 

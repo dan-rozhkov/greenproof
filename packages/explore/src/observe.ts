@@ -1,4 +1,8 @@
 import type { BrowserContext, Page, Request } from 'playwright';
+import { hostKey, isLoopbackHost, type proxyAppOptions } from '@greenproof/engine';
+
+/** Какие ещё адреса, кроме фронта, считаются приложением (результат `proxyAppOptions`). */
+export type AppOptions = ReturnType<typeof proxyAppOptions>;
 
 /** Шаг истории. `ms` у `wait` не больше 1000: «дважды подряд» — два `click` с `wait` 0 или 300. */
 export type Step =
@@ -35,8 +39,18 @@ export interface Collector {
   since(mark: number): Sample[];
 }
 
-/** Собирает ответы того же origin (JSON до 64 КБ, без картинок, шрифтов, скриптов) в браузере; один код для обхода и проигрывателя. */
-export function attachCollector(context: BrowserContext, origin: string): Collector {
+/**
+ * Запрос к приложению: origin фронта, адрес из `appOrigins` (сравнение по `hostKey`, как в прокси)
+ * или любой loopback при `loopbackIsApp`. Без `app` — только фронт (хостед).
+ */
+export function isAppRequest(url: URL, origin: string, app: AppOptions = {}): boolean {
+  if (url.origin === origin) return true;
+  if (app.appOrigins?.some((o) => hostKey(new URL(o)) === hostKey(url))) return true;
+  return app.loopbackIsApp === true && isLoopbackHost(url.hostname);
+}
+
+/** Собирает ответы приложения (JSON до 64 КБ, без картинок, шрифтов, скриптов) в браузере; один код для обхода и проигрывателя. В локальном режиме приложение включает и API на другом порту. */
+export function attachCollector(context: BrowserContext, origin: string, app: AppOptions = {}): Collector {
   const samples: Sample[] = [];
   const byReq = new Map<Request, Sample>();
   const pending: Promise<void>[] = [];
@@ -46,7 +60,7 @@ export function attachCollector(context: BrowserContext, origin: string): Collec
     inflight++;
     lastActivity = Date.now();
     const url = new URL(req.url());
-    if (url.origin !== origin || SKIPPED_TYPES.has(req.resourceType())) return;
+    if (!isAppRequest(url, origin, app) || SKIPPED_TYPES.has(req.resourceType())) return;
     const s: Sample = { seq: samples.length, method: req.method(), path: url.pathname, contentType: '' };
     samples.push(s);
     byReq.set(req, s);

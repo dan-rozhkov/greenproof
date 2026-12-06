@@ -6,15 +6,26 @@ export { DEFAULT_TEMPLATES };
 
 const tpl = (name: string) => DEFAULT_TEMPLATES.find((t) => t.name === name)!;
 
-export function deriveCatalog(log: RequestLogEntry[], opts: { maxPerArea: number }): CorruptionRule[] {
-  const seen = new Map<string, { method: string; path: string; json: boolean; html: boolean }>();
+/** Ключ хоста записи журнала; без hostKey (старый журнал) порт берётся у основного хоста или 80. */
+function entryKey(e: RequestLogEntry, primaryHost: string): string {
+  if (e.hostKey) return e.hostKey;
+  const host = e.host.toLowerCase();
+  if (/:\d+$/.test(host)) return host;
+  const [pName, pPort] = [primaryHost.replace(/:\d+$/, ''), primaryHost.match(/:(\d+)$/)?.[1]];
+  return `${host}:${host === pName && pPort ? pPort : '80'}`;
+}
+
+export function deriveCatalog(log: RequestLogEntry[], opts: { maxPerArea: number; primaryHost?: string }): CorruptionRule[] {
+  const seen = new Map<string, { method: string; path: string; host?: string; json: boolean; html: boolean }>();
   for (const e of log) {
     if (e.thirdParty) continue;
     const norm = normalizeUrlPath(e.path);
     const path = '/' + norm.split('/').filter((x) => x !== '').map((x) => (x === ':id' ? '*' : x)).join('/');
-    const key = `${e.method.toUpperCase()} ${path}`;
+    const host = opts.primaryHost === undefined ? undefined : entryKey(e, opts.primaryHost);
+    const other = host !== undefined && host !== opts.primaryHost ? host : undefined;
+    const key = `${e.method.toUpperCase()} ${other !== undefined ? `${other}${path}` : path}`;
     const ct = (e.contentType ?? '').toLowerCase();
-    const cur = seen.get(key) ?? { method: e.method.toUpperCase(), path, json: false, html: false };
+    const cur = seen.get(key) ?? { method: e.method.toUpperCase(), path, ...(other !== undefined ? { host: other } : {}), json: false, html: false };
     cur.json ||= ct.includes('json');
     cur.html ||= ct.includes('text/html');
     seen.set(key, cur);
@@ -28,20 +39,20 @@ export function deriveCatalog(log: RequestLogEntry[], opts: { maxPerArea: number
   for (const o of endpoints) {
     const area = areaOf(o.path);
     const names: string[] = [];
-    if (o.json && /^\/api(\/|$)/.test(o.path)) {
-      hasApi = true;
+    if (o.json && (o.host !== undefined || /^\/api(\/|$)/.test(o.path))) {
+      if (o.host === undefined) hasApi = true;
       names.push('api-500', 'api-empty', 'api-403', 'api-slow');
     }
     if (o.html && o.method === 'GET' && o.path !== '/' && o.path !== '/login') names.push('redirect-wrong');
     if (names.length === 0) continue;
     const list = names.map((name): CorruptionRule => ({
-      id: `${name}:${o.method} ${o.path}`,
+      id: `${name}:${o.method} ${o.host ?? ''}${o.path}`,
       area,
-      match: { method: o.method, path: o.path },
+      match: { method: o.method, path: o.path, ...(o.host !== undefined ? { host: o.host } : {}) },
       action: tpl(name).action,
     }));
     const m = areas.get(area) ?? new Map<string, CorruptionRule[]>();
-    m.set(`${o.method} ${o.path}`, list);
+    m.set(`${o.method} ${o.host ?? ''}${o.path}`, list);
     areas.set(area, m);
   }
 
