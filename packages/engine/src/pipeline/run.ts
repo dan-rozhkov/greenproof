@@ -205,7 +205,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
       traceLogs.push(...own);
       for (const e of own) if (e.hostKey !== undefined) originsSeen.add(e.hostKey);
       // loopback-хост вне приложения: вероятно, забыли app.origins
-      if (o.log.some((e) => e.thirdParty && isLoopbackHost(new URL(`http://${e.host}`).hostname))) degraded.add('loopback-third-party');
+      if (o.log.some((e) => e.thirdParty && isLoopbackHost((e.hostKey ?? e.host).replace(/:\d+$/, '')))) degraded.add('loopback-third-party');
       rawVisited.set(t.id, [...new Set(own.map((e) => tokenOf(e, e.path)))]);
       t.visited = [...new Set(own.map((e) => tokenOf(e, normalizeUrlPath(e.path))))].sort(cmp);
       if (t.visited.length === 0) {
@@ -220,7 +220,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     if (originsSeen.size > 0) rep.app_origins_seen = [...originsSeen].sort(cmp);
     rules = catalog;
     const eligible = baseTests.filter((t) => t.baseline === 'passed' && t.verdict === undefined);
-    const pairs = targetPairs(catalog, eligible, cfg.budget.max_tests_per_corruption, rawVisited);
+    const pairs = targetPairs(catalog, eligible, cfg.budget.max_tests_per_corruption, rawVisited, primaryHost);
     const series = await runSeries(ctx, proxy, template, pairs, budget);
     attempts = series.attempts;
     rep.partial = rep.partial || series.partial;

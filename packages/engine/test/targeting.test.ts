@@ -25,6 +25,13 @@ describe('targetPairs: несколько хостов', () => {
     expect(targetPairs([mk('localhost:8080')], [t2], 5)).toHaveLength(1);
     expect(targetPairs([mk('localhost:9999')], [t2], 5)).toHaveLength(0);
   });
+  it('правило с host основного хоста совпадает с двухтокенной записью при primaryHost', () => {
+    const r = mk('localhost:3000');
+    const t3: BaseTest = { id: 'c::z', file: 'c', name: 'z', baseline: 'passed', visited: ['GET /plan'] };
+    expect(targetPairs([r], [t3], 5)).toHaveLength(0);
+    expect(targetPairs([r], [t3], 5, undefined, 'localhost:3000')).toHaveLength(1);
+    expect(targetPairs([r], [t3], 5, undefined, 'localhost:4000')).toHaveLength(0);
+  });
   it('двухтокенная запись основного хоста не совпадает с правилом другого host', () => {
     expect(targetPairs([mk('localhost:8080')], [t], 5)).toHaveLength(0);
   });
