@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { AGENT_MAX_TOKENS, MAX_SCREENS, MAX_SCREENS_PER_STORY, MAX_SCREEN_ARIA_CHARS, newScreens, proposeStories, writeOracle } from '../src/agent.js';
+import { AGENT_MAX_TOKENS, MAX_SCREENS, MAX_SCREENS_PER_STORY, MAX_SCREEN_ARIA_CHARS, newScreens, proposeGoals, proposeStories, writeOracle } from '../src/agent.js';
 import type { AreaContext } from '../src/context.js';
 import type { ExploreConfig } from '../src/config.js';
 import type { Law } from '../src/laws.js';
@@ -285,5 +285,32 @@ describe('proposeStories: повтор слабого ответа', () => {
     const ac = new AbortController();
     ac.abort();
     await expect(proposeStories(laws, honest, walk, m, 'cart', 10, { signal: ac.signal })).rejects.toThrow();
+  });
+});
+
+describe('proposeGoals', () => {
+  const gctx: AreaContext = { ...ctx, hints: 'Создай заказ с дробным количеством', tests: [{ file: 'cart.spec.ts', text: 'test-body-42' }], source: [{ file: 'cart.ts', text: 'src-body-7' }] };
+
+  it('payload содержит hints, tests, source и только принятые законы; purpose goals-case-1', async () => {
+    const { spy, model: m } = client([{ goals: [{ goal: 'Добавить яблоко и открыть корзину', laws: ['L1'] }] }]);
+    const g = await proposeGoals(laws, gctx, walk, m, 'case', 5);
+    expect(g).toEqual([{ goal: 'Добавить яблоко и открыть корзину', laws: ['L1'] }]);
+    const call = spy.mock.calls[0]![0];
+    expect(call.purpose).toBe('goals-case-1');
+    expect(call.maxTokens).toBe(AGENT_MAX_TOKENS);
+    expect(call.user).toContain('Создай заказ с дробным количеством');
+    expect(call.user).toContain('test-body-42');
+    expect(call.user).toContain('src-body-7');
+    expect(call.user).toContain('Корзина');
+    expect(call.user).not.toContain('Дублей позиций нет');
+  });
+
+  it('неизвестный закон и пустая цель отброшены, limit соблюдён, round уходит в purpose', async () => {
+    const ok1 = { goal: 'Цель', laws: ['L1'] };
+    const { spy, model: m } = client([{ goals: [{ goal: 'Чужая', laws: ['L9'] }, { goal: '  ', laws: ['L1'] }, { goal: 'Без законов', laws: [] }, ok1, ok1, ok1] }]);
+    const g = await proposeGoals(laws, gctx, walk, m, 'case', 2, { round: 2, screens: [{ path: '/x', aria: '- main', steps: [] }] });
+    expect(g).toHaveLength(2);
+    expect(spy.mock.calls[0]![0].purpose).toBe('goals-case-2');
+    expect(spy.mock.calls[0]![0].user).toContain('/x');
   });
 });

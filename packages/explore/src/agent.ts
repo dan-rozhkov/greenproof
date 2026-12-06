@@ -258,3 +258,53 @@ export async function proposeStories(
     return firstOut;
   }
 }
+
+export const GOALS_SYSTEM_PROMPT = `Ты предлагаешь цели для живого браузерного агента: короткие сценарии обычного пользователя области веб-приложения. Агент выполнит каждую цель в браузере сам, а законы области проверят то, что он увидит.
+Ответ: { "goals": [{ "goal": string, "laws": string[] }] }, laws — id принятых законов, которые цель проверяет.
+
+Правила:
+- Каждая цель — сценарий, который МЕНЯЕТ данные: создать, изменить, удалить или повторить действие. Закрыть форму, ничего не сохранив, или просто открыть страницу — не цель.
+- Цель заканчивается на экране, где виден результат изменения и значения, которые проверяют законы (список, итог, карточка, счётчик). Прямо назови этот экран в конце цели.
+- Бери предельные значения: дробные числа, ноль, очень длинный текст, одно и то же действие дважды подряд. Ошибки обычно прячутся там.
+- Если в payload есть hints, первая цель повторяет его по смыслу.
+- Не предлагай выход из аккаунта, удаление аккаунта, оплату и другие необратимые действия вне области.
+- Цели короткие: до 300 символов каждая, на языке интерфейса приложения (по тексту aria страниц и тестов).
+- Опирайся на законы, tests, source и страницы обхода (пути и aria); не выдумывай кнопки и страницы, которых там нет. Если есть screens, цели могут начинаться с этих экранов.
+- Не больше limit целей.`;
+
+const goalsSchema = z.object({
+  goals: z.array(z.object({ goal: z.string(), laws: z.array(z.string()) })),
+});
+
+/** Просит у модели цели для браузерного агента вместо готовых шагов; цели с неизвестными законами и пустые отбрасываются, список режется до `limit`. */
+export async function proposeGoals(
+  laws: Law[],
+  ctx: AreaContext,
+  walk: WalkResult,
+  model: ModelClient,
+  area: string,
+  limit: number,
+  opts: { screens?: Screen[]; round?: 1 | 2 } = {},
+): Promise<{ goal: string; laws: string[] }[]> {
+  const accepted = laws.filter((l) => l.status === 'accepted');
+  const known = new Set(accepted.map((l) => l.id));
+  const round = opts.round ?? 1;
+  const payload = {
+    area,
+    laws: accepted.map(lawView),
+    ...(ctx.hints ? { hints: ctx.hints } : {}),
+    tests: ctx.tests,
+    source: ctx.source,
+    pages: walk.pages.map((p) => ({ path: p.path, aria: p.aria })),
+    ...(opts.screens ? { screens: opts.screens } : {}),
+    limit,
+  };
+  const res = await model.generate({ purpose: `goals-${area}-${round}`, system: GOALS_SYSTEM_PROMPT, payload, schema: goalsSchema, maxTokens: AGENT_MAX_TOKENS });
+  const out: { goal: string; laws: string[] }[] = [];
+  for (const g of res.goals) {
+    const goal = g.goal.trim();
+    if (!goal || g.laws.length === 0 || !g.laws.every((l) => known.has(l))) continue;
+    out.push({ goal, laws: [...new Set(g.laws)] });
+  }
+  return out.slice(0, limit);
+}
