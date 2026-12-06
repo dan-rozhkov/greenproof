@@ -42,13 +42,13 @@ export const MAX_RUNS_PER_CHILD = 20;
 /** Жёсткий предел на дочерний процесс (SIGKILL): страховка, если таймауты vm не сработали; растёт с числом прогонов в пакете. */
 export const hardTimeoutMs = (runs: number): number => Math.min(300_000, 15_000 + 12_000 * runs);
 
+/** Предел JSON нарушений одного прогона (символов): с запасом под maxBuffer порции из 20 прогонов. */
+export const RUN_OUTPUT_MAX_CHARS = 2 * 1024 * 1024;
 /**
  * Сбой процесса, после которого оставшиеся прогоны стоит один раз повторить в свежем процессе: процесс упал без ответа
  * или убит по общему пределу. Повтор отдельного вызова после таймаута vm делает сам дочерний процесс (в бюджете прогона);
  * ошибку запуска и исключение кода оракула повторять не нужно.
  */
-/** Предел JSON нарушений одного прогона (символов): с запасом под maxBuffer порции из 20 прогонов. */
-export const RUN_OUTPUT_MAX_CHARS = 2 * 1024 * 1024;
 export const isRetryableFailure = (message: string): boolean => /завершился без ответа|превысил общий лимит|ENOBUFS/.test(message);
 
 const factSchema = z.union([
@@ -317,6 +317,9 @@ export async function compileOracle(source: string): Promise<CompiledOracle> {
   return { script };
 }
 
+/** Ошибка прогона, не запущенного из-за общего срока `deadline` в `checkStories`. */
+export const DEADLINE_ERROR = 'общий срок проверки исчерпан';
+
 export type CheckResult = { violations: (Violation & { step: number })[]; error?: string };
 
 /** Одна порция прогонов (≤ MAX_RUNS_PER_CHILD): построчные результаты; убитый или упавший процесс не теряет готовое. */
@@ -353,17 +356,21 @@ function runChunk(script: string, runs: { steps: Step[]; observations: Observati
  * объектов хоста). Пакет режется на порции ≤ MAX_RUNS_PER_CHILD по процессу. Каждая история — свежий контекст vm, свой
  * бюджет RUN_BUDGET_MS и своя строка результата в stdout: сбой одной (исключение, таймаут, неверный ответ, исчерпанный бюджет)
  * даёт `error` только ей. Если процесс убит по общему пределу или упал, готовые результаты сохраняются, прогон, шедший в
- * этот момент, получает ошибку, остальные один раз повторяются в свежем процессе.
+ * этот момент, получает ошибку, остальные один раз повторяются в свежем процессе. `deadline` (мс эпохи): порции, не начатые
+ * до него, получают `error` = DEADLINE_ERROR без запуска.
  */
 export function checkStories(
   oracle: CompiledOracle,
   runs: { steps: Step[]; observations: Observation[] }[],
-  opts: { hardTimeoutMs?: (runs: number) => number } = {},
+  opts: { hardTimeoutMs?: (runs: number) => number; deadline?: number } = {},
 ): CheckResult[] {
   if (runs.length === 0) return [];
   const replies: RunReply[] = [];
   for (let at = 0; at < runs.length; at += MAX_RUNS_PER_CHILD) {
-    replies.push(...runChunk(oracle.script, runs.slice(at, at + MAX_RUNS_PER_CHILD), opts.hardTimeoutMs ?? hardTimeoutMs));
+    const chunk = runs.slice(at, at + MAX_RUNS_PER_CHILD);
+    // Общий срок вызывающего (самопроверка): порции, не начатые до него, не запускаются (spawnSync держит event loop).
+    if (opts.deadline !== undefined && Date.now() >= opts.deadline) replies.push(...chunk.map((): RunReply => ({ error: DEADLINE_ERROR })));
+    else replies.push(...runChunk(oracle.script, chunk, opts.hardTimeoutMs ?? hardTimeoutMs));
   }
   return replies.map((r): CheckResult => {
     if ('error' in r) return { violations: [], error: oneLine(r.error) };
