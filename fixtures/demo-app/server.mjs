@@ -109,6 +109,7 @@ const HOURS_PAGE = html(`<h1>Hours</h1>
 <label for="description">Description</label> <input id="description" name="description" autocomplete="off">
 <button type="submit">Save</button>
 </form>
+<p id="error" role="alert"></p>
 <table aria-label="Entries"><thead><tr><th>Description</th><th>Time</th></tr></thead><tbody id="rows">__ROWS__</tbody></table>
 <script>
 var rows = document.getElementById('rows');
@@ -133,10 +134,16 @@ document.getElementById('f').addEventListener('submit', function (ev) {
   ev.preventDefault();
   var hours = document.getElementById('hours');
   var description = document.getElementById('description');
+  var errorEl = document.getElementById('error');
+  errorEl.textContent = '';
   fetch('/api/hours', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hours: hours.value, description: description.value }) })
-    .then(function () { return fetch('/api/hours'); })
+    .then(function (r) {
+      if (!r.ok) throw new Error('status ' + r.status);
+      return fetch('/api/hours');
+    })
     .then(function (r) { return r.json(); })
-    .then(function (list) { render(list); hours.value = ''; description.value = ''; });
+    .then(function (list) { render(list); hours.value = ''; description.value = ''; })
+    .catch(function () { errorEl.textContent = 'Не удалось сохранить'; });
 });
 </script>`);
 
