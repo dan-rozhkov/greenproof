@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { GreenproofConfig } from '../config.js';
 import { deriveCatalog } from '../corruptions/derive.js';
 import { normalizeUrlPath } from '../corruptions/match.js';
+import { hostKey, isLoopbackHost, isLoopbackUrl } from '../local.js';
 import { CATALOG_VERSION, type CorruptionRule } from '../corruptions/schema.js';
 import { matchTargets } from '../gate/targets.js';
 import { startProxy, type GreenproofProxy, type RequestLogEntry } from '../proxy/proxy.js';
@@ -69,6 +70,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     finishedAt: '',
     durationMs: 0,
     config: { command: cfg.run.command, mode: cfg.proxy.mode, base_url: safeBaseUrl(cfg.app.base_url) },
+    ...(isLoopbackUrl(cfg.app.base_url) ? { local: true } : {}),
     degraded: [],
     partial: false,
     sensitivity: { status: 'available' },
@@ -116,7 +118,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
   try {
     const caDir = opts.caDir ?? join(opts.workDir, 'ca');
     try {
-      proxies.push(await startProxy({ upstream: cfg.app.base_url, caDir, ...(cfg.app.insecure_tls ? { insecureUpstream: true } : {}), ...(opts.proxyPort !== undefined ? { port: opts.proxyPort } : {}), ...(opts.egressProxy ? { egressProxy: opts.egressProxy } : {}), ...(opts.standAuth ? { standAuth: opts.standAuth } : {}) }));
+      proxies.push(await startProxy({ upstream: cfg.app.base_url, caDir, ...(cfg.app.insecure_tls ? { insecureUpstream: true } : {}), ...(opts.proxyPort !== undefined ? { port: opts.proxyPort } : {}), ...(opts.egressProxy ? { egressProxy: opts.egressProxy } : {}), ...(opts.standAuth ? { standAuth: opts.standAuth } : {}), ...(Array.isArray(cfg.app.origins) && cfg.app.origins.length > 0 ? { appOrigins: cfg.app.origins } : {}), ...(cfg.app.origins === 'auto' ? { loopbackIsApp: true } : {}) }));
     } catch (e) {
       return unavailable(`proxy-failed: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -168,6 +170,11 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     const traceLogs: RequestLogEntry[] = [];
     const rawVisited = new Map<string, string[]>();
     let traced = 0;
+    let primaryHost = '';
+    try { primaryHost = hostKey(new URL(cfg.app.base_url)); } catch { /* base_url проверен загрузчиком конфига */ }
+    const originsSeen = new Set<string>();
+    const tokenOf = (e: RequestLogEntry, path: string) =>
+      e.hostKey !== undefined && e.hostKey !== primaryHost ? `${e.method.toUpperCase()} ${e.hostKey} ${path}` : `${e.method.toUpperCase()} ${path}`;
     for (const t of green) {
       const cmd = singleCommandFor(ctx, template, t);
       if (cmd === undefined) {
@@ -196,8 +203,11 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
       traced++;
       const own = o.log.filter((e) => !e.thirdParty);
       traceLogs.push(...own);
-      rawVisited.set(t.id, [...new Set(own.map((e) => `${e.method.toUpperCase()} ${e.path}`))]);
-      t.visited = [...new Set(own.map((e) => `${e.method.toUpperCase()} ${normalizeUrlPath(e.path)}`))].sort(cmp);
+      for (const e of own) if (e.hostKey !== undefined) originsSeen.add(e.hostKey);
+      // loopback-хост вне приложения: вероятно, забыли app.origins
+      if (o.log.some((e) => e.thirdParty && isLoopbackHost(new URL(`http://${e.host}`).hostname))) degraded.add('loopback-third-party');
+      rawVisited.set(t.id, [...new Set(own.map((e) => tokenOf(e, e.path)))]);
+      t.visited = [...new Set(own.map((e) => tokenOf(e, normalizeUrlPath(e.path))))].sort(cmp);
       if (t.visited.length === 0) {
         t.verdict = 'unavailable';
         t.reason = 'no-traffic-through-proxy';
@@ -206,7 +216,8 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     if (traced > 0 && traceLogs.length === 0) return unavailable('no-traffic-through-proxy');
 
     const catalog: CorruptionRule[] =
-      cfg.corruptions ?? deriveCatalog(traceLogs, { maxPerArea: cfg.budget.max_corruptions_per_area });
+      cfg.corruptions ?? deriveCatalog(traceLogs, { maxPerArea: cfg.budget.max_corruptions_per_area, primaryHost });
+    if (originsSeen.size > 0) rep.app_origins_seen = [...originsSeen].sort(cmp);
     rules = catalog;
     const eligible = baseTests.filter((t) => t.baseline === 'passed' && t.verdict === undefined);
     const pairs = targetPairs(catalog, eligible, cfg.budget.max_tests_per_corruption, rawVisited);

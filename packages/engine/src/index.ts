@@ -2,6 +2,7 @@ export * from './ids.js';
 export * from './junit.js';
 export * from './config.js';
 export * from './stand.js';
+export * from './local.js';
 export * from './corruptions/schema.js';
 export * from './corruptions/match.js';
 export * from './corruptions/apply.js';

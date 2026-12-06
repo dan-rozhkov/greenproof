@@ -18,6 +18,18 @@ describe('targetPairs', () => {
   });
 });
 
+describe('targetPairs: несколько хостов', () => {
+  const t2: BaseTest = { id: 'b::y', file: 'b', name: 'y', baseline: 'passed', visited: ['GET localhost:8080 /plan'] };
+  const mk = (host: string) => ({ id: 'r:' + host, match: { method: 'GET', path: '/plan', host }, action: { fail: 500 } });
+  it('трёхтокенная запись связывает правило с host', () => {
+    expect(targetPairs([mk('localhost:8080')], [t2], 5)).toHaveLength(1);
+    expect(targetPairs([mk('localhost:9999')], [t2], 5)).toHaveLength(0);
+  });
+  it('двухтокенная запись основного хоста не совпадает с правилом другого host', () => {
+    expect(targetPairs([mk('localhost:8080')], [t], 5)).toHaveLength(0);
+  });
+});
+
 describe('targetResult', () => {
   it('whole suite решается по коду выхода, junit игнорируется', () => {
     const o = { exitCode: 1, timedOut: false, durationMs: 1, output: '', log: [], tests: [] };

@@ -97,7 +97,7 @@ describe('execCommand', () => {
 });
 
 const cfg = (mode: 'base_url' | 'system' | 'both'): GreenproofConfig => ({
-  app: { base_url: 'http://app.test', base_url_env: 'APP_ORIGIN', insecure_tls: false },
+  app: { base_url: 'http://app.test', base_url_env: 'APP_ORIGIN', insecure_tls: false, origins: [] },
   run: { command: 'x', timeout_minutes: 1 },
   env: { TOKEN: 'abc' },
   budget: { max_corruptions_per_area: 8, max_tests_per_corruption: 10, browser_minutes: 60, workers: 1 },

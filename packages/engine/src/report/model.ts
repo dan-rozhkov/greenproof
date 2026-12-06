@@ -9,6 +9,7 @@ export type StoredAttemptStatus = z.infer<typeof attemptStatus>;
 const requestLogEntry = z.object({
   method: z.string(),
   host: z.string(),
+  hostKey: z.string().optional(),
   path: z.string(),
   status: z.number(),
   corruptedBy: z.string().optional(),
@@ -68,7 +69,11 @@ export const ReportSchema = z.object({
   finishedAt: z.string(),
   durationMs: z.number(),
   config: z.object({ command: z.string(), mode: z.enum(['base_url', 'system', 'both']), base_url: z.string() }),
-  degraded: z.array(z.enum(['no-junit', 'no-single', 'workers-clamped', 'stand-suspect'])),
+  degraded: z.array(z.enum(['no-junit', 'no-single', 'workers-clamped', 'stand-suspect', 'loopback-third-party'])),
+  /** Отсортированные `hostname:port` хостов приложения из журнала трассировки. */
+  app_origins_seen: z.array(z.string()).optional(),
+  /** base_url — loopback: локальный прогон. */
+  local: z.boolean().optional(),
   partial: z.boolean(),
   sensitivity: z.object({ status: z.enum(['available', 'unavailable']), reason: z.string().optional() }),
   budget: z.object({ limitMinutes: z.number(), usedMinutes: z.number() }),

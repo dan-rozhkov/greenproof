@@ -4,12 +4,13 @@ import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { gateSchema, type GatePolicy } from './gate/policy.js';
 import { secretEnvName } from './secrets.js';
+import { isLoopbackUrl } from './local.js';
 import { corruptionRuleSchema, uniqueCorruptionIds, type CorruptionRule } from './corruptions/schema.js';
 
 export interface StandExpect { path: string; status?: number; contains?: string }
 
 export interface GreenproofConfig {
-  app: { base_url: string; base_url_env: string; insecure_tls: boolean; expect?: StandExpect };
+  app: { base_url: string; base_url_env: string; insecure_tls: boolean; expect?: StandExpect; origins: 'auto' | string[] };
   run: { install?: string; command: string; single?: string; junit?: string; timeout_minutes: number; args?: Record<string, string> };
   env: Record<string, string>;
   corruptions?: CorruptionRule[];
@@ -29,6 +30,7 @@ const schema = z.object({
     base_url: z.string().min(1),
     base_url_env: z.string().default('BASE_URL'),
     insecure_tls: z.boolean().default(false),
+    origins: z.union([z.literal('auto'), z.array(z.string().min(1))]).optional(),
     expect: z.object({
       path: z.string().regex(/^\/(?!\/)[^\s#]*$/, 'должен быть путём вида /api/health (начинается с /, без схемы, хоста и #)'),
       status: z.number().int().min(100).max(599).optional(),
@@ -117,7 +119,16 @@ export async function loadConfig(dir: string, overrides: { base_url?: string } =
   }
   const base_url = substituteUrl('app.base_url', overrides.base_url ?? c.app.base_url);
   const webhook = c.webhook === undefined ? undefined : substituteUrl('webhook', c.webhook);
-  const out: GreenproofConfig = { ...c, app: { ...c.app, base_url }, env };
+  const origins = (Array.isArray(c.app.origins) ? c.app.origins : []).map((o, i) => {
+    const v = substituteUrl(`app.origins[${i}]`, o);
+    if (!/^https?:$/.test(new URL(v).protocol)) throw new Error(`app.origins[${i}]: не похоже на URL (нужен http или https)`);
+    return v;
+  });
+  const out: GreenproofConfig = {
+    ...c,
+    app: { ...c.app, base_url, origins: c.app.origins === 'auto' ? 'auto' : c.app.origins !== undefined ? origins : isLoopbackUrl(base_url) ? 'auto' : [] },
+    env,
+  };
   if (webhook !== undefined) out.webhook = webhook;
   return out;
 }

@@ -11,6 +11,8 @@ import { ProxyAgent, fetch as ufetch } from 'undici';
 // @ts-expect-error untyped .mjs fixture
 import { startDemoApp } from '../../../fixtures/demo-app/server.mjs';
 import { startProxy, type GreenproofProxy } from '../src/proxy/proxy.js';
+import { hostKey } from '../src/local.js';
+import { createHash } from 'node:crypto';
 import { isStandSuspect } from '../src/pipeline/stand-suspect.js';
 
 let app: { url: string; stop: () => Promise<void> } | undefined;
@@ -421,5 +423,145 @@ describe('upstream (egress) proxy', () => {
     expect(log).toHaveLength(1);
     expect(log[0]).toMatchObject({ proxyGenerated: true });
     expect(isStandSuspect(log, [{ status: 'passed' }])).toBe(true);
+  });
+});
+
+describe('несколько хостов приложения', () => {
+  const waitLog = async (n: number) => {
+    const acc: any[] = [];
+    for (let i = 0; i < 40 && acc.length < n; i++) {
+      acc.push(...proxy!.takeLog());
+      if (acc.length < n) await new Promise((r) => setTimeout(r, 50));
+    }
+    return acc;
+  };
+  const listen = async (h: any) => {
+    const s = createHttp(h);
+    await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+    extra.push(s);
+    return `http://localhost:${(s.address() as AddressInfo).port}`;
+  };
+  const planHandler = (_q: any, s: any) => { s.writeHead(200, { 'content-type': 'application/json' }); s.end('{"plan":1}'); };
+  const bRule = (b: string) => ({ id: 'b500', match: { method: 'GET', path: '/plan', host: hostKey(new URL(b)) }, action: { fail: 500 } });
+
+  it('второй хост приложения: правило с host применяется, thirdParty нет', async () => {
+    const b = await listen(planHandler);
+    await proxy!.stop();
+    proxy = await startProxy({ upstream: app!.url, appOrigins: [b], caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
+    proxy.setActive(bRule(b));
+    const agent = new ProxyAgent(base());
+    const r = await ufetch(`${b}/plan`, { dispatcher: agent });
+    expect(r.status).toBe(500);
+    await r.text();
+    await agent.close();
+    const log = await waitLog(1);
+    expect(log[0]).toMatchObject({ corruptedBy: 'b500', status: 500 });
+    expect(log[0].thirdParty).toBeUndefined();
+  });
+
+  it('без appOrigins тот же хост сторонний', async () => {
+    const b = await listen(planHandler);
+    proxy!.setActive(bRule(b));
+    const agent = new ProxyAgent(base());
+    const r = await ufetch(`${b}/plan`, { dispatcher: agent });
+    expect(r.status).toBe(200);
+    await r.text();
+    await agent.close();
+    const log = await waitLog(1);
+    expect(log[0]).toMatchObject({ thirdParty: true, status: 200 });
+  });
+
+  it('правило с host другого хоста не трогает основной', async () => {
+    const b = await listen(planHandler);
+    await proxy!.stop();
+    proxy = await startProxy({ upstream: app!.url, appOrigins: [b], caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
+    proxy.setActive(bRule(b));
+    const r = await fetch(`${base()}/api/plan`, { headers: auth });
+    expect(r.status).toBe(200);
+  });
+
+  it('loopbackIsApp: любой loopback-хост — приложение, прокси на себя не ходит на upstream', async () => {
+    const b = await listen(planHandler);
+    await proxy!.stop();
+    proxy = await startProxy({ upstream: app!.url, loopbackIsApp: true, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
+    proxy.setActive(bRule(b));
+    const agent = new ProxyAgent(base());
+    const r = await ufetch(`${b}/plan`, { dispatcher: agent });
+    expect(r.status).toBe(500);
+    await r.text();
+    // origin-form запрос к самому прокси уходит на upstream
+    const r2 = await fetch(`${base()}/api/plan`, { headers: auth });
+    expect(r2.status).toBe(200);
+    await r2.text();
+    await agent.close();
+    const log = await waitLog(2);
+    expect(log.some((e) => e.thirdParty)).toBe(false);
+  });
+
+  it('WebSocket к loopback-хосту проходит через прокси', async () => {
+    // минимальный ws-эхо без зависимостей: рукопожатие + ответный текстовый фрейм без маски
+    const http = createHttp();
+    const socks: Array<{ destroy: () => void }> = [];
+    http.on('upgrade', (q, sock) => {
+      socks.push(sock);
+      const accept = createHash('sha1').update(String(q.headers['sec-websocket-key']) + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+      sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      sock.on('data', (d: Buffer) => {
+        const len = d[1]! & 0x7f;
+        const mask = d.subarray(2, 6);
+        const text = Buffer.from(d.subarray(6, 6 + len)).map((x, i) => x ^ mask[i % 4]!).toString();
+        const out = Buffer.from(`echo:${text}`);
+        sock.write(Buffer.concat([Buffer.from([0x81, out.length]), out]));
+      });
+      sock.on('error', () => {});
+    });
+    await new Promise<void>((r) => http.listen(0, '127.0.0.1', r));
+    extra.push({ close: (cb) => { socks.forEach((x) => x.destroy()); return http.close(cb); } });
+    const wport = (http.address() as AddressInfo).port;
+    await proxy!.stop();
+    proxy = await startProxy({ upstream: app!.url, loopbackIsApp: true, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
+    const got = await new Promise<string>((resolve, reject) => {
+      const sock = netConnect(proxy!.port, '127.0.0.1');
+      let buf = '';
+      let sent = false;
+      const timer = setTimeout(() => { sock.destroy(); reject(new Error('timeout: ' + buf)); }, 5000);
+      sock.on('error', reject);
+      sock.on('connect', () => {
+        sock.write(
+          `GET http://localhost:${wport}/ HTTP/1.1\r\nHost: localhost:${wport}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`,
+        );
+      });
+      sock.on('data', (d) => {
+        buf += d.toString('latin1');
+        if (buf.includes(' 101 ') && !sent) {
+          sent = true;
+          const mask = Buffer.from([1, 2, 3, 4]);
+          const payload = Buffer.from('hi').map((b, i) => b ^ mask[i % 4]!);
+          sock.write(Buffer.concat([Buffer.from([0x81, 0x80 | 2]), mask, payload]));
+        }
+        if (buf.includes('echo:hi')) { clearTimeout(timer); sock.destroy(); resolve('echo:hi'); }
+      });
+    });
+    expect(got).toBe('echo:hi');
+  });
+
+  it('https upstream с самоподписанным сертификатом проходит с insecureUpstream + loopbackIsApp', async () => {
+    const leaf = await generateCACertificate({ subject: { commonName: 'localhost' } });
+    const target: Server = createHttps({ key: leaf.key, cert: leaf.cert }, (_q, s) => {
+      s.writeHead(200, { 'content-type': 'application/json' });
+      s.end('{"secure":true}');
+    });
+    await new Promise<void>((r) => target.listen(0, '127.0.0.1', r));
+    extra.push(target);
+    const port = (target.address() as any).port;
+    await proxy!.stop();
+    proxy = await startProxy({ upstream: app!.url, insecureUpstream: true, loopbackIsApp: true, caDir: await mkdtemp(join(tmpdir(), 'gp-ca-')) });
+    const agent = new ProxyAgent({ uri: base(), requestTls: { ca: await readFile(proxy!.caCertPath, 'utf8') } });
+    const r = await ufetch(`https://localhost:${port}/x`, { dispatcher: agent });
+    expect(r.status).toBe(200);
+    await r.text();
+    await agent.close();
+    const log = await waitLog(1);
+    expect(log[0].thirdParty).toBeUndefined();
   });
 });

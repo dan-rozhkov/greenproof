@@ -59,6 +59,7 @@ const DEGRADED_RU: Record<Report['degraded'][number], string> = {
   'no-single': 'нет команды одиночного запуска',
   'workers-clamped': 'параллельность снижена до 1',
   'stand-suspect': 'нет подтверждения, что на стенде нужное приложение',
+  'loopback-third-party': 'запросы к другому локальному хосту сочтены сторонними: добавьте его в app.origins',
 };
 
 export const REPORT_CSS = `

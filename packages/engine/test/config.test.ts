@@ -156,3 +156,22 @@ describe('app.expect', () => {
     await expect(loadConfig(dir)).rejects.toThrow(/app\.expect\.path/);
   });
 });
+
+describe('app.origins', () => {
+  it('loopback base_url без origins: auto', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), MIN);
+    expect((await loadConfig(dir)).app.origins).toBe('auto');
+  });
+  it('внешний base_url: пустой список', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), MIN.replace('http://localhost:3000', 'https://stage.example.com'));
+    expect((await loadConfig(dir)).app.origins).toEqual([]);
+  });
+  it('явный список принимается', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), MIN.replace('run:', '  origins: [http://localhost:8080]\nrun:'));
+    expect((await loadConfig(dir)).app.origins).toEqual(['http://localhost:8080']);
+  });
+  it('не http(s) URL: ошибка с индексом', async () => {
+    await writeFile(join(dir, 'greenproof.yml'), MIN.replace('run:', '  origins: [ftp://x]\nrun:'));
+    await expect(loadConfig(dir)).rejects.toThrow('app.origins[0]: не похоже на URL');
+  });
+});

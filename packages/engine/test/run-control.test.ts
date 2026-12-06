@@ -12,7 +12,7 @@ beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'gp-ctl-')); });
 afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
 
 const cfg = (over: Partial<GreenproofConfig['run']> & { command: string }): GreenproofConfig => ({
-  app: { base_url: 'http://127.0.0.1:9', base_url_env: 'BASE_URL', insecure_tls: false },
+  app: { base_url: 'http://127.0.0.1:9', base_url_env: 'BASE_URL', insecure_tls: false, origins: [] },
   run: { timeout_minutes: 1, ...over },
   env: {},
   budget: { max_corruptions_per_area: 8, max_tests_per_corruption: 10, browser_minutes: 60, workers: 1 },

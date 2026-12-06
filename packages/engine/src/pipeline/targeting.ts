@@ -9,7 +9,11 @@ export interface Pair { rule: CorruptionRule; test: BaseTest }
 function visits(rule: CorruptionRule, t: BaseTest, raw?: string[]): boolean {
   return [...t.visited, ...(raw ?? [])].some((v) => {
     const i = v.indexOf(' ');
-    return matchRule(rule, { method: v.slice(0, i), path: v.slice(i + 1) });
+    const rest = v.slice(i + 1);
+    if (rest.startsWith('/')) return matchRule(rule, { method: v.slice(0, i), path: rest });
+    // `METHOD host:port path` — непервичный хост приложения
+    const j = rest.indexOf(' ');
+    return matchRule(rule, { method: v.slice(0, i), host: rest.slice(0, j), path: rest.slice(j + 1) });
   });
 }
 
