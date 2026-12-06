@@ -16,6 +16,9 @@ export const browserCassettes = fileURLToPath(new URL('./fixtures/browser-casset
 const recording = (): boolean => process.env.GREENPROOF_BROWSER_RECORD === '1';
 const hash = (x: unknown): string => createHash('sha256').update(JSON.stringify(x)).digest('hex').slice(0, 16);
 
+/** Отдаёт ход циклу событий, как настоящий ввод-вывод: таймер теста setTimeout(…, 0), поставленный раньше (сдвиг часов посреди истории), срабатывает до возврата. */
+const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 5));
+
 function load<T>(file: string, what: string): T {
   if (!existsSync(file)) {
     throw new Error(`Нет записи ${what}: ${file}. Перезапишите кассету: GREENPROOF_BROWSER_RECORD=1 npx vitest run <файл теста>`);
@@ -40,14 +43,20 @@ export async function withBrowserCassette(name: string, o: ExploreRunOptions): P
     const n = (seen.get(k) ?? 0) + 1;
     seen.set(k, n);
     const file = join(dir, `play-${k}-${n}.json`);
-    if (!recording()) return load<PlayResult>(file, `проигрывания ${p.story.id}`);
+    if (!recording()) {
+      await tick();
+      return load<PlayResult>(file, `проигрывания ${p.story.id}`);
+    }
     const r = await playStory(p);
     save(file, r);
     return r;
   };
   const suite = async (s: CheckSuiteOptions): Promise<SuiteVerdict> => {
     const file = join(dir, `suite-${hash({ law: s.finding.law, facts: s.finding.facts, actual: s.finding.actual })}.json`);
-    if (!recording()) return load<SuiteVerdict>(file, `проверки набора по ${s.finding.law}`);
+    if (!recording()) {
+      await tick();
+      return load<SuiteVerdict>(file, `проверки набора по ${s.finding.law}`);
+    }
     const v = await checkSuite(s);
     save(file, v);
     return v;

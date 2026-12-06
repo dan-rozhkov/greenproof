@@ -1,0 +1,147 @@
+{
+ "observations": [
+  {
+   "path": "/cart",
+   "aria": "- heading \"Корзина\" [level=1]\n- paragraph:\n  - link \"Дашборд\":\n    - /url: /dashboard\n- button \"Добавить яблоко\"\n- button \"Добавить грушу\"\n- list \"Позиции\"\n- status \"Итог\": \"0\"\n- status \"Позиций\": \"0\"",
+   "net": [
+    {
+     "method": "GET",
+     "path": "/cart",
+     "status": 200
+    },
+    {
+     "method": "GET",
+     "path": "/api/cart",
+     "status": 200,
+     "json": {
+      "items": [],
+      "discount": 0,
+      "total": 0,
+      "count": 0
+     }
+    }
+   ]
+  },
+  {
+   "path": "/cart",
+   "aria": "- heading \"Корзина\" [level=1]\n- paragraph:\n  - link \"Дашборд\":\n    - /url: /dashboard\n- button \"Добавить яблоко\"\n- button \"Добавить грушу\"\n- list \"Позиции\":\n  - listitem:\n    - text: Яблоко 100\n    - button \"Удалить Яблоко\"\n- status \"Итог\": \"90\"\n- status \"Позиций\": \"1\"",
+   "net": [
+    {
+     "method": "POST",
+     "path": "/api/cart/items",
+     "status": 201,
+     "json": {
+      "items": [
+       {
+        "id": 1,
+        "sku": "apple",
+        "name": "Яблоко",
+        "price": 100
+       }
+      ],
+      "discount": 10,
+      "total": 90,
+      "count": 1
+     }
+    },
+    {
+     "method": "GET",
+     "path": "/api/cart",
+     "status": 200,
+     "json": {
+      "items": [
+       {
+        "id": 1,
+        "sku": "apple",
+        "name": "Яблоко",
+        "price": 100
+       }
+      ],
+      "discount": 10,
+      "total": 90,
+      "count": 1
+     }
+    }
+   ]
+  },
+  {
+   "path": "/cart",
+   "aria": "- heading \"Корзина\" [level=1]\n- paragraph:\n  - link \"Дашборд\":\n    - /url: /dashboard\n- button \"Добавить яблоко\"\n- button \"Добавить грушу\"\n- list \"Позиции\":\n  - listitem:\n    - text: Яблоко 100\n    - button \"Удалить Яблоко\"\n- status \"Итог\": \"90\"\n- status \"Позиций\": \"1\"",
+   "net": []
+  }
+ ],
+ "executed": 3,
+ "skipped": [],
+ "proxyLog": [
+  {
+   "method": "GET",
+   "host": "127.0.0.1:62621",
+   "path": "/login",
+   "status": 200,
+   "contentType": "text/html; charset=utf-8"
+  },
+  {
+   "method": "POST",
+   "host": "127.0.0.1:62621",
+   "path": "/api/login",
+   "status": 200,
+   "contentType": "application/json"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:62621",
+   "path": "/dashboard",
+   "status": 200,
+   "contentType": "text/html; charset=utf-8"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:62621",
+   "path": "/api/plan",
+   "status": 200,
+   "contentType": "application/json"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:62621",
+   "path": "/cart",
+   "status": 200,
+   "contentType": "text/html; charset=utf-8"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:62621",
+   "path": "/api/cart",
+   "status": 200,
+   "contentType": "application/json"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:62621",
+   "path": "/cart",
+   "status": 200,
+   "contentType": "text/html; charset=utf-8"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:62621",
+   "path": "/api/cart",
+   "status": 200,
+   "contentType": "application/json"
+  },
+  {
+   "method": "POST",
+   "host": "127.0.0.1:62621",
+   "path": "/api/cart/items",
+   "status": 201,
+   "contentType": "application/json"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:62621",
+   "path": "/api/cart",
+   "status": 200,
+   "contentType": "application/json"
+  }
+ ]
+}

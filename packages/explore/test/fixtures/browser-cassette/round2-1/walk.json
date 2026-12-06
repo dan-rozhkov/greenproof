@@ -1,0 +1,49 @@
+{
+ "pages": [
+  {
+   "path": "/cart",
+   "aria": "- heading \"Корзина\" [level=1]\n- paragraph:\n  - link \"Дашборд\":\n    - /url: /dashboard\n- button \"Добавить яблоко\"\n- button \"Добавить грушу\"\n- list \"Позиции\"\n- status \"Итог\": \"0\"\n- status \"Позиций\": \"0\""
+  },
+  {
+   "path": "/dashboard",
+   "aria": "- main:\n  - heading \"Pro\" [level=1]"
+  }
+ ],
+ "responses": [
+  {
+   "method": "GET",
+   "path": "/api/cart",
+   "status": 200,
+   "contentType": "application/json",
+   "json": {
+    "items": [],
+    "discount": 0,
+    "total": 0,
+    "count": 0
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/plan",
+   "status": 200,
+   "contentType": "application/json",
+   "json": {
+    "plan": "pro",
+    "seats": 5
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/cart",
+   "status": 200,
+   "contentType": "text/html; charset=utf-8"
+  },
+  {
+   "method": "GET",
+   "path": "/dashboard",
+   "status": 200,
+   "contentType": "text/html; charset=utf-8"
+  }
+ ],
+ "skipped": []
+}

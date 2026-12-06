@@ -1,0 +1,6 @@
+{
+ "kind": "catches",
+ "tests": [
+  "cart.spec.ts::добавить позицию"
+ ]
+}
