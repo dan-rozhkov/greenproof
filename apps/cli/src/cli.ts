@@ -31,6 +31,7 @@ import {
   type Report,
   type StandCheck,
 } from '@greenproof/engine';
+import { confirmEstimate, installStopHandlers } from './local.js';
 import {
   LoginError,
   ModelAuthError,
@@ -186,7 +187,7 @@ function gateText(g: GateResult): string {
   return [pc.bold(`greenproof / test strength — ${GATE_STATUS_RU[g.conclusion]}: ${g.title}`), '', g.summaryMarkdown].join('\n');
 }
 
-const MODES = ['base_url', 'system', 'both'] as const;
+const MODES = ['base_url', 'system', 'both', 'browser'] as const;
 
 /** Достижимость и (если задан app.expect) подлинность стенда; egress-прокси подставляется диспетчером. */
 async function probeStand(config: Awaited<ReturnType<typeof loadConfig>>, proxy?: string, standAuth?: { header: string; value: string }): Promise<StandCheck> {
@@ -255,12 +256,13 @@ program
   .option('--catalog <file>', 'YAML со списком правил, заменяет corruptions из конфига')
   .option('--insecure-tls', 'не проверять TLS-сертификат стенда (самоподписанный или внутренний CA)')
   .option('--keep-work', 'не удалять рабочий каталог')
+  .option('--yes', 'не ждать подтверждения после оценки времени')
   .option('--upload', 'загрузить отчёт в API (GREENPROOF_API_URL, GREENPROOF_TOKEN) и напечатать ссылку')
   .option('--json', 'печатать JSON отчёта вместо сводки')
   .option('--gate', 'гейт: оценить только новые тесты PR, код выхода 5 при failure (нужен --target-files или --base-ref)')
   .option('--target-files <files...>', 'гонять поломки только для тестов из этих файлов (после списка не ставьте каталог набора)')
   .option('--base-ref <ref>', 'базовый коммит PR (origin/main): файлы PR — git diff <ref>...HEAD, тексты базы — git show')
-  .action(async (dirArg: string, o: { out: string; baseUrl?: string; mode?: string; catalog?: string; insecureTls?: boolean; keepWork?: boolean; upload?: boolean; json?: boolean; gate?: boolean; targetFiles?: string[]; baseRef?: string }) => {
+  .action(async (dirArg: string, o: { out: string; baseUrl?: string; mode?: string; catalog?: string; insecureTls?: boolean; keepWork?: boolean; yes?: boolean; upload?: boolean; json?: boolean; gate?: boolean; targetFiles?: string[]; baseRef?: string }) => {
     const egressProxy = egressProxyEnv();
     const upload = o.upload ? uploadEnv() : undefined;
     const dir = resolve(dirArg);
@@ -315,27 +317,13 @@ program
     }
     const proxyPort = parsePort(process.env.GREENPROOF_PROXY_PORT);
     const workDir = await mkdtemp(join(tmpdir(), 'greenproof-run-'));
-    const ac = new AbortController();
-    let killedBy: NodeJS.Signals | undefined;
-    const onSignal = (sig: NodeJS.Signals) => {
-      if (killedBy) {
-        killAllActive();
-        if (!o.keepWork) rmSync(workDir, { recursive: true, force: true });
-        process.exit(sig === 'SIGINT' ? 130 : 143);
-      }
-      killedBy = sig;
-      ac.abort();
-    };
-    const onInt = () => onSignal('SIGINT');
-    const onTerm = () => onSignal('SIGTERM');
-    process.on('SIGINT', onInt);
-    process.on('SIGTERM', onTerm);
+    const handlers = installStopHandlers({ onForceExit: () => { if (!o.keepWork) rmSync(workDir, { recursive: true, force: true }); } });
     try {
-      const report = await runSensitivity({ dir, config, workDir, signal: ac.signal, ...(proxyPort !== undefined ? { proxyPort } : {}), ...(egressProxy ? { egressProxy } : {}), ...(targetFiles !== undefined ? { targetFiles } : {}), ...(standAuth ? { standAuth } : {}) });
+      const report = await runSensitivity({ dir, config, workDir, signal: handlers.hard, stop: handlers.stop, onEstimate: (e) => confirmEstimate(e, { yes: o.yes === true }), ...(proxyPort !== undefined ? { proxyPort } : {}), ...(egressProxy ? { egressProxy } : {}), ...(targetFiles !== undefined ? { targetFiles } : {}), ...(standAuth ? { standAuth } : {}) });
       const out = await writeReport(resolve(o.out), report);
       console.log(o.json ? JSON.stringify(report, null, 2) : summary(report, out.html));
       if (report.sensitivity.reason === 'reset-failed') { console.error('Команда run.reset упала или превысила reset_timeout_sec (отчёт записан)'); process.exitCode = 2; }
-      if (o.gate && policy && !killedBy) {
+      if (o.gate && policy && !handlers.signalled()) {
         const changed = targetFiles ?? [];
         const baseSources: Record<string, string | null> = {};
         for (const path of new Set(matchTargets(changed, report.tests).byTest.values())) baseSources[path] = base ? await base.show(path) : null;
@@ -344,22 +332,21 @@ program
         (o.json ? console.error : console.log)(gateText(g));
         if (g.conclusion === 'failure') process.exitCode = 5;
       }
-      if (upload && !killedBy) {
-        const url = await uploadReport(upload, report, ac.signal, egressProxy);
+      if (upload && !handlers.signalled()) {
+        const url = await uploadReport(upload, report, handlers.hard, egressProxy);
         // с --json stdout остаётся чистым JSON
         (o.json ? console.error : console.log)(`Ссылка на отчёт: ${url}`);
       }
     } catch (e) {
-      if (!killedBy) throw e;
+      if (!handlers.signalled()) throw e;
     } finally {
-      process.off('SIGINT', onInt);
-      process.off('SIGTERM', onTerm);
+      handlers.dispose();
       if (o.keepWork) console.error(`Рабочий каталог: ${workDir}`);
       else await rm(workDir, { recursive: true, force: true });
     }
-    if (killedBy) {
+    if (handlers.signalled()) {
       console.error('Прервано');
-      process.exit(killedBy === 'SIGINT' ? 130 : 143);
+      process.exit(handlers.signalled() === 'SIGINT' ? 130 : 143);
     }
   });
 

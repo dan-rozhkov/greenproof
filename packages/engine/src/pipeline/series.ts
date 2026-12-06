@@ -74,10 +74,18 @@ export async function runSeries(
   template: string | undefined,
   pairs: Pair[],
   budget: Budget,
-): Promise<{ attempts: Attempt[]; partial: boolean }> {
+  stop?: AbortSignal,
+): Promise<{ attempts: Attempt[]; partial: boolean; stopped: boolean }> {
   const attempts: Attempt[] = [];
   let partial = false;
+  let stopped = false;
   for (const pair of pairs) {
+    // мягкая остановка: текущая попытка доиграна, остальные пары не запускаются
+    if (stop?.aborted) {
+      stopped = true;
+      attempts.push({ testId: pair.test.id, corruptionId: pair.rule.id, status: 'skipped_budget', durationMs: 0, evidence: { requests: [] } });
+      continue;
+    }
     if (!budget.canAfford()) {
       partial = true;
       attempts.push({ testId: pair.test.id, corruptionId: pair.rule.id, status: 'skipped_budget', durationMs: 0, evidence: { requests: [] } });
@@ -87,5 +95,5 @@ export async function runSeries(
     if (a.status === 'skipped_budget') partial = true;
     attempts.push(a);
   }
-  return { attempts, partial };
+  return { attempts, partial: partial || stopped, stopped };
 }

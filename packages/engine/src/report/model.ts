@@ -75,6 +75,8 @@ export const ReportSchema = z.object({
   /** base_url — loopback: локальный прогон. */
   local: z.boolean().optional(),
   partial: z.boolean(),
+  /** Почему отчёт частичный: кончился бюджет или пользователь остановил прогон. */
+  partial_reason: z.enum(['budget', 'stopped_by_user']).optional(),
   sensitivity: z.object({ status: z.enum(['available', 'unavailable']), reason: z.string().optional() }),
   budget: z.object({ limitMinutes: z.number(), usedMinutes: z.number() }),
   signals: z.array(z.object({ name: z.string(), status: z.literal('not_in_v1') })),

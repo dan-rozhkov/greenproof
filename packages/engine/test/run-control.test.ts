@@ -214,3 +214,92 @@ describe('run.retry_baseline_failures', () => {
     expect(t1.reason).toBe('fails-in-baseline');
   });
 });
+
+describe('мягкая остановка и оценка', () => {
+  let srv: Server;
+  let url: string;
+  beforeAll(async () => {
+    srv = createServer((_req, res) => { res.setHeader('content-type', 'application/json'); res.end('{"ok":true}'); });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  });
+  afterAll(() => new Promise<void>((r) => srv.close(() => r())));
+
+  const J2 = '<testsuites><testsuite name="s"><testcase classname="a.spec" name="t1"/><testcase classname="a.spec" name="t2"/></testsuite></testsuites>';
+  // каждый запуск дописывает строку в runs.txt и держится ~0.6 с: тест успевает отправить stop «во время» запуска
+  const setup = async (extra: { stop?: AbortSignal; onEstimate?: Parameters<typeof runSensitivity>[0]['onEstimate']; minutes?: number } = {}) => {
+    await writeFile(join(dir, 'gen.sh'), `echo run >> runs.txt\ncurl -s --noproxy '*' "$BASE_URL/api/x" >/dev/null\nsleep 0.6\ncat > r.xml <<'X'\n${J2}\nX\n`);
+    const c = cfg({ command: 'sh gen.sh', single: 'sh gen.sh', junit: 'r.xml' });
+    c.app.base_url = url;
+    if (extra.minutes !== undefined) c.budget.browser_minutes = extra.minutes;
+    c.corruptions = [{ id: 'api-500', match: { method: 'GET', path: '/api/x' }, action: { fail: 500 } }];
+    return runSensitivity({
+      dir, config: c, workDir: join(dir, 'work'),
+      ...(extra.stop ? { stop: extra.stop } : {}),
+      ...(extra.onEstimate ? { onEstimate: extra.onEstimate } : {}),
+    });
+  };
+  const runsCount = async () => { try { return (await readFile(join(dir, 'runs.txt'), 'utf8')).trim().split('\n').length; } catch { return 0; } };
+  const abortWhenRuns = (ac: AbortController, n: number) => {
+    void (async () => { for (let i = 0; i < 400 && (await runsCount()) < n; i++) await new Promise((r) => setTimeout(r, 25)); ac.abort(); })();
+  };
+
+  it('onEstimate: число пар, средняя длительность, итог', async () => {
+    const seen: { pairs: number; perPairMs: number; totalMs: number }[] = [];
+    const r = await setup({ onEstimate: async (e) => { seen.push(e); } });
+    expect(r.partial).toBe(false);
+    expect(r.partial_reason).toBeUndefined();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.pairs).toBe(2);
+    expect(seen[0]!.perPairMs).toBeGreaterThan(500);
+    expect(seen[0]!.totalMs).toBeCloseTo(2 * seen[0]!.perPairMs, 0);
+  });
+
+  it('stop из onEstimate: серия не стартует, пары skipped_budget, partial_reason stopped_by_user', async () => {
+    const ac = new AbortController();
+    const r = await setup({ stop: ac.signal, onEstimate: async () => { ac.abort(); } });
+    expect(r.sensitivity.status).toBe('available');
+    expect(r.partial).toBe(true);
+    expect(r.partial_reason).toBe('stopped_by_user');
+    expect(r.attempts).toHaveLength(2);
+    expect(r.attempts.every((a) => a.status === 'skipped_budget')).toBe(true);
+    expect(await runsCount()).toBe(3); // baseline + 2 трассировки
+  });
+
+  it('stop во время серии: текущая попытка доиграна, остальные skipped_budget', async () => {
+    const ac = new AbortController();
+    abortWhenRuns(ac, 4); // 1 baseline, 2-3 трассировка, 4 — первая попытка
+    const r = await setup({ stop: ac.signal });
+    expect(r.partial_reason).toBe('stopped_by_user');
+    expect(r.attempts).toHaveLength(2);
+    expect(r.attempts.filter((a) => a.status === 'skipped_budget')).toHaveLength(1);
+    expect(r.attempts.filter((a) => a.status !== 'skipped_budget')).toHaveLength(1);
+    expect(await runsCount()).toBe(4);
+  });
+
+  it('stop во время трассировки: нетрассированные → indeterminate / stopped_by_user', async () => {
+    const ac = new AbortController();
+    abortWhenRuns(ac, 2); // baseline + первая трассировка
+    const r = await setup({ stop: ac.signal });
+    expect(r.partial_reason).toBe('stopped_by_user');
+    expect(r.partial).toBe(true);
+    const t1 = r.tests.find((t) => t.name === 't1')!;
+    const t2 = r.tests.find((t) => t.name === 't2')!;
+    expect(t1.reason).not.toBe('stopped_by_user');
+    expect(t2.verdict).toBe('indeterminate');
+    expect(t2.reason).toBe('stopped_by_user');
+    expect(await runsCount()).toBe(2);
+  });
+
+  it('stop до конца baseline трактуется как signal: reject aborted, запуск убит', async () => {
+    const ac = new AbortController();
+    abortWhenRuns(ac, 1);
+    await expect(setup({ stop: ac.signal })).rejects.toThrow('aborted');
+  });
+
+  it('бюджет кончился: partial_reason budget', async () => {
+    const r = await setup({ minutes: 0.001 });
+    expect(r.partial).toBe(true);
+    expect(r.partial_reason).toBe('budget');
+  });
+});

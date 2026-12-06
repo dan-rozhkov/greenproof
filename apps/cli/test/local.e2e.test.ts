@@ -1,0 +1,77 @@
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { ReportSchema } from '@greenproof/engine';
+// @ts-expect-error plain ESM without types
+import { startSplitDemo } from '../../../fixtures/demo-split/server.mjs';
+
+const root = fileURLToPath(new URL('../../../', import.meta.url));
+const cli = join(root, 'apps/cli/dist/cli.js');
+const suite = join(root, 'fixtures/suite-split');
+
+let demo: { front: string; api: string; stop(): Promise<void> };
+let tmp: string;
+let catalog: string;
+beforeAll(async () => {
+  execFileSync('npx', ['tsc', '-b'], { cwd: root, stdio: 'inherit' });
+  demo = await startSplitDemo();
+  tmp = await mkdtemp(join(tmpdir(), 'gp-local-'));
+  catalog = join(tmp, 'catalog.yml');
+  await writeFile(catalog, '- id: plan-500\n  match: { method: GET, path: /plan }\n  action: { fail: 500 }\n- id: plan-downgraded\n  match: { method: GET, path: /plan }\n  action: { json_path: $.plan, value: free }\n');
+}, 120_000);
+afterAll(async () => {
+  await demo?.stop();
+  if (tmp) await rm(tmp, { recursive: true, force: true });
+});
+
+// демо-серверы живут в процессе vitest: CLI запускаем асинхронно
+const start = (out: string) => {
+  const child = spawn('node', [cli, 'run', suite, '--catalog', catalog, '--out', out], {
+    env: { ...process.env, FRONT_PORT: new URL(demo.front).port, API_PORT: new URL(demo.api).port },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  const waiters: (() => void)[] = [];
+  const onData = (d: Buffer) => { output += d.toString(); waiters.splice(0).forEach((w) => w()); };
+  child.stdout.on('data', onData);
+  child.stderr.on('data', onData);
+  const exit = new Promise<number | null>((res) => child.on('exit', (c) => res(c)));
+  const waitFor = (re: RegExp) =>
+    new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`не дождались ${re}: ${output}`)), 240_000);
+      const check = () => { if (re.test(output)) { clearTimeout(timer); resolve(); } else waiters.push(check); };
+      check();
+    });
+  return { child, exit, waitFor, output: () => output };
+};
+
+describe('greenproof run: мягкая остановка', () => {
+  it('SIGINT после «Оценка»: частичный отчёт, код 130', { timeout: 300_000 }, async () => {
+    const out = join(tmp, 'out-soft');
+    const p = start(out);
+    await p.waitFor(/Оценка: \d+/);
+    p.child.kill('SIGINT');
+    expect(await p.exit, p.output()).toBe(130);
+    expect(p.output()).toContain('Останавливаюсь после текущей проверки, пишу частичный отчёт. Ещё раз Ctrl-C — выйти сразу');
+    const report = ReportSchema.parse(JSON.parse(await readFile(join(out, 'report.json'), 'utf8')));
+    expect(report.partial).toBe(true);
+    expect(report.partial_reason).toBe('stopped_by_user');
+    expect(report.config.mode).toBe('browser');
+  });
+
+  it('два SIGINT подряд: отчёта нет, код 130', { timeout: 300_000 }, async () => {
+    const out = join(tmp, 'out-hard');
+    const p = start(out);
+    await p.waitFor(/Оценка: \d+/);
+    p.child.kill('SIGINT');
+    await p.waitFor(/Останавливаюсь/);
+    await new Promise((r) => setTimeout(r, 300)); // первая попытка серии ещё идёт
+    p.child.kill('SIGINT');
+    expect(await p.exit, p.output()).toBe(130);
+    expect(existsSync(join(out, 'report.json'))).toBe(false);
+  });
+});

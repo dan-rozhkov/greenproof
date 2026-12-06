@@ -36,6 +36,14 @@ export interface RunOptions {
   caDir?: string;
   /** Отмена: убивает активные прогоны, останавливает прокси, бросает ошибку 'aborted'. */
   signal?: AbortSignal;
+  /**
+   * Мягкая остановка: текущий запуск доигрывает, остаток трассировки → `indeterminate / stopped_by_user`,
+   * остаток пар → `skipped_budget`; отчёт частичный (`partial_reason: 'stopped_by_user'`).
+   * До конца baseline ведёт себя как `signal`.
+   */
+  stop?: AbortSignal;
+  /** После построения пар, до серии: оценка времени; сюда CLI вешает подтверждение. */
+  onEstimate?: (e: { pairs: number; perPairMs: number; totalMs: number }) => Promise<void>;
 }
 
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -81,8 +89,13 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     attempts: [],
     summary: { tests: 0, harmful: 0, catchesNothing: 0, uncaughtCorruptions: [] },
   };
+  let stoppedEarly = false; // stop пришёл до конца baseline: трактуется как signal
+  const markPartial = (reason: 'budget' | 'stopped_by_user') => {
+    rep.partial = true;
+    if (reason === 'stopped_by_user' || rep.partial_reason === undefined) rep.partial_reason = reason;
+  };
   const finish = (): Report => {
-    if (opts.signal?.aborted) throw new Error('aborted'); // прерванный прогон не выдаём за результат
+    if (opts.signal?.aborted || stoppedEarly) throw new Error('aborted'); // прерванный прогон не выдаём за результат
     const end = now();
     rep.finishedAt = end.toISOString();
     rep.durationMs = end.getTime() - started.getTime();
@@ -113,8 +126,17 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     killAllActive();
     void Promise.allSettled(proxies.map((p) => p.stop()));
   };
-  if (opts.signal?.aborted) throw new Error('aborted');
+  // внутренний сигнал для запусков: stop до конца baseline обрывает их так же, как signal
+  const early = new AbortController();
+  const runSignal = opts.signal ? AbortSignal.any([opts.signal, early.signal]) : early.signal;
+  const onStopEarly = () => {
+    stoppedEarly = true;
+    early.abort();
+    onAbort();
+  };
+  if (opts.signal?.aborted || opts.stop?.aborted) throw new Error('aborted');
   opts.signal?.addEventListener('abort', onAbort, { once: true });
+  opts.stop?.addEventListener('abort', onStopEarly, { once: true });
   try {
     const caDir = opts.caDir ?? join(opts.workDir, 'ca');
     try {
@@ -123,10 +145,10 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
       return unavailable(`proxy-failed: ${e instanceof Error ? e.message : String(e)}`);
     }
     const proxy = proxies[0]!;
-    const ctx: RunCtx = { dir: opts.dir, cfg, secretValues, ...(opts.signal ? { signal: opts.signal } : {}) };
+    const ctx: RunCtx = { dir: opts.dir, cfg, secretValues, signal: runSignal };
 
     if (cfg.run.install) {
-      if (opts.signal?.aborted) throw new Error('aborted');
+      if (opts.signal?.aborted || stoppedEarly) throw new Error('aborted');
       const r = await execCommand(cfg.run.install, {
         cwd: opts.dir,
         env: buildEnv(cfg, proxy, {}),
@@ -141,6 +163,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     try {
       base = await runBaseline(ctx, proxy);
     } catch (e) {
+      if (stoppedEarly) throw new Error('aborted');
       if (e instanceof ResetFailedError) return unavailable('reset-failed');
       throw e;
     }
@@ -184,6 +207,9 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
         }
       }
     }
+    // с этого места stop мягкий: baseline и повторы позади
+    if (stoppedEarly) throw new Error('aborted');
+    opts.stop?.removeEventListener('abort', onStopEarly);
     const tests = base.tests;
     if (tests.length === 0) return unavailable('no-tests-found');
     if (opts.targetFiles !== undefined) {
@@ -202,6 +228,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     const traceLogs: RequestLogEntry[] = [];
     const rawVisited = new Map<string, string[]>();
     let traced = 0;
+    const traceDurations: number[] = [];
     let primaryHost = '';
     try { primaryHost = hostKey(new URL(cfg.app.base_url)); } catch { /* base_url проверен загрузчиком конфига */ }
     const originsSeen = new Set<string>();
@@ -213,10 +240,16 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
         degraded.add('no-single');
         return unavailable('no-single-command');
       }
+      if (opts.stop?.aborted) {
+        t.verdict = 'indeterminate';
+        t.reason = 'stopped_by_user';
+        markPartial('stopped_by_user');
+        continue;
+      }
       if (!budget.canAfford()) {
         t.verdict = 'indeterminate';
         t.reason = 'skipped_budget';
-        rep.partial = true;
+        markPartial('budget');
         continue;
       }
       let o;
@@ -229,6 +262,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
         continue;
       }
       budget.addSample(o.durationMs);
+      traceDurations.push(o.durationMs);
       const tr = targetResult(o, t.id);
       if (tr.state === 'absent') {
         t.verdict = 'indeterminate';
@@ -261,12 +295,18 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     rules = catalog;
     const eligible = baseTests.filter((t) => t.baseline === 'passed' && t.verdict === undefined);
     const pairs = targetPairs(catalog, eligible, cfg.budget.max_tests_per_corruption, rawVisited, primaryHost);
-    const series = await runSeries(ctx, proxy, template, pairs, budget);
+    if (opts.onEstimate) {
+      const perPairMs = traceDurations.length > 0 ? traceDurations.reduce((a, b) => a + b, 0) / traceDurations.length : 0;
+      await opts.onEstimate({ pairs: pairs.length, perPairMs, totalMs: Math.min(pairs.length * perPairMs, budget.remainingMs) });
+    }
+    const series = await runSeries(ctx, proxy, template, pairs, budget, opts.stop);
     attempts = series.attempts;
-    rep.partial = rep.partial || series.partial;
+    if (series.stopped) markPartial('stopped_by_user');
+    else if (series.partial) markPartial('budget');
     return finish();
   } finally {
     opts.signal?.removeEventListener('abort', onAbort);
+    opts.stop?.removeEventListener('abort', onStopEarly);
     await Promise.allSettled(proxies.map((p) => p.stop()));
   }
 }
