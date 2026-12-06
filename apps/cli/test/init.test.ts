@@ -43,6 +43,26 @@ describe('detectProject', () => {
     expect(await detectProject(d, { probePorts: [] })).toMatchObject({ baseUrlSource: 'none' });
   });
 
+  it('закомментированный baseURL пропускается', async () => {
+    const d = await sample({ 'package.json': pw, 'playwright.config.ts': "export default { use: {\n  // baseURL: 'http://localhost:3000',\n  /* baseURL: 'http://localhost:3001', */\n  baseURL: 'http://localhost:5173',\n} };" });
+    expect(await detectProject(d, { probePorts: [] })).toMatchObject({ baseUrl: 'http://localhost:5173' });
+  });
+
+  it('process.env.X || литерал', async () => {
+    const d = await sample({ 'package.json': pw, 'playwright.config.ts': "export default { use: { baseURL: process.env.APP_URL || 'http://localhost:4100' } };" });
+    expect(await detectProject(d, { probePorts: [] })).toMatchObject({ baseUrl: 'http://localhost:4100' });
+  });
+
+  it('шаблонный литерал с подстановкой не принимается', async () => {
+    const d = await sample({ 'package.json': pw, 'playwright.config.ts': 'export default { use: { baseURL: `http://localhost:${process.env.PORT ?? 3000}` } };', '.env': 'BASE_URL=http://localhost:7001\n' });
+    expect(await detectProject(d, { probePorts: [] })).toMatchObject({ baseUrl: 'http://localhost:7001', baseUrlSource: 'env-file' });
+  });
+
+  it('несколько projects: первый адрес и число кандидатов', async () => {
+    const d = await sample({ 'package.json': pw, 'playwright.config.ts': "export default { projects: [{ name: 'a', use: { baseURL: 'http://localhost:5001' } }, { name: 'b', use: { baseURL: 'http://localhost:5002' } }] };" });
+    expect(await detectProject(d, { probePorts: [] })).toMatchObject({ baseUrl: 'http://localhost:5001', baseUrlCandidates: 2 });
+  });
+
   it('адрес из .env', async () => {
     const d = await sample({ 'package.json': pw, 'playwright.config.ts': 'export default {};', '.env': '# c\nFOO=1\nBASE_URL="http://localhost:7000"\n' });
     expect(await detectProject(d, { probePorts: [] })).toMatchObject({ baseUrl: 'http://localhost:7000', baseUrlSource: 'env-file' });
@@ -94,6 +114,16 @@ describe('renderConfig', () => {
     const c = await loadConfig(await sample({ 'greenproof.yml': renderConfig(cases[1]) }));
     expect(c.proxy.mode).toBe('base_url');
     expect(c.app.base_url_env).toBe('CYPRESS_BASE_URL');
+    expect(c.run.junit).toBe('.greenproof/junit-*.xml');
+    expect(c.run.command).toContain('mochaFile=.greenproof/junit-[hash].xml');
+  });
+
+  it('адрес с # и кавычками проходит через YAML без искажений', async () => {
+    const u = 'http://localhost:3000/#/app?x="1"';
+    for (const framework of ['playwright', 'cypress', 'unknown'] as const) {
+      const d = await sample({ 'greenproof.yml': renderConfig({ framework, baseUrl: u, baseUrlSource: 'none' }) });
+      expect((await loadConfig(d)).app.base_url).toBe(u);
+    }
   });
 });
 
@@ -127,12 +157,21 @@ describe('runInit', () => {
     expect((await loadConfig(d)).app.base_url).toBe('http://localhost:5173');
   });
 
+  it('несколько baseURL: сообщение о выборе первого', async () => {
+    const d = await sample({ 'package.json': pw, 'playwright.config.ts': "export default { projects: [{ use: { baseURL: 'http://localhost:5001' } }, { use: { baseURL: 'http://localhost:5002' } }] };" });
+    const lines: string[] = [];
+    const l = vi.spyOn(console, 'log').mockImplementation((...a) => { lines.push(a.join(' ')); });
+    await runInit(d, { yes: true });
+    l.mockRestore();
+    expect(lines.join('\n')).toContain('первый из 2');
+  });
+
   it('без адреса и без TTY: http://localhost:3000 и сообщение; .gitignore не создаётся', async () => {
     const d = await sample({ 'package.json': pw });
     const lines: string[] = [];
     const l = vi.spyOn(console, 'log').mockImplementation((...a) => { lines.push(a.join(' ')); });
     const e = vi.spyOn(console, 'error').mockImplementation((...a) => { lines.push(a.join(' ')); });
-    await runInit(d, { yes: true });
+    await runInit(d, { yes: true, probePorts: [] });
     l.mockRestore(); e.mockRestore();
     expect((await loadConfig(d)).app.base_url).toBe('http://localhost:3000');
     expect(lines.join('\n')).toContain('http://localhost:3000');

@@ -9,6 +9,8 @@ export interface Detected {
   framework: 'playwright' | 'cypress' | 'unknown';
   userConfig?: string;
   baseUrl?: string;
+  /** Сколько разных адресов нашлось в конфиге (несколько projects); берётся первый. */
+  baseUrlCandidates?: number;
   baseUrlSource: 'playwright-config' | 'cypress-config' | 'env-file' | 'probe' | 'none';
 }
 
@@ -36,15 +38,48 @@ function asHttpUrl(s: string): string | undefined {
   }
 }
 
-/** Ищет в ТЕКСТЕ конфига `baseURL: '…'` / `baseUrl: "…"` / `process.env.X ?? '…'`; код клиента не исполняется. */
-function baseUrlFromConfigText(text: string, key: 'baseURL' | 'baseUrl'): string | undefined {
+// Вырезает строчные и блочные комментарии вне строковых литералов, чтобы закомментированный baseURL не принимался за адрес.
+function stripComments(text: string): string {
+  let out = '';
+  let i = 0;
+  let quote = '';
+  while (i < text.length) {
+    const c = text[i]!;
+    if (quote) {
+      out += c;
+      if (c === '\\' && i + 1 < text.length) out += text[++i]!;
+      else if (c === quote) quote = '';
+      i++;
+    } else if (c === '"' || c === "'" || c === '`') {
+      quote = c;
+      out += c;
+      i++;
+    } else if (c === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') i++;
+    } else if (c === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? text.length : end + 2;
+      out += ' ';
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
+/** Ищет в ТЕКСТЕ конфига `baseURL: '…'` / `baseUrl: "…"` / `process.env.X ?? '…'`; код клиента не исполняется. Возвращает все разные адреса по порядку. */
+function baseUrlsFromConfigText(raw: string, key: 'baseURL' | 'baseUrl'): string[] {
+  const text = stripComments(raw);
   // литерал считается адресом, только если сразу за ним конец значения (`,` `}` перевод строки); `'…' + x` не подходит
   const re = new RegExp(`\\b${key}\\s*:\\s*(?:process\\.env(?:\\.\\w+|\\[[^\\]]*\\])\\s*(?:\\?\\?|\\|\\|)\\s*)?(['"\`])([^'"\`\\n]*)\\1\\s*(?=[,}\\r\\n]|$)`, 'g');
+  const found: string[] = [];
   for (const m of text.matchAll(re)) {
+    if (m[2]!.includes('${')) continue; // шаблонный литерал с подстановкой
     const url = asHttpUrl(m[2]!);
-    if (url) return url;
+    if (url && !found.includes(url)) found.push(url);
   }
-  return undefined;
+  return found;
 }
 
 function baseUrlFromEnvText(text: string): string | undefined {
@@ -92,8 +127,8 @@ export async function detectProject(dir: string, o: { probePorts?: number[] } = 
 
   if (userConfig) {
     const text = await readIf(join(dir, userConfig));
-    const url = text && baseUrlFromConfigText(text, framework === 'playwright' ? 'baseURL' : 'baseUrl');
-    if (url) return { ...out, baseUrl: url, baseUrlSource: framework === 'playwright' ? 'playwright-config' : 'cypress-config' };
+    const urls = text ? baseUrlsFromConfigText(text, framework === 'playwright' ? 'baseURL' : 'baseUrl') : [];
+    if (urls.length > 0) return { ...out, baseUrl: urls[0]!, baseUrlCandidates: urls.length, baseUrlSource: framework === 'playwright' ? 'playwright-config' : 'cypress-config' };
   }
   for (const f of ENV_FILES) {
     const text = await readIf(join(dir, f));
@@ -109,7 +144,9 @@ export async function detectProject(dir: string, o: { probePorts?: number[] } = 
 
 const JUNIT = '.greenproof/junit.xml';
 const PW_BASE = `PLAYWRIGHT_JUNIT_OUTPUT_NAME=${JUNIT} npx playwright test --config .greenproof/playwright.config.ts`;
-const CY_REPORTER = `--reporter junit --reporter-options mochaFile=${JUNIT}`;
+// mocha-junit-reporter перезаписывает файл на каждый spec: [hash] даёт отдельный файл на spec, run.junit собирает их по шаблону
+const CY_JUNIT = '.greenproof/junit-*.xml';
+const CY_REPORTER = '--reporter junit --reporter-options mochaFile=.greenproof/junit-[hash].xml';
 
 export function renderConfig(d: Detected): string {
   const url = d.baseUrl ?? DEFAULT_URL;
@@ -117,7 +154,7 @@ export function renderConfig(d: Detected): string {
     return `# Создано greenproof init. Конфиг Playwright не менялся: greenproof подключает прокси через обёртку .greenproof/playwright.config.ts.
 app:
   # Адрес приложения (нашли: ${d.baseUrlSource === 'none' ? 'не нашли, взято по умолчанию' : d.baseUrlSource}).
-  base_url: ${url}
+  base_url: ${JSON.stringify(url)}
   # Если приложение ходит ещё на другие хосты (API на другом порту), перечислите их; по умолчанию они определяются автоматически.
   # origins:
   #   - http://localhost:4000
@@ -134,7 +171,7 @@ run:
   if (d.framework === 'cypress') {
     return `# Создано greenproof init. Файлы Cypress не менялись.
 app:
-  base_url: ${url}
+  base_url: ${JSON.stringify(url)}
   base_url_env: CYPRESS_BASE_URL
   # ВНИМАНИЕ: если приложение ходит на API по другому порту или хосту, поломки до него не дойдут, пока вы не перечислите его здесь:
   # origins:
@@ -144,14 +181,14 @@ proxy:
 run:
   command: npx cypress run ${CY_REPORTER}
   single: npx cypress run --spec {file} ${CY_REPORTER}
-  junit: ${JUNIT}
+  junit: ${CY_JUNIT}
   # Команда, которая возвращает данные стенда к исходным перед каждым прогоном:
   # reset: npm run db:reset
 `;
   }
   return `# Создано greenproof init. Фреймворк не определён: впишите команду запуска e2e-набора.
 app:
-  base_url: ${url}
+  base_url: ${JSON.stringify(url)}
 proxy:
   mode: both
 run:
@@ -183,14 +220,14 @@ async function ensureGitignore(dir: string): Promise<boolean> {
   return true;
 }
 
-export async function runInit(dirArg: string, o: { force?: boolean; yes?: boolean } & Pick<CheckOptions, 'egressProxy' | 'proxyPort'>): Promise<number> {
+export async function runInit(dirArg: string, o: { force?: boolean; yes?: boolean; probePorts?: number[] } & Pick<CheckOptions, 'egressProxy' | 'proxyPort'>): Promise<number> {
   const dir = resolve(dirArg);
   const target = join(dir, 'greenproof.yml');
   if (existsSync(target) && !o.force) {
     console.error('greenproof.yml уже есть. Чтобы перезаписать, запустите: greenproof init --force');
     return 2;
   }
-  const d = await detectProject(dir);
+  const d = await detectProject(dir, o.probePorts ? { probePorts: o.probePorts } : {});
   let detected = d;
   if (!d.baseUrl) {
     if (!o.yes && process.stdin.isTTY && process.stderr.isTTY) {
@@ -205,7 +242,8 @@ export async function runInit(dirArg: string, o: { force?: boolean; yes?: boolea
       console.log(`Адрес приложения не найден, записан ${DEFAULT_URL}. Поправьте app.base_url в greenproof.yml, если приложение на другом адресе.`);
     }
   } else {
-    console.log(`Найден адрес приложения: ${d.baseUrl} (${d.baseUrlSource})`);
+    const n = d.baseUrlCandidates ?? 1;
+    console.log(`Найден адрес приложения: ${d.baseUrl} (${d.baseUrlSource})${n > 1 ? `; выбран первый из ${n} разных baseURL в конфиге, остальные добавьте в app.origins при необходимости` : ''}`);
   }
   await mkdir(join(dir, '.greenproof'), { recursive: true });
   await writeFile(target, renderConfig(detected));

@@ -1,5 +1,5 @@
-import { readFile, rm } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { readFile, readdir, rm } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { GreenproofConfig } from '../config.js';
 import type { RequestLogEntry, GreenproofProxy } from '../proxy/proxy.js';
 import type { CorruptionRule } from '../corruptions/schema.js';
@@ -38,6 +38,18 @@ export interface RunOutcome {
   tests?: TestCase[];
 }
 
+/** Файлы по шаблону run.junit: `*` только в имени файла (один каталог, без рекурсии). Без `*` — сам путь. */
+async function junitFiles(path: string): Promise<string[]> {
+  const name = basename(path);
+  if (!name.includes('*')) return [path];
+  const re = new RegExp(`^${name.split('*').map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`);
+  try {
+    return (await readdir(dirname(path))).filter((f) => re.test(f)).sort().map((f) => join(dirname(path), f));
+  } catch {
+    return [];
+  }
+}
+
 function isWrapperPath(p: string): boolean {
   return p.replace(/^\.\//, '').replace(/\\/g, '/') === `${WRAPPER_DIR}/${WRAPPER_FILE}`;
 }
@@ -62,7 +74,7 @@ export async function runCommand(
 ): Promise<RunOutcome> {
   if (ctx.signal?.aborted) throw new Error('aborted');
   const junit = ctx.cfg.run.junit ? resolve(ctx.dir, ctx.cfg.run.junit) : undefined;
-  if (junit) await rm(junit, { force: true });
+  if (junit) for (const f of await junitFiles(junit)) await rm(f, { force: true });
   // reset идёт как есть (без подмены команды), до основной команды; его время входит в durationMs и бюджет
   let resetMs = 0;
   if (ctx.cfg.run.reset) {
@@ -103,7 +115,10 @@ export async function runCommand(
   let tests: TestCase[] | undefined;
   if (junit) {
     try {
-      tests = parseJunit(await readFile(junit, 'utf8'), { root: ctx.dir });
+      const files = await junitFiles(junit);
+      const all: TestCase[] = [];
+      for (const f of files) all.push(...parseJunit(await readFile(f, 'utf8'), { root: ctx.dir }));
+      tests = files.length > 0 ? all : undefined;
     } catch {
       tests = undefined;
     }

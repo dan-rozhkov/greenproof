@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -38,6 +38,31 @@ describe('runCommand', () => {
     const proxy = { port: 1, caCertPath: '/x', setActive() {}, takeLog: () => [], suppressedAborts: () => 0, idle: async () => {}, stop: async () => {} };
     const o = await runCommand({ dir, cfg: cfg({ command: 'sh gen.sh', junit }), secretValues: [] }, proxy, 'sh gen.sh', null);
     expect(o.tests?.map((t) => t.name)).toEqual(['t1', 't2']);
+  });
+});
+
+describe('run.junit с * в имени файла', () => {
+  const proxy = { port: 1, caCertPath: '/x', setActive() {}, takeLog: () => [], suppressedAborts: () => 0, idle: async () => {}, stop: async () => {} };
+  const one = (n: string) => `<testsuites><testsuite name="s"><testcase classname="${n}.spec" name="t-${n}" time="0.1"/></testsuite></testsuites>`;
+
+  it('читает и объединяет все совпадения; старые удаляются до запуска', async () => {
+    await mkdir(join(dir, 'out'));
+    await writeFile(join(dir, 'out/junit-old.xml'), one('old'));
+    await writeFile(join(dir, 'gen.sh'), `test ! -e out/junit-old.xml || { echo stale; exit 3; }\ncat > out/junit-a.xml <<'X'\n${one('a')}\nX\ncat > out/junit-b.xml <<'X'\n${one('b')}\nX\n`);
+    const o = await runCommand({ dir, cfg: cfg({ command: 'sh gen.sh', junit: 'out/junit-*.xml' }), secretValues: [] }, proxy, 'sh gen.sh', null);
+    expect(o.exitCode).toBe(0);
+    expect(o.tests?.map((t) => t.name).sort()).toEqual(['t-a', 't-b']);
+  });
+
+  it('без * поведение прежнее: один файл', async () => {
+    await writeFile(join(dir, 'gen.sh'), `cat > r.xml <<'X'\n${one('a')}\nX\n`);
+    const o = await runCommand({ dir, cfg: cfg({ command: 'sh gen.sh', junit: 'r.xml' }), secretValues: [] }, proxy, 'sh gen.sh', null);
+    expect(o.tests?.map((t) => t.name)).toEqual(['t-a']);
+  });
+
+  it('нет совпадений: tests не задан', async () => {
+    const o = await runCommand({ dir, cfg: cfg({ command: 'true', junit: 'junit-*.xml' }), secretValues: [] }, proxy, 'true', null);
+    expect(o.tests).toBeUndefined();
   });
 });
 
