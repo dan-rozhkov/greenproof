@@ -98,13 +98,14 @@ export type Report = z.infer<typeof ReportSchema>;
 
 /**
  * Схема приёма отчётов сервисом (API, воркер): строгая во всём, что влияет на вердикты и расчёты
- * (статусы попыток, вердикты, baseline, mode, числа), и снисходительная к перечням, которые более новый CLI
- * может расширить: `degraded` (флаги ограничений), `sensitivity.status` и `signals[].status`.
+ * (статусы попыток, вердикты, baseline, числа), и снисходительная к перечням, которые более новый CLI
+ * может расширить: `config.mode`, `degraded` (флаги ограничений), `partial_reason`, `sensitivity.status` и `signals[].status`.
  * Старый сервис не должен отвечать 400 на отчёт нового CLI из-за нового флага.
  */
 export const UploadReportSchema = ReportSchema.extend({
   config: z.object({ command: z.string(), mode: z.string(), base_url: z.string() }),
   degraded: z.array(z.string()),
+  partial_reason: z.string().optional(),
   sensitivity: z.object({ status: z.string(), reason: z.string().optional() }),
   signals: z.array(z.object({ name: z.string(), status: z.string() })),
 });

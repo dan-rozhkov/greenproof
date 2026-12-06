@@ -167,9 +167,6 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     }
     budget.add(base.outcome.durationMs); // baseline — браузерное время; install в минуты не входит
     if (base.degraded) degraded.add(base.degraded);
-    if (cfg.app.expect === undefined) {
-      if (isStandSuspect(base.outcome.log, base.tests)) degraded.add('stand-suspect');
-    }
     baseTests = base.tests
       .map((t): BaseTest => {
         const rt: BaseTest = { id: t.id, file: t.file, name: t.name, baseline: t.status, visited: [] };
@@ -205,6 +202,8 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
         }
       }
     }
+    // считаем после повторов: красный в baseline, но зелёный при повторе — не признак подозрительного стенда
+    if (cfg.app.expect === undefined && isStandSuspect(base.outcome.log, baseTests.map((t) => ({ status: t.baseline })))) degraded.add('stand-suspect');
     // с этого места stop мягкий: baseline и повторы позади
     if (stoppedEarly) throw new Error('aborted');
     opts.stop?.removeEventListener('abort', onStopEarly);

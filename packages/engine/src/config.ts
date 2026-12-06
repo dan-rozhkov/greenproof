@@ -7,6 +7,9 @@ import { secretEnvName } from './secrets.js';
 import { isLoopbackUrl } from './local.js';
 import { corruptionRuleSchema, uniqueCorruptionIds, type CorruptionRule } from './corruptions/schema.js';
 
+/** Конфигурация или окружение набора не годятся для прогона (CLI: код выхода 2). */
+export class ConfigError extends Error {}
+
 export interface StandExpect { path: string; status?: number; contains?: string }
 
 export interface GreenproofConfig {

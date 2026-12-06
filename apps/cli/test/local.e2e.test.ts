@@ -224,6 +224,18 @@ describe('greenproof check: сбои запуска', () => {
     expect(await exit, out).toBe(130);
   });
 
+  it('run (browser-режим) без playwright.config: код 2, без «Внутренней ошибки»', { timeout: 120_000 }, async () => {
+    const d = await mk('run-no-pw-config', 'app:\n  base_url: http://localhost:${FRONT_PORT}\nrun:\n  command: npx playwright test\n');
+    const child = spawn('node', [cli, 'run', d, '--yes', '--no-open', '--out', join(tmp, 'out-nopw')], { env: { ...process.env, FRONT_PORT: new URL(demo.front).port }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout.on('data', (b: Buffer) => { out += b.toString(); });
+    child.stderr.on('data', (b: Buffer) => { out += b.toString(); });
+    const code = await new Promise<number | null>((res) => child.on('exit', (c) => res(c)));
+    expect(code, out).toBe(2);
+    expect(out).toContain('playwright.config');
+    expect(out).not.toContain('Внутренняя ошибка');
+  });
+
   it('run.reset упал: код 2', { timeout: 120_000 }, async () => {
     const d = await mk('bad-reset', 'app:\n  base_url: http://localhost:${FRONT_PORT}\nrun:\n  command: echo hi\n  reset: exit 1\n');
     const r = await run(d);

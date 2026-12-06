@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import pc from 'picocolors';
-import { ProbeUsageError, loadConfig, parseStandTarget, resolveStandAuth, runProbe, safeBaseUrl, type GreenproofConfig, type ProbeResult } from '@greenproof/engine';
+import { ProbeUsageError, isLoopbackUrl, loadConfig, parseStandTarget, resolveStandAuth, runProbe, safeBaseUrl, type GreenproofConfig, type ProbeResult } from '@greenproof/engine';
 import { UserError, assertStandReachable, installStopHandlers } from './local.js';
 
 export interface CheckOptions {
@@ -20,8 +20,7 @@ export function noTrafficReasons(cfg: GreenproofConfig, r: ProbeResult): string[
     why.push(`режим proxy.mode: ${cfg.proxy.mode}, для Playwright нужен browser: браузер не знает про прокси`);
   }
   if (r.test !== undefined && r.test.status !== 'passed') why.push('тест не прошёл или не был выбран: смотрите вывод тестовой команды');
-  let loopback = false;
-  try { loopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(new URL(cfg.app.base_url).hostname); } catch { /* base_url проверен */ }
+  const loopback = isLoopbackUrl(cfg.app.base_url);
   if (!loopback && Array.isArray(cfg.app.origins) && cfg.app.origins.length === 0) {
     why.push('приложение не на loopback-адресе и не указано в app.origins');
   }

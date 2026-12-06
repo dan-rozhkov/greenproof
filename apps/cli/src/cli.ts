@@ -23,6 +23,7 @@ import {
   type GateResult,
   parseStandTarget,
   uniqueCorruptionIds,
+  ConfigError,
   killAllActive,
   runSensitivity,
   safeBaseUrl,
@@ -663,7 +664,7 @@ program.parseAsync().catch((e: unknown) => {
     console.error(e.message);
     process.exit(3);
   }
-  if (e instanceof UserError) {
+  if (e instanceof UserError || e instanceof ConfigError) {
     console.error(e.message);
     process.exit(2);
   }

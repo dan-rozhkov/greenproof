@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { Report } from '@greenproof/engine';
+import type { GreenproofConfig, ProbeResult, Report } from '@greenproof/engine';
+import { noTrafficReasons } from '../src/check.js';
 import { installStopHandlers, changedTestFiles, defaultBaseRef, localSummaryLines, shouldOpenReport, softStopAllowed, stopExitCode } from '../src/local.js';
 
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, stdio: 'pipe' }).toString();
@@ -157,5 +158,14 @@ describe('softStopAllowed и режим сигналов', () => {
     console.error = o;
     expect(h.hard.aborted).toBe(true);
     h.dispose();
+  });
+});
+
+describe('noTrafficReasons: loopback', () => {
+  const cfg = (base_url: string) => ({ run: { command: 'node t.js' }, proxy: { mode: 'both' }, app: { base_url, origins: [] } }) as unknown as GreenproofConfig;
+  const probe = { hosts: [], test: undefined } as unknown as ProbeResult;
+  it('0.0.0.0 — loopback: нет подсказки про «не на loopback»', () => {
+    expect(noTrafficReasons(cfg('http://0.0.0.0:3000'), probe).join('|')).not.toContain('не на loopback');
+    expect(noTrafficReasons(cfg('https://staging.example.com'), probe).join('|')).toContain('не на loopback');
   });
 });

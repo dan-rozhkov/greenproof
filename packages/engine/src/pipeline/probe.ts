@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import type { GreenproofConfig } from '../config.js';
+import { ConfigError, type GreenproofConfig } from '../config.js';
 import { deriveCatalog } from '../corruptions/derive.js';
 import { normalizeUrlPath } from '../corruptions/match.js';
 import { normalizePath, testId } from '../ids.js';
@@ -134,7 +134,7 @@ export async function runProbe(opts: ProbeOptions): Promise<ProbeResult> {
       o = await runCommand(ctx, proxy, command, null);
     } catch (e) {
       if (e instanceof ResetFailedError) throw new ProbeUsageError(`Команда run.reset упала или превысила reset_timeout_sec: ${e.message}`);
-      if (e instanceof Error && e.message.startsWith('режим proxy.mode')) throw new ProbeUsageError(e.message);
+      if (e instanceof ConfigError) throw new ProbeUsageError(e.message);
       throw e;
     }
     const log: RequestLogEntry[] = o.log.filter((e) => !e.proxyGenerated);

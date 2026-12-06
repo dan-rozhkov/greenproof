@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { GreenproofConfig } from '../src/config.js';
 import { runSensitivity } from '../src/pipeline/run.js';
-import { runCommand } from '../src/pipeline/single-run.js';
+import { junitFiles, runCommand } from '../src/pipeline/single-run.js';
 
 let dir: string;
 beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'gp-ctl-')); });
@@ -231,6 +231,16 @@ describe('run.retry_baseline_failures', () => {
     expect(t1.verdict).toBe('harmful');
     expect(t1.reason).toBe('fails-in-baseline');
   });
+  it('все упали в baseline, все прошли при повторе → нет stand-suspect', async () => {
+    const ALLFAIL = '<testsuites><testsuite name="s"><testcase classname="a.spec" name="t1"><failure message="boom"/></testcase><testcase classname="a.spec" name="t2"><failure message="boom"/></testcase></testsuite></testsuites>';
+    await writeFile(join(dir, 'gen.sh'), `curl -s --noproxy '*' "$BASE_URL/api/x" >/dev/null\nif [ -f flag ]; then cat > r.xml <<'X'\n${PASS}\nX\nelse touch flag; cat > r.xml <<'X'\n${ALLFAIL}\nX\nfi\n`);
+    const c = cfg({ command: 'sh gen.sh', single: 'sh gen.sh', junit: 'r.xml', retry_baseline_failures: true });
+    c.app.base_url = url;
+    c.corruptions = [{ id: 'api-500', match: { method: 'GET', path: '/api/x' }, action: { fail: 500 } }];
+    const r = await runSensitivity({ dir, config: c, workDir: join(dir, 'work') });
+    expect(r.tests.every((t) => t.reason === 'passed-on-retry' || t.baseline === 'passed')).toBe(true);
+    expect(r.degraded).not.toContain('stand-suspect');
+  });
   it('reset падает при повторе → остаётся harmful', async () => {
     // reset: проходит на 1-м вызове (baseline), падает на 2-м (повтор)
     const r = await run(true, false, { reset: 'c=$(cat cnt 2>/dev/null || echo 0); c=$((c+1)); echo $c > cnt; [ $c -ne 2 ]' });
@@ -347,6 +357,24 @@ describe('onEstimate после остановки', () => {
       expect(r.partial_reason).toBe('stopped_by_user');
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+});
+
+describe('junitFiles', () => {
+  it('шаблон совпадает с каталогом и обёрткой Playwright → только обычные файлы, обёртка цела', async () => {
+    const d = await mkdtemp(join(tmpdir(), 'gp-junit-'));
+    try {
+      await mkdir(join(d, '.greenproof'));
+      await writeFile(join(d, '.greenproof', 'playwright.config.ts'), 'export default {};');
+      await writeFile(join(d, '.greenproof', 'a.xml'), '<x/>');
+      await mkdir(join(d, '.greenproof', 'sub.xml'));
+      const files = await junitFiles(join(d, '.greenproof', '*'), d);
+      expect(files).toEqual([join(d, '.greenproof', 'a.xml')]);
+      expect(await junitFiles(join(d, '.greenproof', 'sub.xml'), d)).toEqual([]);
+      expect(await junitFiles(join(d, '.greenproof', 'playwright.config.ts'), d)).toEqual([]);
+    } finally {
+      await rm(d, { recursive: true, force: true });
     }
   });
 });

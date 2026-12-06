@@ -1,6 +1,6 @@
-import { readFile, readdir, rm } from 'node:fs/promises';
+import { readFile, readdir, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
-import type { GreenproofConfig } from '../config.js';
+import { ConfigError, type GreenproofConfig } from '../config.js';
 import type { RequestLogEntry, GreenproofProxy } from '../proxy/proxy.js';
 import type { CorruptionRule } from '../corruptions/schema.js';
 import { parseJunit } from '../junit.js';
@@ -38,16 +38,33 @@ export interface RunOutcome {
   tests?: TestCase[];
 }
 
-/** Файлы по шаблону run.junit: `*` только в имени файла (один каталог, без рекурсии). Без `*` — сам путь. */
-async function junitFiles(path: string): Promise<string[]> {
+/**
+ * Файлы по шаблону run.junit: `*` только в имени файла (один каталог, без рекурсии). Без `*` — сам путь.
+ * Только обычные файлы, и никогда обёртка `.greenproof/playwright.config.ts` (шаблон мог совпасть с ней).
+ */
+export async function junitFiles(path: string, dir: string): Promise<string[]> {
+  const wrapper = resolve(dir, WRAPPER_DIR, WRAPPER_FILE);
   const name = basename(path);
-  if (!name.includes('*')) return [path];
-  const re = new RegExp(`^${name.split('*').map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`);
-  try {
-    return (await readdir(dirname(path))).filter((f) => re.test(f)).sort().map((f) => join(dirname(path), f));
-  } catch {
-    return [];
+  let candidates: string[];
+  if (!name.includes('*')) candidates = [path];
+  else {
+    const re = new RegExp(`^${name.split('*').map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`);
+    try {
+      candidates = (await readdir(dirname(path))).filter((f) => re.test(f)).sort().map((f) => join(dirname(path), f));
+    } catch {
+      return [];
+    }
   }
+  const out: string[] = [];
+  for (const f of candidates) {
+    if (resolve(f) === wrapper) continue;
+    try {
+      if ((await stat(f)).isFile()) out.push(f);
+    } catch {
+      /* файла нет */
+    }
+  }
+  return out;
 }
 
 function isWrapperPath(p: string): boolean {
@@ -60,7 +77,7 @@ export async function browserCommand(ctx: RunCtx, command: string): Promise<stri
   // `--config .greenproof/playwright.config.ts` (его пишет greenproof init) — это сама обёртка, а не конфиг клиента
   const explicit = probe.userConfig && !isWrapperPath(probe.userConfig) ? probe.userConfig : undefined;
   const userConfig = explicit ?? findUserConfig(ctx.dir);
-  if (!userConfig) throw new Error('режим proxy.mode: browser: не найден playwright.config.* (укажите --config в run.command)');
+  if (!userConfig) throw new ConfigError('режим proxy.mode: browser: не найден playwright.config.* (укажите --config в run.command)');
   // один конфиг клиента на прогон: обёртка кэшируется в RunCtx
   ctx.wrapper ??= await writePlaywrightWrapper(ctx.dir, userConfig);
   return rewritePlaywrightCommand(command, ctx.wrapper).command;
@@ -74,7 +91,7 @@ export async function runCommand(
 ): Promise<RunOutcome> {
   if (ctx.signal?.aborted) throw new Error('aborted');
   const junit = ctx.cfg.run.junit ? resolve(ctx.dir, ctx.cfg.run.junit) : undefined;
-  if (junit) for (const f of await junitFiles(junit)) await rm(f, { force: true });
+  if (junit) for (const f of await junitFiles(junit, ctx.dir)) await rm(f, { force: true });
   // reset идёт как есть (без подмены команды), до основной команды; его время входит в durationMs и бюджет
   let resetMs = 0;
   if (ctx.cfg.run.reset) {
@@ -115,7 +132,7 @@ export async function runCommand(
   let tests: TestCase[] | undefined;
   if (junit) {
     try {
-      const files = await junitFiles(junit);
+      const files = await junitFiles(junit, ctx.dir);
       const all: TestCase[] = [];
       for (const f of files) all.push(...parseJunit(await readFile(f, 'utf8'), { root: ctx.dir }));
       tests = files.length > 0 ? all : undefined;
