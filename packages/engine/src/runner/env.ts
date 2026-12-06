@@ -29,3 +29,10 @@ export function buildEnv(
   // служебные ключи применяются последними: cfg.env и secrets не могут обойти прокси
   return { ...base, ...secrets, ...cfg.env, ...forced };
 }
+
+/** Значения, которые маскируются в выводе клиентских команд: GREENPROOF_SECRET_*, токен API и ключ LLM. */
+export function maskedSecrets(): string[] {
+  return Object.entries(process.env)
+    .filter(([k, v]) => v && (k.startsWith('GREENPROOF_SECRET_') || k === 'GREENPROOF_TOKEN' || k === 'GREENPROOF_LLM_API_KEY'))
+    .map(([, v]) => v!);
+}

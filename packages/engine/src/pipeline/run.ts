@@ -8,7 +8,7 @@ import { CATALOG_VERSION, type CorruptionRule } from '../corruptions/schema.js';
 import { matchTargets } from '../gate/targets.js';
 import { startProxy, type GreenproofProxy, type RequestLogEntry } from '../proxy/proxy.js';
 import { execCommand, killAllActive } from '../runner/exec.js';
-import { buildEnv } from '../runner/env.js';
+import { buildEnv, maskedSecrets } from '../runner/env.js';
 import { defaultSingleTemplate } from '../runner/single.js';
 import type { Attempt, Report } from '../report/model.js';
 import { maskReport, buildCorruptionRows, buildSummary, buildVerdicts, defaultSignals, sortAttempts, type BaseTest } from '../report/verdict.js';
@@ -64,9 +64,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
   const started = now();
   const cfg = opts.config;
   const budget = new Budget(cfg.budget.browser_minutes * 60_000);
-  const secretValues = Object.entries(process.env)
-    .filter(([k, v]) => k.startsWith('GREENPROOF_SECRET_') && v)
-    .map(([, v]) => v!);
+  const secretValues = maskedSecrets();
   const degraded = new Set<Report['degraded'][number]>();
   let baseTests: BaseTest[] = [];
   let rules: CorruptionRule[] = [];

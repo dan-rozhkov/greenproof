@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { GreenproofConfig } from '../src/config.js';
 import type { TestCase } from '../src/ids.js';
-import { buildEnv } from '../src/runner/env.js';
+import { buildEnv, maskedSecrets } from '../src/runner/env.js';
 import { execCommand, killAllActive } from '../src/runner/exec.js';
 import { defaultSingleTemplate, renderSingleCommand } from '../src/runner/single.js';
 
@@ -13,6 +13,32 @@ function alive(marker: string): boolean {
     return false;
   }
 }
+
+describe('execCommand: inheritEnv и секреты', () => {
+  it('inheritEnv не отдаёт GREENPROOF_* из process.env, остальное наследует', async () => {
+    vi.stubEnv('GREENPROOF_TOKEN', 'tok-123');
+    vi.stubEnv('GREENPROOF_LLM_API_KEY', 'llm-456');
+    vi.stubEnv('MY_DB_URL', 'db://x');
+    try {
+      const r = await execCommand('echo "[$GREENPROOF_TOKEN][$GREENPROOF_LLM_API_KEY][$MY_DB_URL]"', { cwd: process.cwd(), env: {}, timeoutMs: 5000, secrets: [], inheritEnv: true });
+      expect(r.output.trim()).toBe('[][][db://x]');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('значения GREENPROOF_TOKEN и ключа LLM маскируются в выводе', async () => {
+    vi.stubEnv('GREENPROOF_TOKEN', 'tok-123');
+    vi.stubEnv('GREENPROOF_LLM_API_KEY', 'llm-456');
+    try {
+      expect(maskedSecrets()).toEqual(expect.arrayContaining(['tok-123', 'llm-456']));
+      const r = await execCommand('echo tok-123 llm-456', { cwd: process.cwd(), env: {}, timeoutMs: 5000, secrets: maskedSecrets() });
+      expect(r.output.trim()).toBe('*** ***');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
 
 describe('execCommand', () => {
   it('убивает всё дерево по таймауту', async () => {

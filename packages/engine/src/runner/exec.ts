@@ -44,7 +44,8 @@ export function execCommand(
     // inheritEnv: локальный режим — клиентским командам нужно окружение разработчика (DATABASE_URL и т.п.);
     // opts.env применяется поверх, поэтому служебные ключи прокси остаются сильнее process.env
     if (opts.inheritEnv) {
-      for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
+      // наши служебные ключи (GREENPROOF_TOKEN, ключ LLM и др.) клиентским командам не отдаём
+      for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith('GREENPROOF_')) env[k] = v;
     } else {
       for (const k of BASE_ENV_KEYS) {
         const v = process.env[k];

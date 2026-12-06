@@ -5,7 +5,7 @@ import { normalizeUrlPath } from '../corruptions/match.js';
 import { normalizePath, testId } from '../ids.js';
 import { hostKey } from '../local.js';
 import { startProxy, type GreenproofProxy, type RequestLogEntry } from '../proxy/proxy.js';
-import { buildEnv } from '../runner/env.js';
+import { buildEnv, maskedSecrets } from '../runner/env.js';
 import { execCommand, killAllActive } from '../runner/exec.js';
 import { defaultSingleTemplate } from '../runner/single.js';
 import { singleCommandFor } from './series.js';
@@ -70,9 +70,7 @@ function listCommand(command: string): string {
  */
 export async function runProbe(opts: ProbeOptions): Promise<ProbeResult> {
   const cfg = opts.config;
-  const secretValues = Object.entries(process.env)
-    .filter(([k, v]) => k.startsWith('GREENPROOF_SECRET_') && v)
-    .map(([, v]) => v!);
+  const secretValues = maskedSecrets();
   if (opts.signal?.aborted) throw new Error('aborted');
   const onAbort = () => killAllActive();
   opts.signal?.addEventListener('abort', onAbort, { once: true });
