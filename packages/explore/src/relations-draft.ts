@@ -103,7 +103,8 @@ function limitProbes(probes: Probe[]): Probe[] {
     const r: string[] = [];
     for (const x of xs ?? []) {
       if (r.length >= left) break;
-      if (used.has(x)) continue;
+      // The laws file schema rejects empty strings, so one blank value would fail the whole save.
+      if (x.trim() === '' || used.has(x)) continue;
       used.add(x);
       r.push(x);
     }

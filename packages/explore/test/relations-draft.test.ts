@@ -117,6 +117,10 @@ describe('draftRelations', () => {
     const cut = await run([rel({ probes: [{ values: ['a', 'b', 'c', 'd', 'e', 'f', 'g'] }, { same: ['x', 'y'] }] })]);
     expect(cut.drafts[0]!.probes).toEqual([{ values: ['a', 'b', 'c', 'd', 'e', 'f', 'g'] }, { values: ['x'] }]);
   });
+  it('probes: empty and blank values are dropped, so the laws file stays valid', async () => {
+    const { drafts } = await run([rel({ probes: [{ same: ['1', ''] }, { values: ['', '  ', '0'] }, { values: [''] }] })]);
+    expect(drafts[0]!.probes).toEqual([{ values: ['1'] }, { values: ['0'] }]);
+  });
   it('payload: не больше 12 историй, каждое поле представлено; только не-GET ответы; laws без черновых и отклонённых фактов', async () => {
     const mk = (id: string, label: string): PlayedRec => {
       const r = rec(id, '1');
