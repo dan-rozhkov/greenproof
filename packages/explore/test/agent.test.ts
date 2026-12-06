@@ -33,6 +33,15 @@ const obs = (total: number, extra: Record<string, unknown> = {}): Observation =>
 const throwing = "export default { initial() { return {}; }, apply(s) { return s; }, check() { throw new Error('boom'); } };";
 
 describe('writeOracle', () => {
+  it('writeOracle asks for low reasoning', async () => {
+    const { spy, model: m } = client([{ source: throwing }, { source: honest }]);
+    await writeOracle(ctx, laws, [obs(0)], m, 'cart');
+    await writeOracle(ctx, laws, [obs(0)], m, 'cart', { purposePrefix: 'oracle2' });
+    const calls = spy.mock.calls.map((c) => [c[0].purpose, c[0].reasoningEffort]);
+    expect(calls.some(([p]) => /^oracle-/.test(p as string))).toBe(true);
+    expect(calls.some(([p]) => /^oracle2-/.test(p as string))).toBe(true);
+    for (const [, r] of calls) expect(r).toBe('low');
+  });
   it('оракул с исключением переписывается: 2 вызова, attempts 2, ошибка идёт в следующий запрос', async () => {
     const { spy, model: m } = client([{ source: throwing }, { source: honest }]);
     const r = await writeOracle(ctx, laws, [obs(0)], m, 'cart');

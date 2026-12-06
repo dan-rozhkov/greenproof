@@ -24,6 +24,17 @@ afterEach(async () => {
 });
 
 describe('createModelClient', () => {
+  it('request reasoningEffort is used only when the config sets none', async () => {
+    const run = async (cfg: Record<string, unknown>, reasoningEffort?: 'low' | 'medium' | 'high') => {
+      const spy = vi.fn<Transport>(() => ok({ answer: 'a' }));
+      const c = createModelClient({ model: { ...model, ...cfg }, budgetUsd: 5, secrets: [], transport: spy });
+      await c.generate({ purpose: 'p', system: 's', payload: {}, schema, ...(reasoningEffort ? { reasoningEffort } : {}) });
+      return spy.mock.calls[0]![0].reasoningEffort;
+    };
+    expect(await run({}, 'low')).toBe('low');
+    expect(await run({ reasoning_effort: 'high' }, 'low')).toBe('high');
+    expect(await run({})).toBeUndefined();
+  });
   it('маскирует payload перед транспортом и сериализует с отступом 2', async () => {
     const spy = vi.fn<Transport>(() => ok({ answer: 'a' }));
     const c = createModelClient({ model, budgetUsd: 5, secrets: ['hunter2'], transport: spy });

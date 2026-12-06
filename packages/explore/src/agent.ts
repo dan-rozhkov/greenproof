@@ -163,6 +163,8 @@ export async function writeOracle(
         },
         schema: oracleSchema,
         maxTokens: AGENT_MAX_TOKENS,
+        // Oracle calls otherwise spend the whole token limit on reasoning; an explicit config value still wins.
+        reasoningEffort: 'low',
       });
     } catch (e) {
       // обрезанный или негодный ответ — неудачная попытка, а не падение прогона; на последней ошибка выходит наружу
