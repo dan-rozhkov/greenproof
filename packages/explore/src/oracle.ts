@@ -47,7 +47,9 @@ export const hardTimeoutMs = (runs: number): number => Math.min(300_000, 15_000 
  * или убит по общему пределу. Повтор отдельного вызова после таймаута vm делает сам дочерний процесс (в бюджете прогона);
  * ошибку запуска и исключение кода оракула повторять не нужно.
  */
-export const isRetryableFailure = (message: string): boolean => /завершился без ответа|превысил общий лимит/.test(message);
+/** Предел JSON нарушений одного прогона (символов): с запасом под maxBuffer порции из 20 прогонов. */
+export const RUN_OUTPUT_MAX_CHARS = 2 * 1024 * 1024;
+export const isRetryableFailure = (message: string): boolean => /завершился без ответа|превысил общий лимит|ENOBUFS/.test(message);
 
 const factSchema = z.union([
   z.object({ kind: z.literal('net'), method: z.string(), path: z.string(), json: z.string(), expected: z.unknown(), actual: z.unknown() }),
@@ -137,7 +139,7 @@ const CHILD_SOURCE = String.raw`(() => {
 const vm = require('node:vm');
 const fs = require('node:fs');
 const types = require('node:util').types;
-const T = ${CALL_TIMEOUT_MS}, RUN_MS = ${RUN_BUDGET_MS};
+const T = ${CALL_TIMEOUT_MS}, RUN_MS = ${RUN_BUDGET_MS}, RUN_OUT_MAX = ${RUN_OUTPUT_MAX_CHARS};
 const BOOT = ${JSON.stringify(BOOT)}, WRAP_HEAD = ${JSON.stringify(WRAP_HEAD)}, WRAP_TAIL = ${JSON.stringify(WRAP_TAIL)};
 const HJP = JSON.parse, HJS = JSON.stringify, defProp = Reflect.defineProperty, gopd = Object.getOwnPropertyDescriptor;
 const emit = (o) => {
@@ -240,6 +242,8 @@ input.runs.forEach((r, i) => {
       res = { error: msg(e) }; break;
     }
   }
+  // ответ одного прогона ограничен: огромный вывод не должен переполнить буфер родителя и стереть соседние прогоны
+  if (res.violations !== undefined && HJS(res.violations).length > RUN_OUT_MAX) res = { error: 'слишком большой ответ оракула' };
   emit({ i, ...res });
 });
 process.exit(0);

@@ -192,6 +192,16 @@ describe('оракул', () => {
       expect(res).toHaveLength(3);
     }, 30_000);
 
+    it('огромный ответ одного прогона: ошибка только у него, соседи по пакету целы', async () => {
+      const o = await compileOracle(`export default { initial() { return {}; }, apply(s: unknown) { return s; },
+        check(s: unknown, obs: { path: string }) { return obs.path === '/big'
+          ? [{ law: 'L1', expected: 'x', actual: 'y'.repeat(3145728), facts: [], evidence: [] }] : []; } };`);
+      const big = { steps: okRun.steps, observations: [{ ...cartObs([], 0), path: '/big' }] };
+      const res = checkStories(o, [okRun, big, okRun, okRun]);
+      expect(res[1]).toMatchObject({ error: expect.stringMatching(/слишком большой ответ/) });
+      expect([res[0], res[2], res[3]]).toEqual([{ violations: [] }, { violations: [] }, { violations: [] }]);
+    }, 60_000);
+
     it('__call, возвращающий объект с зацикленным toString: ошибка прогона', async () => {
       const a = await attack(withTop("globalThis.__call = function () { return { toString() { for (;;); } }; };"));
       expect(a.ms).toBeLessThan(15_000);

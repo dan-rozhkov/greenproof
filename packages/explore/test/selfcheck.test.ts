@@ -272,7 +272,7 @@ describe('самопроверка оракула', () => {
       ]);
     });
 
-    it('прямая тавтология (ожидание поплыло вслед за порчей): локальные попытки не запускаются', async () => {
+    it('прямая тавтология (ожидание поплыло вслед за порчей): слепой и на локальных порчах', async () => {
       // нарушение на каждом шаге, ожидание считается из ответа, факт постоянен
       const o = await compileOracle(`export default { initial() { return {}; }, apply(s) { return s; },
         check(s, obs) { return [{ law: 'L4', expected: 'count ' + obs.net[0].json.count, actual: 'const', facts: [], evidence: [] }]; } };`);
@@ -281,7 +281,7 @@ describe('самопроверка оракула', () => {
         const one: Law = { ...lawCount(), observes: [{ net: 'GET /api/cart', json: '$.count' }] }; // один источник
         const rows = selfCheck(o, [one], { steps: story.steps, observations: countObs });
         expect(rows[0]).toMatchObject({ sighted: false, reason: 'no-consistent-detected' });
-        expect(spy.mock.calls).toHaveLength(1); // только запись и полная порча
+        expect(spy.mock.calls).toHaveLength(2); // пропуска больше нет: локальные порчи пробуются и тоже не замечены
       } finally {
         spy.mockRestore();
       }
@@ -317,13 +317,13 @@ describe('самопроверка оракула', () => {
         expect(selfCheck(o, [two()], st)).toEqual([{ lawId: 'L4', sighted: true }]);
       });
 
-      it('один источник: пропуск по «поплывшему» ожиданию сохраняется, локальные порчи не запускаются', async () => {
+      it('один источник с историей в модели: ожидание из соседнего шага, локальная порча делает закон зрячим', async () => {
         const o = await compileOracle(historySrc.replace('/"Позиций": "(-?\\d+)"/.exec(obs.aria)[1]', 'obs.net[0].json.count'));
         const one: Law = { ...two(), observes: [{ net: 'GET /api/cart', json: '$.count' }] };
         const spy = vi.spyOn(oracleMod, 'checkStories');
         try {
-          expect(selfCheck(o, [one], st)).toEqual([{ lawId: 'L4', sighted: false, reason: 'no-consistent-detected' }]);
-          expect(spy.mock.calls).toHaveLength(1);
+          expect(selfCheck(o, [one], st)).toEqual([{ lawId: 'L4', sighted: true }]);
+          expect(spy.mock.calls).toHaveLength(2); // запись и полная порча, затем локальные
         } finally {
           spy.mockRestore();
         }
