@@ -1,5 +1,97 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { stopExitCode } from '../src/local.js';
+import type { Report } from '@greenproof/engine';
+import { changedTestFiles, defaultBaseRef, localSummaryLines, shouldOpenReport, stopExitCode } from '../src/local.js';
+
+const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, stdio: 'pipe' }).toString();
+function repo(branch: string | null): string {
+  const d = mkdtempSync(join(tmpdir(), 'gp-git-'));
+  if (branch === null) return d;
+  sh(d, 'init', '-q', '-b', branch);
+  writeFileSync(join(d, 'a.spec.ts'), 'a');
+  writeFileSync(join(d, 'b.spec.ts'), 'b');
+  sh(d, 'add', '.');
+  sh(d, 'commit', '-q', '-m', 'init');
+  return d;
+}
+
+describe('defaultBaseRef', () => {
+  it('main', async () => { expect(await defaultBaseRef(repo('main'))).toBe('main'); });
+  it('только master', async () => { expect(await defaultBaseRef(repo('master'))).toBe('master'); });
+  it('origin/HEAD приоритетнее', async () => {
+    const d = repo('main');
+    sh(d, 'update-ref', 'refs/remotes/origin/trunk', 'HEAD');
+    sh(d, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk');
+    expect(await defaultBaseRef(d)).toBe('origin/HEAD');
+  });
+  it('без веток и не git → ошибка', async () => {
+    const msg = '--changed: не найдена основная ветка (origin/HEAD, main, master). Укажите --base-ref';
+    await expect(defaultBaseRef(repo('dev'))).rejects.toThrow(msg);
+    await expect(defaultBaseRef(repo(null))).rejects.toThrow(msg);
+    const empty = mkdtempSync(join(tmpdir(), 'gp-git-'));
+    sh(empty, 'init', '-q', '-b', 'main');
+    await expect(defaultBaseRef(empty)).rejects.toThrow(msg);
+  });
+});
+
+describe('changedTestFiles', () => {
+  it('закоммиченный в ветке, изменённый и новый неотслеживаемый', async () => {
+    const d = repo('main');
+    sh(d, 'checkout', '-q', '-b', 'feat');
+    mkdirSync(join(d, 'sub'));
+    writeFileSync(join(d, 'sub/c.spec.ts'), 'c');
+    sh(d, 'add', '.');
+    sh(d, 'commit', '-q', '-m', 'c');
+    writeFileSync(join(d, 'a.spec.ts'), 'a2');
+    writeFileSync(join(d, 'new.spec.ts'), 'n');
+    expect((await changedTestFiles(d, 'main')).sort()).toEqual(['a.spec.ts', 'new.spec.ts', 'sub/c.spec.ts']);
+  });
+  it('ничего не менялось → пусто', async () => {
+    expect(await changedTestFiles(repo('main'), 'main')).toEqual([]);
+  });
+});
+
+describe('shouldOpenReport', () => {
+  it('только TTY без --no-open, --json и CI', () => {
+    expect(shouldOpenReport({ isTTY: true, noOpen: false, json: false, ci: undefined })).toBe(true);
+    expect(shouldOpenReport({ isTTY: false, noOpen: false, json: false, ci: undefined })).toBe(false);
+    expect(shouldOpenReport({ isTTY: true, noOpen: true, json: false, ci: undefined })).toBe(false);
+    expect(shouldOpenReport({ isTTY: true, noOpen: false, json: true, ci: undefined })).toBe(false);
+    expect(shouldOpenReport({ isTTY: true, noOpen: false, json: false, ci: 'true' })).toBe(false);
+  });
+});
+
+const T = (verdict: string, reason?: string) => ({ verdict, baseline: 'passed', ...(reason ? { reason } : {}) });
+const rep = (o: Record<string, unknown>) => ({ local: true, config: { base_url: 'http://localhost:3000' }, degraded: [], tests: [], attempts: [], ...o }) as unknown as Report;
+
+describe('localSummaryLines', () => {
+  it('не локальный отчёт → пусто', () => {
+    expect(localSummaryLines(rep({ local: undefined }))).toEqual([]);
+  });
+  it('шапка, повтор в baseline, дальше — explore', () => {
+    const lines = localSummaryLines(rep({ app_origins_seen: ['localhost:3000', 'localhost:4000'], tests: [T('strong', 'passed-on-retry'), T('strong', 'passed-on-retry'), T('strong')] }));
+    expect(lines).toEqual([
+      'Локальный прогон, dev-сервер http://localhost:3000; адреса приложения: localhost:3000, localhost:4000',
+      '2 тестов упали в baseline и прошли при повторе — вероятно, холодный dev-сервер',
+      'Дальше: greenproof explore',
+    ]);
+  });
+  it('сторонний loopback и catches_nothing', () => {
+    const req = (hostKey: string, thirdParty: boolean) => ({ method: 'GET', host: hostKey, hostKey, path: '/', status: 200, thirdParty });
+    const lines = localSummaryLines(rep({ degraded: ['loopback-third-party'], attempts: [{ evidence: { requests: [req('localhost:9999', true), req('localhost:3000', false)] } }], tests: [T('catches_nothing'), T('catches_nothing'), T('strong')] }));
+    expect(lines).toContain('тесты ходят на localhost:9999, но они не в app.origins — поломки туда не идут');
+    expect(lines.at(-1)).toBe('Дальше: откройте отчёт: 2 тестов ничего не ловят');
+  });
+  it('больше половины зелёных мимо прокси → первая строка', () => {
+    const lines = localSummaryLines(rep({ tests: [T('unavailable', 'no-traffic-through-proxy'), T('unavailable', 'no-traffic-through-proxy'), T('strong')] }));
+    expect(lines[0]).toBe('Большая часть трафика прошла мимо прокси — запустите greenproof check');
+    expect(lines[1]).toMatch(/^Локальный прогон/);
+  });
+});
+
 
 describe('stopExitCode', () => {
   it('сигнала не было → обычный выход', () => {

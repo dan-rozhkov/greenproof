@@ -1,5 +1,97 @@
+import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
-import { killAllActive } from '@greenproof/engine';
+import { killAllActive, type Report } from '@greenproof/engine';
+
+/** Ошибка конфигурации или использования: код выхода 2. */
+export class UserError extends Error {}
+
+/** git без shell; ошибка — код возврата и stderr. */
+export function git(args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((res) => {
+    execFile('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1) : 0;
+      res({ code, stdout, stderr });
+    });
+  });
+}
+
+/** Файлы PR и доступ к текстам базового коммита (`git show <ref>:<path>`). */
+export async function gitBase(dir: string, ref: string): Promise<{ changed: string[]; show(path: string, rel?: boolean): Promise<string | null> }> {
+  if (ref.startsWith('-')) throw new UserError(`--base-ref: недопустимое значение "${ref}"`);
+  const v = await git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], dir);
+  if (v.code !== 0) throw new UserError(`--base-ref: не найден коммит "${ref}". В CI нужен полный клон (fetch-depth: 0).`);
+  const d = await git(['diff', '--name-only', '-z', '--diff-filter=d', `${ref}...HEAD`], dir);
+  if (d.code !== 0) throw new UserError(`git diff ${ref}...HEAD не удался: ${d.stderr.trim().slice(0, 300)}. В CI нужен полный клон (fetch-depth: 0).`);
+  return {
+    changed: d.stdout.split('\0').filter((x) => x !== ''),
+    async show(path, rel = false) {
+      const r = await git(['show', `${ref}:${rel ? './' : ''}${path}`], dir);
+      return r.code === 0 ? r.stdout : null;
+    },
+  };
+}
+
+const NO_BASE = '--changed: не найдена основная ветка (origin/HEAD, main, master). Укажите --base-ref';
+
+/** Основная ветка для --changed: origin/HEAD, затем main, затем master (первая, где есть коммит). */
+export async function defaultBaseRef(dir: string): Promise<string> {
+  for (const ref of ['origin/HEAD', 'main', 'master']) {
+    if ((await git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], dir)).code === 0) return ref;
+  }
+  throw new UserError(NO_BASE);
+}
+
+/** Файлы, изменённые относительно базы: закоммиченные в ветке, незакоммиченные и новые неотслеживаемые. */
+export async function changedTestFiles(dir: string, base: string): Promise<string[]> {
+  const runs = await Promise.all([
+    git(['diff', '--name-only', '-z', '--diff-filter=d', `${base}...HEAD`], dir),
+    git(['diff', '--name-only', '-z', '--diff-filter=d', 'HEAD'], dir),
+    git(['ls-files', '-z', '--others', '--exclude-standard'], dir),
+  ]);
+  const bad = runs.find((r) => r.code !== 0);
+  if (bad) throw new UserError(`--changed: git не отработал: ${bad.stderr.trim().slice(0, 300)}`);
+  return [...new Set(runs.flatMap((r) => r.stdout.split('\0')).filter((x) => x !== ''))];
+}
+
+/** Открывать ли отчёт: только человеку в терминале, не в CI и не при --json. */
+export function shouldOpenReport(o: { isTTY: boolean; noOpen: boolean; json: boolean; ci: string | undefined }): boolean {
+  return o.isTTY && !o.noOpen && !o.json && !o.ci;
+}
+
+/** Открывает файл в браузере по умолчанию; сбой открытия не ломает прогон. */
+export function openReport(path: string): void {
+  const [cmd, args] =
+    process.platform === 'darwin' ? ['open', [path]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', '""', path]] : ['xdg-open', [path]];
+  try {
+    const child = spawn(cmd!, args as string[], { stdio: 'ignore', detached: true });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // нет xdg-open и т. п.: отчёт лежит на диске, путь уже напечатан
+  }
+}
+
+/** Строки локальной сводки: шапка, подсказки по типичным проблемам локального прогона и следующий шаг. */
+export function localSummaryLines(r: Report): string[] {
+  if (!r.local) return [];
+  const lines: string[] = [];
+  const green = r.tests.filter((t) => t.baseline === 'passed');
+  if (green.length > 0 && green.filter((t) => t.reason === 'no-traffic-through-proxy').length / green.length > 0.5) {
+    lines.push('Большая часть трафика прошла мимо прокси — запустите greenproof check');
+  }
+  const seen = r.app_origins_seen?.length ? r.app_origins_seen.join(', ') : 'не определены';
+  lines.push(`Локальный прогон, dev-сервер ${r.config.base_url}; адреса приложения: ${seen}`);
+  const retried = r.tests.filter((t) => t.reason === 'passed-on-retry').length;
+  if (retried > 0) lines.push(`${retried} тестов упали в baseline и прошли при повторе — вероятно, холодный dev-сервер`);
+  if (r.degraded.includes('loopback-third-party')) {
+    const hosts = new Set<string>();
+    for (const a of r.attempts) for (const q of a.evidence.requests) if (q.thirdParty) hosts.add(q.hostKey ?? q.host);
+    lines.push(`тесты ходят на ${[...hosts].sort().join(', ') || 'другие локальные адреса'}, но они не в app.origins — поломки туда не идут`);
+  }
+  const nothing = r.tests.filter((t) => t.verdict === 'catches_nothing').length;
+  lines.push(nothing > 0 ? `Дальше: откройте отчёт: ${nothing} тестов ничего не ловят` : 'Дальше: greenproof explore');
+  return lines;
+}
 
 export interface StopHandlers {
   /** Первый SIGINT/SIGTERM: остановиться после текущей проверки. */

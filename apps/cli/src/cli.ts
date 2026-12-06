@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { execFile } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createInterface } from 'node:readline/promises';
@@ -31,7 +30,7 @@ import {
   type Report,
   type StandCheck,
 } from '@greenproof/engine';
-import { confirmEstimate, installStopHandlers, stopExitCode } from './local.js';
+import { UserError, changedTestFiles, confirmEstimate, defaultBaseRef, gitBase, installStopHandlers, localSummaryLines, openReport, shouldOpenReport, stopExitCode } from './local.js';
 import {
   LoginError,
   ModelAuthError,
@@ -56,7 +55,6 @@ import {
 } from '@greenproof/explore';
 
 /** Ошибка конфигурации или стенда: код выхода 2. */
-class UserError extends Error {}
 
 /** Не удалось загрузить отчёт в API: код выхода 3, локальный отчёт остаётся. */
 class UploadError extends Error {}
@@ -131,32 +129,6 @@ async function uploadReport(env: UploadEnv, report: Report, signal: AbortSignal,
   return data.url;
 }
 
-
-/** git без shell; ошибка — код возврата и stderr. */
-function git(args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise((res) => {
-    execFile('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
-      const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1) : 0;
-      res({ code, stdout, stderr });
-    });
-  });
-}
-
-/** Файлы PR и доступ к текстам базового коммита (`git show <ref>:<path>`). */
-async function gitBase(dir: string, ref: string): Promise<{ changed: string[]; show(path: string, rel?: boolean): Promise<string | null> }> {
-  if (ref.startsWith('-')) throw new UserError(`--base-ref: недопустимое значение "${ref}"`);
-  const v = await git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], dir);
-  if (v.code !== 0) throw new UserError(`--base-ref: не найден коммит "${ref}". В CI нужен полный клон (fetch-depth: 0).`);
-  const d = await git(['diff', '--name-only', '-z', '--diff-filter=d', `${ref}...HEAD`], dir);
-  if (d.code !== 0) throw new UserError(`git diff ${ref}...HEAD не удался: ${d.stderr.trim().slice(0, 300)}. В CI нужен полный клон (fetch-depth: 0).`);
-  return {
-    changed: d.stdout.split('\0').filter((x) => x !== ''),
-    async show(path, rel = false) {
-      const r = await git(['show', `${ref}:${rel ? './' : ''}${path}`], dir);
-      return r.code === 0 ? r.stdout : null;
-    },
-  };
-}
 
 /**
  * Политика гейта в CLI: из базового коммита; конфиг базы без блока gate — умолчания (PR не ослабляет и не включает гейт сам).
@@ -239,7 +211,12 @@ function summary(r: Report, htmlPath: string): string {
   }
   if (r.degraded.includes('stand-suspect')) lines.push(pc.yellow(`Похоже, на ${r.config.base_url} отвечает не то приложение: базовый прогон не дошёл до стенда или упал целиком. Задайте app.expect в greenproof.yml.`));
   if (r.partial) lines.push(pc.yellow('Проверено частично: бюджет закончился раньше, чем проверены все пары.'));
+  // локальный прогон: шапка и предупреждения сверху, «Дальше» — последней строкой
+  const local = localSummaryLines(r);
+  const headerAt = local.findIndex((l) => l.startsWith('Локальный прогон'));
+  lines.splice(1, 0, ...local.slice(0, headerAt + 1));
   lines.push(`Отчёт: ${htmlPath}`);
+  lines.push(...local.slice(headerAt + 1));
   return lines.join('\n');
 }
 
@@ -261,20 +238,28 @@ program
   .option('--json', 'печатать JSON отчёта вместо сводки')
   .option('--gate', 'гейт: оценить только новые тесты PR, код выхода 5 при failure (нужен --target-files или --base-ref)')
   .option('--target-files <files...>', 'гонять поломки только для тестов из этих файлов (после списка не ставьте каталог набора)')
+  .option('--changed', 'только тесты, изменённые относительно основной ветки (origin/HEAD, main, master; иначе --base-ref)')
+  .option('--no-open', 'не открывать отчёт в браузере')
   .option('--base-ref <ref>', 'базовый коммит PR (origin/main): файлы PR — git diff <ref>...HEAD, тексты базы — git show')
-  .action(async (dirArg: string, o: { out: string; baseUrl?: string; mode?: string; catalog?: string; insecureTls?: boolean; keepWork?: boolean; yes?: boolean; upload?: boolean; json?: boolean; gate?: boolean; targetFiles?: string[]; baseRef?: string }) => {
+  .action(async (dirArg: string, o: { out: string; baseUrl?: string; mode?: string; catalog?: string; insecureTls?: boolean; keepWork?: boolean; yes?: boolean; upload?: boolean; json?: boolean; gate?: boolean; targetFiles?: string[]; baseRef?: string; changed?: boolean; open?: boolean }) => {
     const egressProxy = egressProxyEnv();
     const upload = o.upload ? uploadEnv() : undefined;
     const dir = resolve(dirArg);
     if (o.mode !== undefined && !(MODES as readonly string[]).includes(o.mode)) {
       throw new UserError(`--mode: ожидается ${MODES.join('|')}, получено "${o.mode}"`);
     }
-    if (o.gate && o.targetFiles === undefined && o.baseRef === undefined) {
+    if (o.changed && o.targetFiles !== undefined) throw new UserError('--changed несовместим с --target-files');
+    if (o.gate && o.targetFiles === undefined && o.baseRef === undefined && !o.changed) {
       throw new UserError('--gate требует --target-files <файлы> или --base-ref <ref>');
     }
     // файлы PR и база для гейта; --target-files без --base-ref: базы нет, все тесты целевых файлов считаются новыми
-    const base = o.baseRef !== undefined ? await gitBase(dir, o.baseRef) : undefined;
-    const targetFiles = o.targetFiles ?? base?.changed;
+    const baseRef = o.baseRef ?? (o.changed ? await defaultBaseRef(dir) : undefined);
+    const base = baseRef !== undefined && (o.baseRef !== undefined || o.gate) ? await gitBase(dir, baseRef) : undefined;
+    const targetFiles = o.changed ? await changedTestFiles(dir, baseRef!) : (o.targetFiles ?? base?.changed);
+    if (o.changed && targetFiles!.length === 0) {
+      (o.json ? console.error : console.log)('Изменённых тестов нет');
+      return;
+    }
     if (targetFiles !== undefined && !needsRun(targetFiles) && o.gate) {
       // до зонда стенда: нечего проверять
       (o.json ? console.error : console.log)('PR не меняет тесты');
@@ -324,6 +309,7 @@ program
       finished = report;
       const out = await writeReport(resolve(o.out), report);
       console.log(o.json ? JSON.stringify(report, null, 2) : summary(report, out.html));
+      if (shouldOpenReport({ isTTY: process.stdout.isTTY === true, noOpen: o.open === false, json: o.json === true, ci: process.env.CI })) openReport(out.html);
       if (report.sensitivity.reason === 'reset-failed') { console.error('Команда run.reset упала или превысила reset_timeout_sec (отчёт записан)'); process.exitCode = 2; }
       if (o.gate && policy && stopExitCode(handlers.signalled(), report, handlers.hard.aborted) === undefined) {
         const changed = targetFiles ?? [];

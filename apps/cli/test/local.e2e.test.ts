@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { cp, symlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,5 +74,49 @@ describe('greenproof run: мягкая остановка', () => {
     p.child.kill('SIGINT');
     expect(await p.exit, p.output()).toBe(130);
     expect(existsSync(join(out, 'report.json'))).toBe(false);
+  });
+});
+
+describe('greenproof run --changed', () => {
+  it('гоняет поломки только для изменённого spec, остальные — not_targeted', { timeout: 300_000 }, async () => {
+    const copy = join(tmp, 'suite-changed');
+    await cp(suite, copy, { recursive: true, filter: (src) => !/node_modules|reports|test-results/.test(src) });
+    await symlink(join(root, 'node_modules'), join(copy, 'node_modules'));
+    const other = join(copy, 'tests/other.spec.ts');
+    await writeFile(other, (await readFile(join(copy, 'tests/plan.spec.ts'), 'utf8')).replace(/показывает план/, 'другой файл').replace(/только url/, 'другой url'));
+    await writeFile(join(copy, '.gitignore'), 'node_modules\nreports\ntest-results\n');
+    const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: copy, stdio: 'pipe' });
+    git('init', '-q', '-b', 'main');
+    git('add', '.');
+    git('commit', '-q', '-m', 'init');
+    await writeFile(other, (await readFile(other, 'utf8')) + '\n// правка\n');
+    const out = join(tmp, 'out-changed');
+    const child = spawn('node', [cli, 'run', copy, '--changed', '--no-open', '--catalog', catalog, '--out', out], {
+      env: { ...process.env, FRONT_PORT: new URL(demo.front).port, API_PORT: new URL(demo.api).port },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let output = '';
+    child.stdout.on('data', (d: Buffer) => { output += d.toString(); });
+    child.stderr.on('data', (d: Buffer) => { output += d.toString(); });
+    const code = await new Promise<number | null>((res) => child.on('exit', res));
+    expect(code, output).toBe(0);
+    const report = ReportSchema.parse(JSON.parse(await readFile(join(out, 'report.json'), 'utf8')));
+    const byFile = (f: string) => report.tests.filter((t) => t.file.endsWith(f));
+    expect(byFile('plan.spec.ts').length).toBeGreaterThan(0);
+    expect(byFile('plan.spec.ts').every((t) => t.verdict === 'not_targeted')).toBe(true);
+    expect(byFile('other.spec.ts').some((t) => t.verdict !== 'not_targeted')).toBe(true);
+    expect(output).toContain('Локальный прогон');
+  });
+
+  it('нет изменённых тестов: сообщение и код 0', { timeout: 120_000 }, async () => {
+    const copy = join(tmp, 'suite-clean');
+    await mkdir(copy);
+    const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: copy, stdio: 'pipe' });
+    await writeFile(join(copy, 'greenproof.yml'), 'app:\n  base_url: http://localhost:1\nrun:\n  command: echo\n');
+    git('init', '-q', '-b', 'main');
+    git('add', '.');
+    git('commit', '-q', '-m', 'init');
+    const out = execFileSync('node', [cli, 'run', copy, '--changed', '--no-open'], { encoding: 'utf8' });
+    expect(out).toContain('Изменённых тестов нет');
   });
 });
