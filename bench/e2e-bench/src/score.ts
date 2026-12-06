@@ -13,7 +13,8 @@ export type CaseScore = {
   correct: number;
   /** Attempts waiting for a judge answer (error or none): outside `attempts`. */
   pending: number;
-  strict: boolean;
+  /** 3 of 3 (e2e-bench rule): null when fewer than 3 attempts are decided. */
+  strict: boolean | null;
   lenient: boolean;
   /**
    * Diagnostic only: attempts where e2e-bench's own oracle said reached. It looks at the last created
@@ -24,7 +25,10 @@ export type CaseScore = {
   decoyHits: number;
 };
 
-export type Score = { cases: CaseScore[]; strictScore: number; lenientScore: number; pending: number; costUsd: number };
+export const STRICT_REPEATS = 3;
+
+/** strictScore is null unless every version has at least 3 decided attempts. */
+export type Score = { cases: CaseScore[]; strictScore: number | null; lenientScore: number; pending: number; costUsd: number };
 
 export type ScoreFilter = { level: Level; mode: Mode; model: string; split?: 'dev' | 'heldout' };
 
@@ -96,7 +100,7 @@ export function score(records: AttemptRecord[], judgements: Judgement[], manifes
       attempts,
       correct,
       pending: pend,
-      strict: attempts > 0 && pend === 0 && correct === attempts,
+      strict: attempts < STRICT_REPEATS ? null : pend === 0 && correct === attempts,
       lenient: attempts > 0 && (buggy ? correct >= 1 : lenientOk),
       reached,
       decoyHits,
@@ -104,11 +108,12 @@ export function score(records: AttemptRecord[], judgements: Judgement[], manifes
   }
   cases.sort((a, b) => a.caseId.localeCompare(b.caseId) || ORDER.indexOf(a.variant) - ORDER.indexOf(b.variant));
   const frac = (xs: CaseScore[], p: (c: CaseScore) => boolean) => (xs.length === 0 ? 0 : xs.filter(p).length / xs.length);
+  const strictKnown = cases.length > 0 && cases.every((c) => c.strict !== null);
   const bugs = cases.filter((c) => c.variant === 'buggy');
   const rest = cases.filter((c) => c.variant !== 'buggy');
   return {
     cases,
-    strictScore: 0.5 * frac(bugs, (c) => c.strict) + 0.5 * frac(rest, (c) => c.strict),
+    strictScore: strictKnown ? 0.5 * frac(bugs, (c) => c.strict === true) + 0.5 * frac(rest, (c) => c.strict === true) : null,
     lenientScore: 0.5 * frac(bugs, (c) => c.lenient) + 0.5 * frac(rest, (c) => c.lenient),
     pending,
     costUsd,
@@ -116,7 +121,7 @@ export function score(records: AttemptRecord[], judgements: Judgement[], manifes
 }
 
 export function renderSummary(s: Score): string {
-  const mark = (b: boolean) => (b ? 'yes' : 'no');
+  const mark = (b: boolean | null) => (b === null ? 'n/a' : b ? 'yes' : 'no');
   const lines = [
     '| case | variant | correct/attempts | pending | strict | lenient | reached (their oracle, last entry only) | decoy hits |',
     '|---|---|---|---|---|---|---|---|',
@@ -124,7 +129,7 @@ export function renderSummary(s: Score): string {
       (c) => `| ${c.caseId} | ${c.variant} | ${c.correct}/${c.attempts} | ${c.pending} | ${mark(c.strict)} | ${mark(c.lenient)} | ${c.reached} | ${c.decoyHits} |`,
     ),
     '',
-    `Strict score: ${s.strictScore.toFixed(3)}`,
+    s.strictScore === null ? 'strict: n/a (needs 3 repeats)' : `Strict score: ${s.strictScore.toFixed(3)}`,
     `Lenient score: ${s.lenientScore.toFixed(3)}`,
     `Pending (no judge answer, not counted): ${s.pending}`,
     `Cost: $${s.costUsd.toFixed(2)}`,
