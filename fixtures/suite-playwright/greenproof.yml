@@ -10,6 +10,9 @@ explore:
   areas:
     dashboard:
       entry: /dashboard
+    cart:
+      entry: /cart
+  reset: node ../demo-app/scripts/reset.mjs
   login:
     storage_state_command: node scripts/login-state.mjs
     storage_state: playwright/.auth/user.json

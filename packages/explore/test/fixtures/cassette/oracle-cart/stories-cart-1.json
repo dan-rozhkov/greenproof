@@ -1,0 +1,107 @@
+{
+  "promptHash": "handwritten",
+  "value": {
+    "stories": [
+      {
+        "laws": [
+          "L2",
+          "L3"
+        ],
+        "steps": [
+          {
+            "kind": "goto",
+            "path": "/cart"
+          },
+          {
+            "kind": "click",
+            "role": "button",
+            "name": "Добавить яблоко"
+          },
+          {
+            "kind": "click",
+            "role": "button",
+            "name": "Добавить яблоко"
+          }
+        ]
+      },
+      {
+        "laws": [
+          "L1"
+        ],
+        "steps": [
+          {
+            "kind": "goto",
+            "path": "/cart"
+          },
+          {
+            "kind": "click",
+            "role": "button",
+            "name": "Добавить яблоко"
+          },
+          {
+            "kind": "click",
+            "role": "button",
+            "name": "Добавить грушу"
+          },
+          {
+            "kind": "click",
+            "role": "button",
+            "name": "Удалить Яблоко"
+          }
+        ]
+      },
+      {
+        "laws": [
+          "L3"
+        ],
+        "steps": [
+          {
+            "kind": "goto",
+            "path": "/cart"
+          },
+          {
+            "kind": "click",
+            "role": "button",
+            "name": "Добавить яблоко"
+          },
+          {
+            "kind": "goto",
+            "path": "/dashboard"
+          },
+          {
+            "kind": "back"
+          }
+        ]
+      },
+      {
+        "laws": [
+          "L1",
+          "L2",
+          "L3"
+        ],
+        "steps": [
+          {
+            "kind": "goto",
+            "path": "/cart"
+          },
+          {
+            "kind": "click",
+            "role": "button",
+            "name": "Добавить грушу"
+          },
+          {
+            "kind": "wait",
+            "ms": 1000
+          },
+          {
+            "kind": "click",
+            "role": "button",
+            "name": "Добавить грушу"
+          }
+        ]
+      }
+    ]
+  },
+  "inputTokens": 1000,
+  "outputTokens": 500
+}

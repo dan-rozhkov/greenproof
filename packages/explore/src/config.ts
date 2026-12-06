@@ -26,6 +26,8 @@ export interface ExploreConfig {
     extra_body?: Record<string, unknown>;
     /** Имя поля лимита ответа; по умолчанию max_completion_tokens для api.openai.com, иначе max_tokens. */
     max_tokens_param?: 'max_completion_tokens' | 'max_tokens';
+    /** Максимум токенов ответа для всех вызовов модели; перекрывает и умолчание 16000, и 48000 оракула/историй. По умолчанию GREENPROOF_LLM_MAX_OUTPUT_TOKENS. */
+    max_output_tokens?: number;
   };
   /** `budget.model_usd` явно задан в конфиге (иначе действует умолчание). */
   model_usd_explicit: boolean;
@@ -87,19 +89,45 @@ const schema = z
         base_url: z.string().url().optional(),
         id: z.string().min(1).optional(),
         api_key_env: z.string().min(1).default('GREENPROOF_LLM_API_KEY'),
-        structured: z.enum(['json_schema', 'json_object', 'prompt']).default('json_schema'),
+        structured: z.enum(['json_schema', 'json_object', 'prompt']).optional(),
         reasoning_effort: z.enum(['low', 'medium', 'high']).optional(),
         price: z.object({ input: z.number().nonnegative(), output: z.number().nonnegative() }).strict().optional(),
         headers: z.record(z.string(), z.string()).optional(),
         extra_body: z.record(z.string(), z.unknown()).optional(),
         max_tokens_param: z.enum(['max_completion_tokens', 'max_tokens']).optional(),
+        max_output_tokens: z.number().int().positive().optional(),
       })
       .strict()
-      .transform((m) => ({
-        ...m,
-        base_url: m.base_url ?? (process.env.GREENPROOF_LLM_BASE_URL || undefined),
-        id: m.id ?? (process.env.GREENPROOF_LLM_MODEL || undefined),
-      }))
+      .transform((m, ctx) => {
+        const env = m.reasoning_effort ? undefined : process.env.GREENPROOF_LLM_REASONING_EFFORT || undefined;
+        if (env !== undefined && env !== 'low' && env !== 'medium' && env !== 'high') {
+          ctx.addIssue({ code: 'custom', message: `GREENPROOF_LLM_REASONING_EFFORT: ожидается low, medium или high, получено "${env}"` });
+          return z.NEVER;
+        }
+        const envStructured = m.structured ? undefined : process.env.GREENPROOF_LLM_STRUCTURED || undefined;
+        if (envStructured !== undefined && envStructured !== 'json_schema' && envStructured !== 'json_object' && envStructured !== 'prompt') {
+          ctx.addIssue({ code: 'custom', message: `GREENPROOF_LLM_STRUCTURED: ожидается json_schema, json_object или prompt, получено "${envStructured}"` });
+          return z.NEVER;
+        }
+        let maxOut = m.max_output_tokens;
+        const envMax = maxOut !== undefined ? undefined : process.env.GREENPROOF_LLM_MAX_OUTPUT_TOKENS || undefined;
+        if (envMax !== undefined) {
+          const n = Number(envMax);
+          if (!/^\d+$/.test(envMax) || !Number.isSafeInteger(n) || n <= 0) {
+            ctx.addIssue({ code: 'custom', message: `GREENPROOF_LLM_MAX_OUTPUT_TOKENS: ожидается положительное целое, получено "${envMax}"` });
+            return z.NEVER;
+          }
+          maxOut = n;
+        }
+        return {
+          ...m,
+          max_output_tokens: maxOut,
+          base_url: m.base_url ?? (process.env.GREENPROOF_LLM_BASE_URL || undefined),
+          id: m.id ?? (process.env.GREENPROOF_LLM_MODEL || undefined),
+          reasoning_effort: m.reasoning_effort ?? env,
+          structured: m.structured ?? envStructured ?? 'json_schema',
+        };
+      })
       .prefault({}),
   })
   .strict();

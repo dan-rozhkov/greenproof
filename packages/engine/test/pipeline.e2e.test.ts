@@ -9,24 +9,30 @@ import { runSensitivity } from '../src/pipeline/run.js';
 import { writeReport } from '../src/report/html.js';
 import { ReportSchema, type Report } from '../src/report/model.js';
 import { stripVolatile } from '../src/report/verdict.js';
-import { copySuite } from './suite-copy.js';
+import { copySuite as copySuiteTo } from './suite-copy.js';
 // @ts-expect-error plain ESM without types
 import { startDemoApp } from '../../../fixtures/demo-app/server.mjs';
 // @ts-expect-error plain ESM without types
 import { startSplitDemo } from '../../../fixtures/demo-split/server.mjs';
+// @ts-expect-error plain ESM without types
+import { copySuite } from '../../../fixtures/suite-copy.mjs';
 
-const fixtureDir = (n: string) => fileURLToPath(new URL(`../../../fixtures/${n}`, import.meta.url));
+// Свои копии наборов: другие файлы e2e гоняют те же наборы параллельно и затирают reports/junit.xml.
+const copies = new Map<string, { dir: string; remove(): Promise<void> }>();
+const fixtureDir = (n: string) => copies.get(n)?.dir ?? fileURLToPath(new URL(`../../../fixtures/${n}`, import.meta.url));
 
 let app: { url: string; stop(): Promise<void> };
 let work: string;
 beforeAll(async () => {
   app = await startDemoApp(0);
   work = await mkdtemp(join(tmpdir(), 'greenproof-e2e-'));
+  for (const n of ['suite-playwright', 'suite-node']) copies.set(n, await copySuite(n));
 });
 afterAll(async () => {
   await app?.stop();
   vi.unstubAllEnvs();
   if (work) await rm(work, { recursive: true, force: true });
+  for (const c of copies.values()) await c.remove();
 });
 
 const rules: CorruptionRule[] = [
@@ -158,7 +164,7 @@ describe('два порта (фронт и API на разных origin)', () =>
   let splitN = 0;
   const loadSplit = async () => {
     stubPorts();
-    const dir = await copySuite('suite-split', join(work, `split-${++splitN}`));
+    const dir = await copySuiteTo('suite-split', join(work, `split-${++splitN}`));
     const cfg = await loadConfig(dir);
     cfg.env = { ...cfg.env, FRONT_PORT: new URL(demo.front).port, API_PORT: new URL(demo.api).port };
     return { cfg, dir };

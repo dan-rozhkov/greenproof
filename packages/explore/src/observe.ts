@@ -1,0 +1,101 @@
+import type { BrowserContext, Page, Request } from 'playwright';
+
+/** Шаг истории. `ms` у `wait` не больше 1000: «дважды подряд» — два `click` с `wait` 0 или 300. */
+export type Step =
+  | { kind: 'goto'; path: string }
+  | { kind: 'click'; role: string; name: string }
+  | { kind: 'fill'; role: string; name: string; value: string }
+  | { kind: 'back' }
+  | { kind: 'reload' }
+  | { kind: 'wait'; ms: number };
+
+export interface NetEntry { method: string; path: string; status: number; json?: unknown }
+export interface Observation { path: string; aria: string; net: NetEntry[] }
+
+export const MAX_JSON_BYTES = 64 * 1024;
+export const MAX_ARIA_CHARS = 20_000;
+export const TRUNCATED_MARK = '…[обрезано]';
+export const SKIPPED_TYPES = new Set(['image', 'font', 'stylesheet', 'script', 'media']);
+
+/** Снимок экрана не длиннее лимита; обрезка помечается маркером. */
+export function truncateAria(aria: string): string {
+  return aria.length <= MAX_ARIA_CHARS ? aria : aria.slice(0, MAX_ARIA_CHARS) + TRUNCATED_MARK;
+}
+
+export interface Sample { seq: number; method: string; path: string; status?: number; contentType: string; json?: unknown }
+
+export interface Collector {
+  samples: Sample[];
+  /** Номер, с которого `since` вернёт образцы, появившиеся после вызова. */
+  mark(): number;
+  /** Дожидается разбора тел ответов. */
+  settle(): Promise<void>;
+  /** Ждёт, пока нет запросов в полёте и новых запросов не было `quietMs`; не дольше `timeoutMs`. */
+  idle(quietMs: number, timeoutMs: number): Promise<void>;
+  since(mark: number): Sample[];
+}
+
+/** Собирает ответы того же origin (JSON до 64 КБ, без картинок, шрифтов, скриптов) в браузере; один код для обхода и проигрывателя. */
+export function attachCollector(context: BrowserContext, origin: string): Collector {
+  const samples: Sample[] = [];
+  const byReq = new Map<Request, Sample>();
+  const pending: Promise<void>[] = [];
+  let inflight = 0;
+  let lastActivity = Date.now();
+  context.on('request', (req) => {
+    inflight++;
+    lastActivity = Date.now();
+    const url = new URL(req.url());
+    if (url.origin !== origin || SKIPPED_TYPES.has(req.resourceType())) return;
+    const s: Sample = { seq: samples.length, method: req.method(), path: url.pathname, contentType: '' };
+    samples.push(s);
+    byReq.set(req, s);
+  });
+  const finished = (): void => {
+    inflight = Math.max(0, inflight - 1);
+    lastActivity = Date.now();
+  };
+  context.on('requestfinished', finished);
+  context.on('requestfailed', finished);
+  context.on('response', (resp) => {
+    const s = byReq.get(resp.request());
+    if (!s) return;
+    s.status = resp.status();
+    s.contentType = resp.headers()['content-type'] ?? '';
+    if (!s.contentType.includes('json')) return;
+    pending.push(
+      (async () => {
+        try {
+          const body = await resp.body();
+          if (body.length <= MAX_JSON_BYTES) s.json = JSON.parse(body.toString('utf8'));
+        } catch {
+          /* не JSON или тело недоступно — без json */
+        }
+      })(),
+    );
+  });
+  return {
+    samples,
+    mark: () => samples.length,
+    settle: async () => {
+      while (pending.length > 0) await Promise.all(pending.splice(0));
+    },
+    idle: async (quietMs, timeoutMs) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline && (inflight > 0 || Date.now() - lastActivity < quietMs)) await new Promise((r) => setTimeout(r, 25));
+    },
+    since: (mark) => samples.slice(mark),
+  };
+}
+
+/** Наблюдение по образцам шага и снимку страницы. */
+export async function observe(page: Page, collector: Collector, mark: number, timeoutMs: number): Promise<Observation> {
+  await collector.idle(300, timeoutMs);
+  await collector.settle();
+  const samples = collector.since(mark);
+  const aria = await page.locator('body').ariaSnapshot({ timeout: timeoutMs }).catch(() => '');
+  const net: NetEntry[] = samples
+    .filter((s) => s.status !== undefined)
+    .map((s) => ({ method: s.method, path: s.path, status: s.status!, ...(s.json !== undefined ? { json: s.json } : {}) }));
+  return { path: new URL(page.url()).pathname, aria: truncateAria(aria), net };
+}

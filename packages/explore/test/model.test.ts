@@ -133,6 +133,23 @@ describe('боевой транспорт (подменённый client)', () =
     expect(c.spentUsd).toBeCloseTo(0.024, 6);
     expect(c.spentTokens).toBe(2000);
   });
+  it('length без текста ответа -> сообщение, что лимит ушёл на рассуждения; с текстом -> просто обрезан', async () => {
+    const empty = gen(mk(() => resp({ finish_reason: 'length', message: { content: '', refusal: null } })).c);
+    await expect(empty).rejects.toBeInstanceOf(ModelOutputError);
+    await expect(empty).rejects.toThrow(/16000\): весь лимит ушёл на рассуждения/);
+    const partial = gen(mk(() => resp({ finish_reason: 'length', message: { content: '{"answer":', refusal: null } })).c);
+    await expect(partial).rejects.toThrow(/^Ответ модели обрезан по лимиту токенов$/);
+  });
+  it('max_output_tokens перекрывает и умолчание, и maxTokens запроса; сообщение об обрезке показывает действующее значение', async () => {
+    const a = mk(() => resp(), { max_output_tokens: 8000 });
+    await a.c.generate({ purpose: 'p', system: 's', payload: {}, schema, maxTokens: 48000 });
+    expect(args(a.create).max_tokens).toBe(8000);
+    const b = mk(() => resp());
+    await b.c.generate({ purpose: 'p', system: 's', payload: {}, schema, maxTokens: 48000 });
+    expect(args(b.create).max_tokens).toBe(48000);
+    const t = mk(() => resp({ finish_reason: 'length', message: { content: '', refusal: null } }), { max_output_tokens: 8000 });
+    await expect(t.c.generate({ purpose: 'p', system: 's', payload: {}, schema, maxTokens: 48000 })).rejects.toThrow(/\(8000\): весь лимит/);
+  });
   it('reasoning_effort передаётся, если задан', async () => {
     const { create, c } = mk(() => resp(), { reasoning_effort: 'low' });
     await gen(c);
@@ -286,6 +303,15 @@ describe('боевой транспорт (подменённый client)', () =
       expect(err.message).toMatch(/Нет доступа к модели test-model: .*nope/);
       expect(err.cause).toBe(e);
     }
+  });
+  it('404 OpenRouter «No endpoints … requested parameters» -> подсказка про structured: json_object', async () => {
+    const msg = 'No endpoints found that can handle the requested parameters.';
+    const e = new (OpenAI.NotFoundError as any)(404, { message: msg }, msg, new Headers());
+    const err = await gen(mk(() => { throw e; }).c).catch((x) => x);
+    expect(err).toBeInstanceOf(ModelAuthError);
+    expect(err.message).toMatch(/GREENPROOF_LLM_STRUCTURED=json_object/);
+    const plain = new (OpenAI.NotFoundError as any)(404, { message: 'nope' }, 'nope', new Headers());
+    expect((await gen(mk(() => { throw plain; }).c).catch((x) => x)).message).not.toMatch(/json_object/);
   });
   it('соединение -> ModelOutputError с адресом без учётных данных; ключ не попадает в текст', async () => {
     process.env.GP_TEST_KEY = 'sk-super-secret';
