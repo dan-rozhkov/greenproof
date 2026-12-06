@@ -45,6 +45,8 @@ export const STORIES_SYSTEM_PROMPT = `Ты предлагаешь истории
 - Если в payload есть previous, прочитай previous.problem и предложи НОВЫЕ истории с действиями click/fill, не повторяя previous.stories.
 - Каждая история ссылается на законы (laws) из списка, которые она проверяет. Начинай историю с goto на страницу области.
 - Если у стенда нет сброса состояния, создавай свои данные с уникальными метками.
+- Баги обычно прячутся там, где пользователь создаёт или меняет данные: заполни форму до конца и сохрани её (кнопка сохранения из снимка), потом открой список или страницу, где видно результат, и проверь его. Форма, закрытая без сохранения, ничего не проверяет.
+- Если передан hints (сценарий от человека), первая история повторяет его целиком, с сохранением форм и теми же значениями; остальные — его вариации (другие предельные значения, повтор, reload, back).
 Ответ — JSON по схеме.`;
 
 const oracleSchema = z.object({ source: z.string().min(1) });
@@ -215,12 +217,12 @@ export async function proposeStories(
   model: ModelClient,
   area: string,
   limit: number,
-  opts: { screens?: Screen[]; round?: 1 | 2; signal?: AbortSignal; onRetryError?: (e: unknown) => void } = {},
+  opts: { screens?: Screen[]; round?: 1 | 2; hints?: string; signal?: AbortSignal; onRetryError?: (e: unknown) => void } = {},
 ): Promise<Story[]> {
   const accepted = laws.filter((l) => l.status === 'accepted');
   const known = new Set(accepted.map((l) => l.id));
   const round = opts.round ?? 1;
-  const base = { area, laws: accepted.map(lawView), oracle: oracleSource, walk, ...(opts.screens ? { screens: opts.screens } : {}), limit };
+  const base = { area, laws: accepted.map(lawView), oracle: oracleSource, walk, ...(opts.screens ? { screens: opts.screens } : {}), ...(opts.hints ? { hints: opts.hints } : {}), limit };
   const parse = (res: z.infer<typeof storiesSchema>): Omit<Story, 'id'>[] => {
     const out: Omit<Story, 'id'>[] = [];
     for (const raw of res.stories) {

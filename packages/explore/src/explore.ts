@@ -564,7 +564,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     if (sighted.size > 0) {
       try {
         progress('Истории: модель предлагает');
-        proposed = await proposeStories(sightedLaws, source, walk, model, o.area, limit + 1, { signal: c.signal, onRetryError: retryFailed(1) });
+        proposed = await proposeStories(sightedLaws, source, walk, model, o.area, limit + 1, { ...(context.hints ? { hints: context.hints } : {}), signal: c.signal, onRetryError: retryFailed(1) });
       } catch (e) {
         if (!(e instanceof ModelBudgetError)) throw e;
         c.partial = true;
@@ -642,7 +642,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
             let proposed2: Story[] = [];
             try {
               progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
-              proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2, signal: c.signal, onRetryError: retryFailed(2) });
+              proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2, ...(context.hints ? { hints: context.hints } : {}), signal: c.signal, onRetryError: retryFailed(2) });
             } catch (e) {
               if (c.signal?.aborted || isFatalModelError(e)) throw e;
               if (e instanceof ModelBudgetError) {
