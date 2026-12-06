@@ -1,5 +1,6 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join, normalize } from 'node:path';
+import type { SpecExcerpt } from './spec.js';
 import { matchGlob } from '@greenproof/engine';
 import type { ExploreConfig } from './config.js';
 import type { WalkResult } from './walk.js';
@@ -14,6 +15,10 @@ export interface AreaContext {
   truncated: string[];
   /** Допустимые значения `source` закона. */
   sources: string[];
+  /** Spec excerpts of the app's own repository for the input fields (filled before relation drafting). */
+  spec?: SpecExcerpt[];
+  /** Absolute root of the app's repository (`explore.repo`) where specs are searched. */
+  repoRoot?: string;
 }
 
 export const MAX_FILE_CHARS = 8_000;

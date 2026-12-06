@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { fileURLToPath } from 'node:url';
 import type { z } from 'zod';
 import type { AreaContext } from '../src/context.js';
 import type { Law } from '../src/laws.js';
@@ -7,7 +8,11 @@ import type { Locator, Observation, Step } from '../src/observe.js';
 import { draftRelations, RELATIONS_SYSTEM_PROMPT, type PlayedRec } from '../src/relations-draft.js';
 import { MAX_RELATIONS } from '../src/relation.js';
 
-const ctx: AreaContext = { tests: [], source: [], walk: { pages: [], responses: [] }, truncated: [], sources: ['hints', 'walk:/tasks'] };
+const DOC = 'Hours are entered as decimal hours (2.5) or as h:mm.\nThey are shown in the list as h:mm.';
+const ctx: AreaContext = {
+  tests: [], source: [], walk: { pages: [], responses: [] }, truncated: [], sources: ['hints', 'walk:/tasks'],
+  spec: [{ file: 'docs/hours.md', kind: 'doc', fields: ['hours'], text: DOC }],
+};
 const hours = { kind: 'label', value: 'Hours' } as const;
 const obs = (path: string, net: Observation['net'] = [], aria = '- main'): Observation => ({ path, aria, net });
 const save = [{ method: 'POST', path: '/api/t', status: 201, json: { seconds: 12240 } }];
@@ -31,20 +36,22 @@ const rel = (o: Record<string, unknown> = {}) => ({
   output: 'столбец времени в списке',
   probes: [{ same: ['3.40', '3:24'] }, { values: ['0', '0.1'] }],
   examples: ['2.5 → 2:30'],
-  source: 'domain',
+  source: 'docs/hours.md',
+  evidence: 'Hours are entered as decimal hours (2.5) or as h:mm.',
   conflicts: [],
   ...o,
 });
 
-function run(relations: unknown[], played = [rec('S1', '3.4'), rec('S2', '3.4'), rec('S3', 'x', false)], laws: Law[] = [], capture?: { payload?: any; system?: string; purpose?: string }) {
+function run(relations: unknown[], played = [rec('S1', '3.4'), rec('S2', '3.4'), rec('S3', 'x', false)], laws: Law[] = [], capture?: { payload?: any; system?: string; purpose?: string; calls?: number }, context: AreaContext = ctx) {
   const model: ModelClient = {
     spentUsd: 0, charge() {}, exhausted: () => false,
     async generate<T>(req: { schema: z.ZodType<T>; payload: unknown; system: string; purpose: string }) {
+      if (capture) capture.calls = (capture.calls ?? 0) + 1;
       if (capture) Object.assign(capture, { payload: req.payload, system: req.system, purpose: req.purpose });
       return req.schema.parse({ relations });
     },
   };
-  return draftRelations(ctx, laws, played, model, 'tasks', ['sekret']);
+  return draftRelations(context, laws, played, model, 'tasks', ['sekret']);
 }
 
 describe('draftRelations', () => {
@@ -57,10 +64,56 @@ describe('draftRelations', () => {
     const { dropped } = await run([rel({ input: { story: 'S1', step: 2 } }), rel({ text: 'b', input: { story: 'S9', step: 1 } }), rel({ text: 'c', input: { story: 'S3', step: 1 } })]);
     expect(dropped.map((d) => d.reason)).toEqual(['input-not-observed', 'input-not-observed', 'no-save']);
   });
-  it('источник domain допустим, неизвестный — source-not-in-context', async () => {
-    const { drafts, dropped } = await run([rel(), rel({ text: 'b', rule: 'r2', source: 'zzz' })]);
+  it('source: domain and unknown names are source-not-in-context; the draft keeps source and evidence', async () => {
+    const { drafts, dropped } = await run([rel(), rel({ text: 'b', rule: 'r2', source: 'zzz' }), rel({ text: 'c', rule: 'r3', source: 'domain' })]);
     expect(drafts).toHaveLength(1);
-    expect(dropped).toEqual([{ text: 'b', reason: 'source-not-in-context' }]);
+    expect(drafts[0]).toMatchObject({ source: 'docs/hours.md', evidence: 'Hours are entered as decimal hours (2.5) or as h:mm.' });
+    expect(dropped).toEqual([{ text: 'b', reason: 'source-not-in-context' }, { text: 'c', reason: 'source-not-in-context' }]);
+  });
+  it('evidence must be a substring of the named source after whitespace collapse (case-sensitive)', async () => {
+    const multi = await run([rel({ evidence: 'decimal hours (2.5) or as h:mm.\n  They are   shown in the list' })]);
+    expect(multi.drafts).toHaveLength(1);
+    const bad = await run([
+      rel({ text: 'a', evidence: 'hours are entered as decimal hours' }),
+      rel({ text: 'b', rule: 'r2', evidence: 'Hours are entered as whole minutes' }),
+    ]);
+    expect(bad.drafts).toHaveLength(0);
+    expect(bad.dropped.map((d) => d.reason)).toEqual(['evidence-not-in-source', 'evidence-not-in-source']);
+  });
+  it('evidence is checked against the named source only; tests, source files and hints are sources too', async () => {
+    const c: AreaContext = { ...ctx, spec: [], hints: 'Hours accept 3:24', tests: [{ file: 'a.spec.ts', text: "expect(parse('1.5')).toBe(5400)" }], source: [{ file: 'src/h.ts', text: 'const x = 1;' }] };
+    const cap: { payload?: any } = {};
+    const hints = await run([rel({ source: 'hints', evidence: 'Hours accept 3:24' })], undefined, [], cap, c);
+    const test = await run([rel({ source: 'a.spec.ts', evidence: "expect(parse('1.5')).toBe(5400)" })], undefined, [], {}, c);
+    const wrong = await run([rel({ source: 'src/h.ts', evidence: 'Hours accept 3:24' })], undefined, [], {}, c);
+    expect([hints.drafts.length, test.drafts.length, wrong.drafts.length]).toEqual([1, 1, 0]);
+    expect(wrong.dropped).toEqual([{ text: rel().text, reason: 'evidence-not-in-source' }]);
+    expect(cap.payload.sources).toEqual(['a.spec.ts', 'src/h.ts', 'hints']);
+  });
+  it('a placeholder locator takes its keywords from the control name in the page aria', async () => {
+    const root = fileURLToPath(new URL('./fixtures/spec-repo', import.meta.url));
+    const c: AreaContext = { ...ctx, spec: undefined, repoRoot: root };
+    const r = rec('S1', '1.5', true, undefined, { kind: 'placeholder', value: '0:00' });
+    r.recorded.observations[0]!.aria = '- main:\n  - textbox "Duration":\n    - /placeholder: 0:00';
+    await run([], [r], [], {}, c);
+    expect(c.spec!.map((e) => e.file)).toContain('tests/Utils/DurationTest.php');
+  });
+  it('no spec, tests, sources or hints: the model is not called', async () => {
+    const cap: { calls?: number } = {};
+    const r = await run([rel()], undefined, [], cap, { ...ctx, spec: [] });
+    expect(r).toEqual({ drafts: [], dropped: [], skipped: 'no-spec' });
+    expect(cap.calls).toBeUndefined();
+  });
+  it('spec is searched in the repo root for the input fields and stored on the context', async () => {
+    const root = fileURLToPath(new URL('./fixtures/spec-repo', import.meta.url));
+    const c: AreaContext = { ...ctx, spec: undefined, repoRoot: root };
+    const cap: { payload?: any } = {};
+    const played = [rec('S1', '1.5', true, undefined, { kind: 'role', role: 'textbox', name: 'Duration' })];
+    await run([], played, [], cap, c);
+    expect(c.spec![0]!.file).toBe('tests/Utils/DurationTest.php');
+    expect(cap.payload.spec).toBe(c.spec);
+    expect(cap.payload.sources).toContain('tests/Utils/DurationTest.php');
+    expect(cap.payload.sources).not.toContain('domain');
   });
   it('больше MAX_RELATIONS — over-limit; пробы сверх 8 обрезаются', async () => {
     // one draft per field: each relation reads its own field
@@ -109,7 +162,7 @@ describe('draftRelations', () => {
       after: { aria: '- cell "3:24"', responses: [{ method: 'POST', path: '/api/t' }] },
       agent: { answer: 'видно *** 8:11' },
     });
-    expect(cap.payload.sources).toContain('domain');
+    expect(cap.payload.spec).toEqual(ctx.spec);
   });
   it('пробы: дубли между группами убираются до обрезки; same из одного значения становится values', async () => {
     const { drafts } = await run([rel({ probes: [{ same: ['1', '2'] }, { values: ['1', '3', '4', '5', '6', '7', '8', '9'] }] })]);
@@ -154,6 +207,6 @@ describe('draftRelations', () => {
     expect(JSON.stringify(cap.payload.stories)).not.toContain('sekret');
   });
   it('промпт', () => {
-    for (const s of ['функция ввода', 'domain', 'не подгоняется', '0.1', 'любого статуса (принятые, черновые, отклонённые) не предлагай повторно и не перефразируй']) expect(RELATIONS_SYSTEM_PROMPT).toContain(s);
+    for (const s of ['функция ввода', 'evidence', 'дословная цитата', 'не подгоняется', '8.2', 'которых источник не пробовал', 'любого статуса (принятые, черновые, отклонённые) не предлагай повторно и не перефразируй']) expect(RELATIONS_SYSTEM_PROMPT).toContain(s);
   });
 });

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { LanguageModel } from 'ai';
 import { proxyAppOptions, type GreenproofConfig } from '@greenproof/engine';
 import { newScreens, proposeGoals, proposeStories, relationExcerpts, writeOracle, type Screen } from './agent.js';
@@ -485,6 +485,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
 
     const walk = await ensureWalk(o);
     const context = o.context ?? (await collectContext({ dir: o.dir, area: o.area, areaCfg: o.areaCfg, walk, ...(o.cfg.login ? { login: o.cfg.login } : {}) }));
+    context.repoRoot ??= resolve(o.dir, o.cfg.repo ?? '.');
     if (context.truncated.length > 0) degraded.add('context-truncated');
     const recorded = walkObservations(walk);
 
@@ -812,7 +813,10 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     if (!c.signal?.aborted && !c.degraded.has('model-budget') && !model.exhausted() && played.some((p) => hasInputSave(p.res.recorded))) {
       try {
         progress('Отношения: модель предлагает');
-        const { drafts, dropped } = await draftRelations(context, allLaws, playedRecs(), model, o.area, o.secrets);
+        const truncatedBefore = context.truncated.length;
+        const { drafts, dropped, skipped } = await draftRelations(context, allLaws, playedRecs(), model, o.area, o.secrets);
+        if (context.truncated.length > truncatedBefore) c.degraded.add('context-truncated');
+        if (skipped) progress('Отношения: нет спецификаций и тестов для полей');
         let kept = 0;
         if (drafts.length > 0) {
           const file = lawsPath(o.dir, o.area);
@@ -845,7 +849,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
           // the round-1 oracle does not know them: blind until an oracle is adopted and sees them on a recording
           rows.push(...selfCheck(c.oracle, freshActive, recorded));
         }
-        progress(`Отношения: ${kept} (отброшено ${dropped.length + drafts.length - kept})`);
+        if (!skipped) progress(`Отношения: ${kept} (отброшено ${dropped.length + drafts.length - kept})`);
       } catch (e) {
         if (c.signal?.aborted || isFatalModelError(e)) throw e;
         if (e instanceof ModelBudgetError) {

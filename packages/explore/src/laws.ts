@@ -23,6 +23,8 @@ export interface Law {
   output?: string;
   probes?: Probe[];
   examples?: string[];
+  /** Verbatim quote from `source` that states the rule (relations). */
+  evidence?: string;
   stories?: string[];
   conflicts?: string[];
 }
@@ -67,6 +69,7 @@ const law = z
     output: z.string().optional(),
     probes: z.array(probe).optional(),
     examples: z.array(str).optional(),
+    evidence: z.string().min(1).optional(),
     stories: z.array(str).optional(),
     conflicts: z.array(str).optional(),
   })

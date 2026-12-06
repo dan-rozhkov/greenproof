@@ -8,6 +8,7 @@ import { truncateAria } from './observe.js';
 import type { Locator, Observation, Step } from './observe.js';
 import type { Story } from './player.js';
 import { maskSecretValues } from './redact.js';
+import { fieldKeywords, findSpecs } from './spec.js';
 import { inputFills, locatorKey, MAX_PROBES_PER_LAW, MAX_RELATIONS, saveIndex } from './relation.js';
 
 const responseSchema = z.object({
@@ -20,6 +21,7 @@ const responseSchema = z.object({
       probes: z.array(z.object({ same: z.array(z.string()).optional(), values: z.array(z.string()).optional() })),
       examples: z.array(z.string()),
       source: z.string().min(1),
+      evidence: z.string().min(1),
       conflicts: z.array(z.string()),
     }),
   ),
@@ -29,9 +31,10 @@ export const RELATIONS_SYSTEM_PROMPT = `Ты помогаешь описать �
 Правила:
 - Закон-отношение — функция ввода: как результат получается из введённого значения поля (text — одно утверждение, rule — как вычислить результат, output — словами, где результат виден). Без чисел, увиденных на выходе, кроме examples.
 - Вход задаётся ссылкой input: { story, step } на шаг fill или select из stories; локатор сам не переписывай. Предлагай не больше 6 отношений.
-- source: если о поле говорит подсказка (hints) или тест, укажи их источник из sources; иначе domain — общепринятый смысл формата поля.
-- Если наблюдение после сохранения (after, agent.answer) противоречит правилу, это кандидат в баг, а не повод поменять правило: правило не подгоняется под наблюдение. Не записывай наблюдённое значение как норму.
-- probes — значения для проверки ввода: группы same (один смысл в разных форматах, которые поле по общепринятому смыслу должно принимать) и values (граничные): ноль, предел, дроби, не представимые точно в двоичном виде (0.1, 0.2, 1.15, 3.4), границы округления. Не больше 8 значений на закон.
+- Правило берётся только из спецификации приложения: spec (выдержки из тестов, документации, схем и переводов репозитория приложения), tests, source и hints. rule пересказывает то, что говорит источник, а не то, что ожидаешь ты. Отношение предлагай только для поля, о котором источник что-то говорит; общих знаний о предметной области как источника нет. Нет источника для поля — нет отношения.
+- source — имя файла источника из sources (или hints). evidence — дословная цитата (одна или несколько строк, без изменений) из этого источника, где сказано правило; цитата проверяется по тексту источника, пересказ отбрасывается.
+- Если наблюдение после сохранения (after, agent.answer) противоречит источнику, это кандидат в баг, а не повод поменять правило: правило не подгоняется под наблюдение. Не записывай наблюдённое значение как норму.
+- probes — значения для проверки ввода: группы same (один смысл в разных форматах, которые перечисляет источник; каждый перечисленный формат хотя бы раз, например запятая и точка у дробей) и values — значения, которых источник не пробовал: дроби, не представимые точно в двоичном виде (0.1, 0.2, 1.15, 8.2, 3.4), границы округления, ноль. Не больше 8 значений на закон.
 - examples — примеры для человека вида "2.5 → 2:30", не ожидания.
 - laws — уже известные законы (с id, видом и статусом): существующие отношения любого статуса (принятые, черновые, отклонённые) не предлагай повторно и не перефразируй; поле, по которому уже есть черновое отношение, пропусти. Законы-факты, которым отношение противоречит, перечисли своими id в conflicts (они не отключаются, а показываются как «под вопросом»).
 - Не обобщай свойства набора данных; без визуала, скорости и безопасности.`;
@@ -120,6 +123,45 @@ function limitProbes(probes: Probe[]): Probe[] {
   return out;
 }
 
+const collapse = (s: string): string => s.replace(/\s+/g, ' ').trim();
+
+/** Accessible name of the control whose placeholder is `value`: `- textbox "Hours":` followed by `- /placeholder: 0:00`. */
+function nameByPlaceholder(aria: string, value: string): string | undefined {
+  const lines = aria.split('\n');
+  const at = lines.findIndex((l) => /^\s*-\s*\/placeholder:/.test(l) && l.slice(l.indexOf(':') + 1).trim().replace(/^"|"$/g, '') === value);
+  for (let i = at - 1; at >= 0 && i >= 0 && i >= at - 4; i--) {
+    const m = /^\s*-\s*[a-z]+\s+"([^"]+)"/.exec(lines[i]!);
+    if (m) return m[1];
+  }
+  return undefined;
+}
+
+/** Input fields of the played stories: fills before the save, one per distinct locator, in story order. */
+function inputFields(played: PlayedRec[]): { key: string; keywords: string[] }[] {
+  const out = new Map<string, string[]>();
+  for (const p of played) {
+    const { steps, observations } = p.recorded;
+    const first = steps.findIndex(isInput);
+    if (first < 0) continue;
+    const save = saveIndex(steps, observations, first);
+    if (save === undefined) continue;
+    steps.forEach((st, i) => {
+      if (!isInput(st) || i >= save) return;
+      const key = locatorKey(st);
+      if (!key || out.has(key)) return;
+      const loc = stepLocator(st);
+      let keywords = fieldKeywords(loc);
+      // a placeholder rarely names the field ("0:00"): take the control's accessible name from the page it was typed on
+      if (loc.kind === 'placeholder') {
+        const name = nameByPlaceholder(observations[i - 1]?.aria ?? observations[0]?.aria ?? '', loc.value);
+        if (name) keywords = [...new Set([...keywords, ...fieldKeywords({ kind: 'role', role: 'textbox', name })])];
+      }
+      out.set(key, keywords);
+    });
+  }
+  return [...out].map(([key, keywords]) => ({ key, keywords }));
+}
+
 export async function draftRelations(
   ctx: AreaContext,
   laws: Law[],
@@ -127,7 +169,22 @@ export async function draftRelations(
   model: ModelClient,
   area: string,
   secrets: string[],
-): Promise<{ drafts: Draft[]; dropped: { text: string; reason: string }[] }> {
+): Promise<{ drafts: Draft[]; dropped: { text: string; reason: string }[]; skipped?: 'no-spec' }> {
+  if (ctx.spec === undefined) {
+    if (ctx.repoRoot) {
+      const found = await findSpecs({ root: ctx.repoRoot, fields: inputFields(played) });
+      ctx.spec = found.excerpts;
+      ctx.truncated.push(...found.truncated);
+    } else ctx.spec = [];
+  }
+  // the text each named source can be quoted from
+  const texts = new Map<string, string>();
+  const addText = (file: string, text: string): void => void texts.set(file, `${texts.get(file) ?? ''}\n${text}`);
+  for (const e of ctx.spec) addText(e.file, e.text);
+  for (const t of ctx.tests) addText(t.file, t.text);
+  for (const t of ctx.source) addText(t.file, t.text);
+  if (ctx.hints) addText('hints', ctx.hints);
+  if (texts.size === 0) return { drafts: [], dropped: [], skipped: 'no-spec' };
   const stories = pickStories(played.flatMap((p) => {
     const s = storyPayload(p, secrets);
     return s === undefined ? [] : [s];
@@ -137,13 +194,13 @@ export async function draftRelations(
     system: RELATIONS_SYSTEM_PROMPT,
     payload: {
       area,
-      sources: [...ctx.sources, 'domain'],
+      sources: [...texts.keys()],
       laws: laws.filter((l) => l.status === 'accepted' || isRelation(l)).map((l) => ({
         id: l.id, kind: isRelation(l) ? 'relation' : 'fact', status: l.status, text: l.text, ...(l.rule ? { rule: l.rule } : {}),
       })),
+      spec: ctx.spec,
       hints: ctx.hints,
       tests: ctx.tests,
-      openapi: ctx.openapi,
       source: ctx.source,
       stories,
     },
@@ -151,9 +208,8 @@ export async function draftRelations(
     maxTokens: AGENT_MAX_TOKENS,
   });
 
-  const allowed = new Set([...ctx.sources, 'domain']);
   const facts = new Set(laws.filter((l) => !isRelation(l) && l.status === 'accepted').map((l) => l.id));
-  const texts = new Set(laws.map((l) => norm(l.text)));
+  const known = new Set(laws.map((l) => norm(l.text)));
   const rules = new Set<string>();
   const ruleKey = (loc: string, rule: string): string => `${loc}\n${norm(rule)}`;
   // one draft relation per field at a time: a new draft for a field that already has a draft relation is a duplicate
@@ -175,8 +231,13 @@ export async function draftRelations(
       drop('input-not-observed');
       continue;
     }
-    if (!allowed.has(r.source)) {
+    const sourceText = texts.get(r.source);
+    if (sourceText === undefined) {
       drop('source-not-in-context');
+      continue;
+    }
+    if (!collapse(sourceText).includes(collapse(r.evidence))) {
+      drop('evidence-not-in-source');
       continue;
     }
     const locator = stepLocator(step);
@@ -188,7 +249,7 @@ export async function draftRelations(
     }
     const field = locatorKey(step)!;
     const key = ruleKey(field, r.rule);
-    if (texts.has(norm(r.text)) || rules.has(key) || draftFields.has(field)) {
+    if (known.has(norm(r.text)) || rules.has(key) || draftFields.has(field)) {
       drop('duplicate');
       continue;
     }
@@ -196,7 +257,7 @@ export async function draftRelations(
       drop('over-limit');
       continue;
     }
-    texts.add(norm(r.text));
+    known.add(norm(r.text));
     rules.add(key);
     draftFields.add(field);
     const probes = limitProbes(r.probes);
@@ -206,6 +267,7 @@ export async function draftRelations(
       endpoints: [],
       observes: [],
       source: r.source,
+      evidence: r.evidence,
       input: { page: pageBefore(rec.recorded, r.input.step), locator },
       rule: r.rule,
       output: r.output,

@@ -85,7 +85,8 @@ function fakeModel(calls: Call[]): ModelClient {
           output: 'последняя строка таблицы Entries, столбец Time',
           probes: [{ values: ['1.15'] }],
           examples: ['2.5 → 2:30'],
-          source: 'domain',
+          source: 'docs/hours.md',
+          evidence: 'The saved entry is shown in the Entries table as h:mm, rounded to the nearest minute.',
           conflicts: [],
         }],
       };
@@ -134,7 +135,7 @@ describe('explore: законы-отношения и пробы на стран
     expect(lines).toContain('Пробы: 1');
     const laws = await fileLaws(dir);
     const rel = laws.find((l) => l.kind === 'relation')!;
-    expect(rel).toMatchObject({ id: 'L2', status: 'draft', text: RELATION_TEXT, source: 'domain' });
+    expect(rel).toMatchObject({ id: 'L2', status: 'draft', text: RELATION_TEXT, source: 'docs/hours.md', evidence: expect.stringContaining('rounded to the nearest minute') });
     // the round-2 oracle got the excerpts of the relation
     const o2 = calls.find((c) => c.purpose.startsWith('oracle2-'))!;
     expect(o2.payload.relations?.[0]).toMatchObject({ law: 'L2' });
