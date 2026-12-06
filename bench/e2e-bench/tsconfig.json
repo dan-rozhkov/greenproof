@@ -7,6 +7,6 @@
     "allowImportingTsExtensions": true,
     "rootDir": "."
   },
-  "include": ["src", "test"],
+  "include": ["src", "test", "logins"],
   "exclude": ["test/fixtures"]
 }

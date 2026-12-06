@@ -56,13 +56,11 @@
   app: freshrss
   entry: /i/
   login:
-    form:
-      url: /i/
-      user: alice
-      password: Password123!
+    storage_state_command: node bench/e2e-bench/logins/login.ts freshrss bench/e2e-bench/results/state/freshrss.json
+    storage_state: bench/e2e-bench/results/state/freshrss.json
   split: heldout
   status: ok
-  note: форма входа на стартовой странице приложения, не на /login
+  note: вход через logins/login.ts (путь не меняется после входа или форма не по общим селекторам)
 - id: leantime-calendar-others-events
   app: leantime
   entry: /calendar/showMyCalendar
@@ -138,12 +136,11 @@
   app: lubelogger-supply
   entry: /Home?tab=supply
   login:
-    form:
-      url: /Login
-      user: sam
-      password: Sam-Garage-2026
+    storage_state_command: node bench/e2e-bench/logins/login.ts lubelogger-supply bench/e2e-bench/results/state/lubelogger-supply.json
+    storage_state: bench/e2e-bench/results/state/lubelogger-supply.json
   split: heldout
   status: ok
+  note: вход через logins/login.ts (путь не меняется после входа или форма не по общим селекторам)
 - id: karakeep-smartlist-last-day
   app: karakeep
   entry: /dashboard/bookmarks
@@ -163,7 +160,8 @@
       user: admin@acme.test
       password: Akaunting-Bench-2026
   split: heldout
-  status: ok
+  status: unbootable
+  note: "приложение только во --internal сети, прокси ходит по IP контейнера; Docker Desktop на macOS не маршрутизирует к IP контейнеров (на Linux должно работать)"
 - id: akaunting-contact-drafts-owed
   app: akaunting-drafts
   entry: /1/sales/customers
@@ -178,34 +176,29 @@
   app: ghost
   entry: /ghost/#/posts?tag=spring-launch
   login:
-    form:
-      url: /ghost/
-      user: maya@northwind.test
-      password: Tulip-Harbor-4821
+    storage_state_command: node bench/e2e-bench/logins/login.ts ghost bench/e2e-bench/results/state/ghost.json
+    storage_state: bench/e2e-bench/results/state/ghost.json
   split: heldout
   status: ok
-  note: форма входа на стартовой странице приложения, не на /login
+  note: вход через logins/login.ts (путь не меняется после входа или форма не по общим селекторам)
 - id: lubelogger-duplicate-multi-vehicle
   app: lubelogger-duplicate
   entry: /Vehicle/Index?vehicleId=1
   login:
-    form:
-      url: /Login
-      user: admin
-      password: Fleet-Admin-2026
+    storage_state_command: node bench/e2e-bench/logins/login.ts lubelogger-duplicate bench/e2e-bench/results/state/lubelogger-duplicate.json
+    storage_state: bench/e2e-bench/results/state/lubelogger-duplicate.json
   split: dev
   status: ok
+  note: вход через logins/login.ts (путь не меняется после входа или форма не по общим селекторам)
 - id: freshrss-saved-search-overlap
   app: freshrss-saved
   entry: /i/
   login:
-    form:
-      url: /i/
-      user: sam
-      password: Password123!
+    storage_state_command: node bench/e2e-bench/logins/login.ts freshrss-saved bench/e2e-bench/results/state/freshrss-saved.json
+    storage_state: bench/e2e-bench/results/state/freshrss-saved.json
   split: heldout
   status: ok
-  note: форма входа на стартовой странице приложения, не на /login
+  note: вход через logins/login.ts (путь не меняется после входа или форма не по общим селекторам)
 - id: mealie-unchecked-item-orphan
   app: mealie-orphan
   entry: /g/home/r/pancakes
