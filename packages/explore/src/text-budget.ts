@@ -44,7 +44,7 @@ export interface TextBudgetReport {
   elidedParts: number;
   /** Исходный размер этих частей в символах. */
   elidedChars: number;
-  /** Оценка символов всей истории. */
+  /** Оценка символов всей истории (без `role: 'system'`). */
   totalChars: number;
 }
 
@@ -134,7 +134,9 @@ function analyse(messages: readonly BudgetMessage[], opts: { startTokens: number
 
   // Проход 1: размер и кандидаты с их общими порядковыми номерами.
   for (const message of messages) {
-    totalChars += messageChars(message);
+    // The system prompt is not history: it is never masked, so it must not move the start threshold either
+    // (a provider-level prompt carries it as a `role: 'system'` message).
+    if (message.role !== "system") totalChars += messageChars(message);
     if (message.role !== "tool" || !Array.isArray(message.content)) continue;
     for (const part of message.content as Array<{ type?: string; toolName?: string; output?: unknown }>) {
       if (part.type !== "tool-result") continue;

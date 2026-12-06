@@ -13,6 +13,7 @@ const PROVIDER = 'greenproof';
 /**
  * С какого размера истории (оценка токенов, символы / 4) старые снимки страниц заменяются заглушкой.
  * В Sideform 64000; у нас ниже: каждая цель короткая, а стоимость важнее.
+ * Counts only the history (no system prompt, no tool schemas): see `applyTextBudget`.
  */
 export const AGENT_TEXT_BUDGET_START_TOKENS = 16_000;
 

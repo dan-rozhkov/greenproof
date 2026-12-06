@@ -175,4 +175,15 @@ describe('text-budget', () => {
       totalChars: 400 + 12 * BIG,
     });
   });
+
+  it('the system prompt does not count towards the start threshold', () => {
+    const history = snapshots(12);
+    const historyTokens = Math.ceil((12 * BIG) / 4);
+    const opts = { startTokens: historyTokens + 1 };
+    const withSystem: ModelMessage[] = [{ role: "system", content: "s".repeat(100_000) }, ...history];
+    const out = applyTextBudget(withSystem, opts);
+    expect(out.messages).toBe(withSystem);
+    expect(out.report.estimatedTokens).toBe(historyTokens);
+    expect(out.report.totalChars).toBe(12 * BIG);
+  });
 });
