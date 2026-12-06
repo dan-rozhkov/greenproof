@@ -41,7 +41,8 @@ export async function writeWorkdir(
     const parts = [o.hints, original ? `Full path of the entry page in the app: ${original}` : undefined].filter(
       (x): x is string => Boolean(x),
     );
-    if (parts.length > 0) area.hints = parts.join('\n\n');
+    if (parts.length === 0) throw new Error(`writeWorkdir: level 'hinted' for ${o.c.id} but no hint text was given`);
+    area.hints = parts.join('\n\n');
   }
   const cfg = {
     app: { base_url: o.url },

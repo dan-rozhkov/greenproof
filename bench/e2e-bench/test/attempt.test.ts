@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { parse, stringify } from 'yaml';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { replayEnv, type AttemptRecord, runExplore, runHunt, runRegress, workdirName, type AttemptDeps } from '../src/attempt.ts';
 import type { SpawnFn } from '../src/host.ts';
-import { appendRecord, doneKeys, readRecords } from '../src/ledger.ts';
+import { appendRecord, doneKeys, latestValid, readRecords } from '../src/ledger.ts';
 import type { ManifestCase } from '../src/source.ts';
 import { acceptAllDrafts, writeWorkdir } from '../src/workdir.ts';
 
@@ -38,11 +38,24 @@ const report = (replay: boolean, findings: number) => ({
   findings: Array.from({ length: findings }, (_, i) => ({ id: `F${i}`, law: 'L1', expected: 'e', actual: 'a', status: 'new' })),
 });
 
-type ExploreCall = { dir: string; args: string[]; env: NodeJS.ProcessEnv | undefined; cfg: string; laws?: string };
+type ExploreCall = { dir: string; args: string[]; env: NodeJS.ProcessEnv | undefined; cfg: string; laws?: string; stale: boolean };
 
 /** Fake spawn for `node greenproof.js explore …`: first non-replay run exits 4 and writes draft laws, later runs exit 0. */
-function fakeSpawn(opts: { exits?: number[]; log: string[] }) {
+type FakeOpts = {
+  exits?: number[];
+  log: string[];
+  /** Replaces stdout of every run. */
+  stdout?: string;
+  stderr?: string;
+  /** The child never exits on its own; SIGTERM is ignored, SIGKILL closes it. */
+  hang?: boolean;
+  /** Written to out/explore/case/oracle-report.json. */
+  reportFile?: unknown;
+};
+
+function fakeSpawn(opts: FakeOpts) {
   const calls: ExploreCall[] = [];
+  const signals: string[] = [];
   let n = 0;
   const spawn: SpawnFn = (_cmd, args, o) => {
     opts.log.push('explore');
@@ -52,6 +65,7 @@ function fakeSpawn(opts: { exits?: number[]; log: string[] }) {
       args,
       env: o.env,
       cfg: readFileSync(join(o.cwd, 'greenproof.yml'), 'utf8'),
+      stale: existsSync(join(o.cwd, 'STALE')),
       ...(existsSync(lawsPath) ? { laws: readFileSync(lawsPath, 'utf8') } : {}),
     });
     const replay = args.includes('--replay');
@@ -64,17 +78,26 @@ function fakeSpawn(opts: { exits?: number[]; log: string[] }) {
     mkdirSync(join(o.cwd, 'out'), { recursive: true });
     writeFileSync(join(o.cwd, 'out/report.json'), '{}');
     writeFileSync(join(o.cwd, 'out/report.html'), '<html>');
-    const proc = new EventEmitter() as EventEmitter & { stdout: PassThrough; stderr: PassThrough; kill(): boolean };
+    const proc = new EventEmitter() as EventEmitter & { stdout: PassThrough; stderr: PassThrough; kill(sig?: string): boolean };
     proc.stdout = new PassThrough();
     proc.stderr = new PassThrough();
-    proc.kill = () => true;
+    proc.kill = (sig?: string) => {
+      signals.push(sig ?? 'SIGTERM');
+      if (sig === 'SIGKILL') queueMicrotask(() => proc.emit('close', null));
+      return true;
+    };
+    if (opts.reportFile !== undefined) {
+      mkdirSync(join(o.cwd, 'out/explore/case'), { recursive: true });
+      writeFileSync(join(o.cwd, 'out/explore/case/oracle-report.json'), JSON.stringify(opts.reportFile));
+    }
     queueMicrotask(() => {
-      proc.stdout.write(JSON.stringify(report(replay, exit === 0 && !replay ? 1 : 0)) + '\n');
-      setTimeout(() => proc.emit('close', exit), 1);
+      proc.stdout.write(opts.stdout ?? JSON.stringify(report(replay, exit === 0 && !replay ? 1 : 0), null, 2) + '\n');
+      if (opts.stderr) proc.stderr.write(opts.stderr);
+      if (!opts.hang) setTimeout(() => proc.emit('close', exit), 1);
     });
     return proc;
   };
-  return { spawn, calls };
+  return { spawn, calls, signals };
 }
 
 function deps(log: string[], spawn: SpawnFn, extra: Partial<AttemptDeps> = {}): AttemptDeps {
@@ -147,6 +170,84 @@ describe('runHunt', () => {
     const r = await runHunt('/bench', c, 'buggy', 'blind', 1, deps(log, f.spawn, { startCase: async () => { throw new Error('boom'); } }));
     expect(r.valid).toBe(false);
     expect(r.invalidReason).toMatch(/boot: boom/);
+  });
+});
+
+describe('review fixes', () => {
+  it('exit 1 with an oracle report is valid and counted as is', async () => {
+    const log: string[] = [];
+    const f = fakeSpawn({ log, exits: [4, 1] });
+    const r = await runHunt('/bench', c, 'buggy', 'blind', 1, deps(log, f.spawn));
+    expect(r.valid).toBe(true);
+    expect(r.exit).toBe(1);
+  });
+
+  it('a run without an oracle report is invalid ("no oracle report")', async () => {
+    const log: string[] = [];
+    const f = fakeSpawn({ log, exits: [4, 0], stdout: JSON.stringify({ kind: 'laws', laws: [] }) });
+    const r = await runHunt('/bench', c, 'buggy', 'blind', 1, deps(log, f.spawn));
+    expect(r.valid).toBe(false);
+    expect(r.invalidReason).toBe('no oracle report');
+    expect(log).toContain('stop:buggy');
+  });
+
+  it('prefers out/explore/case/oracle-report.json over stdout', async () => {
+    const log: string[] = [];
+    const file = { ...report(false, 3) };
+    const f = fakeSpawn({ log, exits: [0], reportFile: file, stdout: 'not json at all' });
+    const r = await runHunt('/bench', c, 'buggy', 'blind', 1, deps(log, f.spawn));
+    expect(r.valid).toBe(true);
+    expect(r.findings).toHaveLength(3);
+  });
+
+  it('puts a stderr tail into invalidReason and keeps only the last lines', async () => {
+    const log: string[] = [];
+    const lines = Array.from({ length: 200 }, (_, i) => `line ${i}`).join('\n') + '\n';
+    const f = fakeSpawn({ log, exits: [2], stderr: lines });
+    const r = await runHunt('/bench', c, 'buggy', 'blind', 1, deps(log, f.spawn));
+    expect(r.valid).toBe(false);
+    expect(r.invalidReason).toContain('line 199');
+    expect(r.invalidReason).not.toContain('line 100');
+  });
+
+  it('kills a hung explore (SIGTERM, then SIGKILL), reports a timeout and stops the host', async () => {
+    const log: string[] = [];
+    const f = fakeSpawn({ log, hang: true });
+    const r = await runHunt('/bench', c, 'buggy', 'blind', 1, deps(log, f.spawn, { exploreTimeoutMs: 20, killGraceMs: 10 }));
+    expect(r.valid).toBe(false);
+    expect(r.invalidReason).toBe('explore timeout');
+    expect(f.signals).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(log.at(-1)).toBe('stop:buggy');
+  });
+
+  it('removes a stale workdir before a hunt', async () => {
+    const log: string[] = [];
+    const f = fakeSpawn({ log });
+    const d = deps(log, f.spawn);
+    const key = 'x-case|buggy|blind|hunt|m/test|1';
+    const dir = join(d.workRoot, workdirName(key));
+    mkdirSync(join(dir, 'greenproof/laws'), { recursive: true });
+    writeFileSync(join(dir, 'greenproof/laws/case.yml'), stringify({ area: 'case', laws: [{ id: 'OLD', status: 'accepted' }] }));
+    writeFileSync(join(dir, 'STALE'), 'x');
+    await runHunt('/bench', c, 'buggy', 'blind', 1, d);
+    expect(f.calls[0]!.stale).toBe(false);
+    expect(f.calls[0]!.laws).toBeUndefined();
+  });
+
+  it('removes a stale replay workdir before the regress copy', async () => {
+    const log: string[] = [];
+    const f = fakeSpawn({ log });
+    const d = deps(log, f.spawn);
+    const dir = join(d.workRoot, workdirName('x-case|buggy|blind|regress|m/test|1'));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'STALE'), 'x');
+    await runRegress('/bench', c, 'blind', 1, d);
+    const replay = f.calls.find((x) => x.args.includes('--replay') && x.dir === dir)!;
+    expect(replay.stale).toBe(false);
+  });
+
+  it("hinted level without hint text throws", async () => {
+    await expect(writeWorkdir(join(tmp, 'nh'), { c, url: 'http://h:1', level: 'hinted', repoRoot: '/repo' })).rejects.toThrow(/hinted/);
   });
 });
 
@@ -264,6 +365,32 @@ describe('workdir', () => {
       storage_state_command: 'node /repo/bench/e2e-bench/logins/login.ts ghost /repo/bench/e2e-bench/results/state/ghost.json',
       storage_state: '/repo/bench/e2e-bench/results/state/ghost.json',
     });
+  });
+});
+
+describe('ledger dedupe', () => {
+  const rec = (key: string, valid: boolean, spentUsd = 0): AttemptRecord => ({
+    key, caseId: 'a', variant: 'clean', level: 'blind', mode: 'regress', repeat: 1, model: 'm', valid, exit: 0,
+    findings: [], laws: 0, blindLaws: 0, spentUsd, durationMs: 1, finishedAt: 'now',
+  });
+
+  it('latestValid: the last valid record per key wins, an invalid one never replaces a valid one', () => {
+    const out = latestValid([rec('k', true, 1), rec('k', false), rec('k', true, 2), rec('j', false, 5), rec('j', false, 6)]);
+    expect(out.map((r) => [r.key, r.valid, r.spentUsd])).toEqual([['k', true, 2], ['j', false, 6]]);
+  });
+
+  it('readRecords dedupes and skips unreadable lines with a warning', () => {
+    const p = join(tmp, 'dup.jsonl');
+    appendRecord(p, rec('k', true, 1));
+    writeFileSync(p, readFileSync(p, 'utf8') + '{broken\n');
+    appendRecord(p, rec('k', true, 2));
+    const warn = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const rs = readRecords(p);
+    expect(rs).toHaveLength(1);
+    expect(rs[0]!.spentUsd).toBe(2);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(':2:'));
+    warn.mockRestore();
+    expect([...doneKeys(p)]).toEqual(['k']);
   });
 });
 

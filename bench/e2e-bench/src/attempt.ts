@@ -1,6 +1,6 @@
 // One explore attempt on an e2e-bench case: hunt (model builds and accepts laws) and regress (replay on other variants).
 import { createHash } from 'node:crypto';
-import { cp, mkdir, readdir, rm } from 'node:fs/promises';
+import { cp, mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { OracleReport } from '@greenproof/explore';
@@ -57,6 +57,9 @@ export type AttemptDeps = {
   repoRoot?: string;
   cli?: string;
   env?: NodeJS.ProcessEnv;
+  /** Per `explore` run; default 45 min. */
+  exploreTimeoutMs?: number;
+  killGraceMs?: number;
 };
 
 const defaultSpawn: SpawnFn = (cmd, args, opts) =>
@@ -72,43 +75,99 @@ export function replayEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return out;
 }
 
+export const EXPLORE_TIMEOUT_MS = 45 * 60_000;
+const STDERR_LINES = 40;
+
+export type ExploreResult = { exit: number; report?: OracleReport; stderrTail?: string; timedOut?: boolean };
+
+function parseReport(text: string): OracleReport | undefined {
+  const t = text.trim();
+  for (const cand of [t, t.split('\n').at(-1) ?? '']) {
+    try {
+      const j = JSON.parse(cand) as OracleReport;
+      if (j && typeof j === 'object' && j.kind === 'oracle') return j;
+    } catch {
+      // try the next candidate
+    }
+  }
+  return undefined;
+}
+
+/** Runs `explore` once. The oracle report is read from out/explore/<area>/oracle-report.json, with stdout as the fallback. */
 export async function runExplore(
   dir: string,
-  opts: { replay?: boolean; cli?: string; spawn?: SpawnFn; env?: NodeJS.ProcessEnv } = {},
-): Promise<{ exit: number; report?: OracleReport }> {
+  opts: { replay?: boolean; cli?: string; spawn?: SpawnFn; env?: NodeJS.ProcessEnv; timeoutMs?: number; killGraceMs?: number } = {},
+): Promise<ExploreResult> {
   const spawn = opts.spawn ?? defaultSpawn;
   const cli = opts.cli ?? join(REPO_ROOT, 'apps/cli/bin/greenproof.js');
   const baseEnv = opts.env ?? process.env;
   const env = opts.replay ? replayEnv(baseEnv) : baseEnv;
+  const timeoutMs = opts.timeoutMs ?? EXPLORE_TIMEOUT_MS;
+  const grace = opts.killGraceMs ?? 10_000;
+  const reportFile = join(dir, 'out', 'explore', AREA, 'oracle-report.json');
+  // A report left by an earlier run in this folder must not be mistaken for this run's.
+  await rm(reportFile, { force: true });
   const args = [cli, 'explore', AREA, dir, '--json', '--out', join(dir, 'out'), ...(opts.replay ? ['--replay'] : [])];
-  return new Promise((res) => {
+  return new Promise((resolveRun) => {
     let out = '';
-    let p;
+    const errLines: string[] = [];
+    let errBuf = '';
+    let done = false;
+    let timedOut = false;
+    let timer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    const tail = (): string | undefined => {
+      const all = errBuf ? [...errLines, errBuf] : errLines;
+      return all.length > 0 ? all.slice(-STDERR_LINES).join('\n') : undefined;
+    };
+    const finish = (r: ExploreResult) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      const st = tail();
+      resolveRun({ ...r, ...(st ? { stderrTail: st } : {}) });
+    };
+    let p: ReturnType<SpawnFn>;
     try {
       p = spawn('node', args, { cwd: dir, env });
     } catch {
-      res({ exit: 2 });
+      finish({ exit: 2 });
       return;
     }
     p.stdout?.on('data', (d) => (out += d));
-    p.on('error', () => res({ exit: 2 }));
-    p.on('close', (code) => {
-      const exit = code ?? 2;
-      let report: OracleReport | undefined;
-      const text = out.trim();
-      for (const cand of [text, text.split('\n').at(-1) ?? '']) {
-        try {
-          const j = JSON.parse(cand) as OracleReport;
-          if (j && typeof j === 'object' && j.kind === 'oracle') {
-            report = j;
-            break;
-          }
-        } catch {
-          // try the next candidate
-        }
+    // stderr is a pipe: always drain it, keep only the last lines.
+    p.stderr?.on('data', (d) => {
+      errBuf += d;
+      let i: number;
+      while ((i = errBuf.indexOf('\n')) >= 0) {
+        errLines.push(errBuf.slice(0, i));
+        errBuf = errBuf.slice(i + 1);
+        if (errLines.length > STDERR_LINES) errLines.shift();
       }
-      res(report ? { exit, report } : { exit });
     });
+    p.on('error', () => finish({ exit: 2 }));
+    p.on('close', (code) => {
+      void (async () => {
+        if (timedOut) return finish({ exit: 2, timedOut: true });
+        let report: OracleReport | undefined;
+        try {
+          report = parseReport(await readFile(reportFile, 'utf8'));
+        } catch {
+          // no file: fall back to stdout
+        }
+        report ??= parseReport(out);
+        finish({ exit: code ?? 2, ...(report ? { report } : {}) });
+      })();
+    });
+    timer = setTimeout(() => {
+      timedOut = true;
+      p.kill('SIGTERM');
+      killTimer = setTimeout(() => {
+        p.kill('SIGKILL');
+        finish({ exit: 2, timedOut: true });
+      }, grace);
+    }, timeoutMs);
   });
 }
 
@@ -151,6 +210,30 @@ async function readBenchOracle(x: Ctx): Promise<{ reached: boolean; oracleHolds:
   }
 }
 
+
+const withTail = (reason: string, tail?: string): string =>
+  tail ? `${reason} | stderr: ${tail.split('\n').filter(Boolean).slice(-5).join(' | ').slice(0, 400)}` : reason;
+
+const exploreOpts = (deps: AttemptDeps) => ({
+  ...(deps.cli ? { cli: deps.cli } : {}),
+  ...(deps.spawn ? { spawn: deps.spawn } : {}),
+  ...(deps.env ? { env: deps.env } : {}),
+  ...(deps.exploreTimeoutMs !== undefined ? { timeoutMs: deps.exploreTimeoutMs } : {}),
+  ...(deps.killGraceMs !== undefined ? { killGraceMs: deps.killGraceMs } : {}),
+});
+
+/**
+ * Why a run does not count, or undefined if it does. Only exit 2 (CLI error), a timeout and a missing
+ * oracle report make an attempt invalid; exit 1 or 5 with a report counts as is. Exit 4 means laws await review.
+ */
+function exploreProblem(r: ExploreResult, what: string, allowLaws = false): string | undefined {
+  if (r.timedOut) return 'explore timeout';
+  if (r.exit === 2) return `${what}: exit 2`;
+  if (allowLaws && r.exit === 4) return undefined;
+  if (!r.report) return 'no oracle report';
+  return undefined;
+}
+
 /** Removes everything in a workdir except out/report.json. */
 export async function cleanWorkdir(dir: string): Promise<void> {
   for (const e of await readdir(dir).catch(() => [] as string[])) {
@@ -166,8 +249,8 @@ export async function cleanWorkdir(dir: string): Promise<void> {
 async function hunt(x: Ctx, v: Variant, mode: Mode, dir: string): Promise<AttemptRecord> {
   const t0 = Date.now();
   const start = x.deps.startCase ?? realStartCase;
-  const invalid = (reason: string, exit = 2, report?: OracleReport) =>
-    toRecord(x, v, mode, t0, { exit, valid: false, invalidReason: reason, ...(report ? { report } : {}) });
+  const invalid = (reason: string, exit = 2, report?: OracleReport, stderrTail?: string) =>
+    toRecord(x, v, mode, t0, { exit, valid: false, invalidReason: withTail(reason, stderrTail), ...(report ? { report } : {}) });
   let host: Awaited<ReturnType<typeof realStartCase>>;
   try {
     host = await start(x.root, x.c, v, x.deps.spawn ? { spawn: x.deps.spawn } : {});
@@ -175,6 +258,8 @@ async function hunt(x: Ctx, v: Variant, mode: Mode, dir: string): Promise<Attemp
     return invalid(`boot: ${oneLine(e)}`);
   }
   try {
+    // A leftover folder from an interrupted attempt must not leak laws, stories or findings into this one.
+    await rm(dir, { recursive: true, force: true });
     await writeWorkdir(dir, {
       c: x.c,
       url: host.url,
@@ -182,14 +267,15 @@ async function hunt(x: Ctx, v: Variant, mode: Mode, dir: string): Promise<Attemp
       ...(x.deps.hints !== undefined ? { hints: x.deps.hints } : {}),
       repoRoot: x.deps.repoRoot ?? REPO_ROOT,
     });
-    const ex = { ...(x.deps.cli ? { cli: x.deps.cli } : {}), ...(x.deps.spawn ? { spawn: x.deps.spawn } : {}), ...(x.deps.env ? { env: x.deps.env } : {}) };
+    const ex = exploreOpts(x.deps);
     let r = await runExplore(dir, ex);
-    if (r.exit !== 4 && r.exit !== 0) return invalid(`explore exit ${r.exit}`, r.exit, r.report);
-    if (r.exit === 4) {
+    let bad = exploreProblem(r, 'explore', true);
+    if (!bad && r.exit === 4) {
       await acceptAllDrafts(dir);
       r = await runExplore(dir, ex);
-      if (r.exit !== 0) return invalid(`explore after accept: exit ${r.exit}`, r.exit, r.report);
+      bad = exploreProblem(r, 'explore after accept');
     }
+    if (bad) return invalid(bad, r.exit, r.report, r.stderrTail);
     const bench = await readBenchOracle(x);
     return toRecord(x, v, mode, t0, { exit: r.exit, ...(r.report ? { report: r.report } : {}), ...(bench ? { benchOracle: bench } : {}) });
   } catch (e) {
@@ -237,21 +323,25 @@ export async function runRegress(root: string, c: ManifestCase, level: Level, re
         continue;
       }
       try {
+        await rm(dir, { recursive: true, force: true });
         await mkdir(dir, { recursive: true });
         await cp(join(cleanDir, 'greenproof.yml'), join(dir, 'greenproof.yml'));
         await cp(join(cleanDir, 'greenproof'), join(dir, 'greenproof'), { recursive: true });
         await setBaseUrl(dir, host.url);
-        const r = await runExplore(dir, {
-          replay: true,
-          ...(deps.cli ? { cli: deps.cli } : {}),
-          ...(deps.spawn ? { spawn: deps.spawn } : {}),
-          ...(deps.env ? { env: deps.env } : {}),
-        });
-        if (r.exit !== 0) {
-          records.push(toRecord(x, v, 'regress', t0, { exit: r.exit, valid: false, invalidReason: `replay exit ${r.exit}`, ...(r.report ? { report: r.report } : {}) }));
+        const r = await runExplore(dir, { replay: true, ...exploreOpts(deps) });
+        const bad = exploreProblem(r, 'replay');
+        if (bad) {
+          records.push(
+            toRecord(x, v, 'regress', t0, {
+              exit: r.exit,
+              valid: false,
+              invalidReason: withTail(bad, r.stderrTail),
+              ...(r.report ? { report: r.report } : {}),
+            }),
+          );
         } else {
           const bench = await readBenchOracle(x);
-          records.push(toRecord(x, v, 'regress', t0, { exit: 0, ...(r.report ? { report: r.report } : {}), ...(bench ? { benchOracle: bench } : {}) }));
+          records.push(toRecord(x, v, 'regress', t0, { exit: r.exit, ...(r.report ? { report: r.report } : {}), ...(bench ? { benchOracle: bench } : {}) }));
         }
       } catch (e) {
         records.push(toRecord(x, v, 'regress', t0, { exit: 2, valid: false, invalidReason: `attempt: ${oneLine(e)}` }));
