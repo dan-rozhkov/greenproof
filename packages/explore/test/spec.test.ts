@@ -53,6 +53,13 @@ describe('findSpecs', () => {
     expect(r.excerpts).toEqual([]);
   });
 
+  it('never returns implementation files: the code under test is not a statement of what is right', async () => {
+    const root = fileURLToPath(new URL('./fixtures/spec-repo', import.meta.url));
+    const r = await findSpecs({ root, fields: [{ key: 'd', keywords: ['duration'] }] });
+    expect(r.excerpts.some((e) => e.kind === 'code')).toBe(false);
+    expect(r.excerpts.map((e) => e.file)).not.toContain('src/Utils/Duration.php');
+  });
+
   it('keeps one test file among the top even when docs and code score higher', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'spec-'));
     try {

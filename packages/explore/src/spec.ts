@@ -237,6 +237,8 @@ export async function findSpecs(opts: {
         }
         if (looksMinified(text)) return;
         const kind = kindOf(file);
+        // The implementation is what is under test, not a statement of what is right: a bug in it would become the rule.
+        if (kind === 'code') return;
         const parts = file.split('/');
         const base = parts[parts.length - 1]!.toLowerCase();
         const dirs = parts.slice(0, -1).join('/').toLowerCase();

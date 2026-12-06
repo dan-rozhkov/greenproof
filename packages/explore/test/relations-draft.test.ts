@@ -80,15 +80,18 @@ describe('draftRelations', () => {
     expect(bad.drafts).toHaveLength(0);
     expect(bad.dropped.map((d) => d.reason)).toEqual(['evidence-not-in-source', 'evidence-not-in-source']);
   });
-  it('evidence is checked against the named source only; tests, source files and hints are sources too', async () => {
+  it('evidence is checked against the named source only; tests and hints are sources, implementation files are not', async () => {
     const c: AreaContext = { ...ctx, spec: [], hints: 'Hours accept 3:24', tests: [{ file: 'a.spec.ts', text: "expect(parse('1.5')).toBe(5400)" }], source: [{ file: 'src/h.ts', text: 'const x = 1;' }] };
     const cap: { payload?: any } = {};
     const hints = await run([rel({ source: 'hints', evidence: 'Hours accept 3:24' })], undefined, [], cap, c);
     const test = await run([rel({ source: 'a.spec.ts', evidence: "expect(parse('1.5')).toBe(5400)" })], undefined, [], {}, c);
-    const wrong = await run([rel({ source: 'src/h.ts', evidence: 'Hours accept 3:24' })], undefined, [], {}, c);
-    expect([hints.drafts.length, test.drafts.length, wrong.drafts.length]).toEqual([1, 1, 0]);
+    const wrong = await run([rel({ source: 'a.spec.ts', evidence: 'Hours accept 3:24' })], undefined, [], {}, c);
+    const impl = await run([rel({ source: 'src/h.ts', evidence: 'const x = 1;' })], undefined, [], {}, c);
+    expect([hints.drafts.length, test.drafts.length, wrong.drafts.length, impl.drafts.length]).toEqual([1, 1, 0, 0]);
     expect(wrong.dropped).toEqual([{ text: rel().text, reason: 'evidence-not-in-source' }]);
-    expect(cap.payload.sources).toEqual(['a.spec.ts', 'src/h.ts', 'hints']);
+    expect(impl.dropped.map((d) => d.reason)).toEqual(['source-not-in-context']);
+    expect(cap.payload.sources).toEqual(['a.spec.ts', 'hints']);
+    expect(cap.payload.source).toBeUndefined();
   });
   it('a placeholder locator takes its keywords from the control name in the page aria', async () => {
     const root = fileURLToPath(new URL('./fixtures/spec-repo', import.meta.url));
