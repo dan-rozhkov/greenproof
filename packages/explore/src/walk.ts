@@ -1,8 +1,9 @@
 import { access } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { chromium, type BrowserContext, type Page, type Request } from 'playwright';
+import { chromium, type BrowserContext, type Page } from 'playwright';
 import { execCommand, matchGlob, secretEnvName } from '@greenproof/engine';
 import type { ExploreConfig, ForbidRule } from './config.js';
+import { attachCollector, type Sample } from './observe.js';
 
 export interface WalkPage { path: string; aria: string }
 export interface WalkResponse { method: string; path: string; status: number; contentType: string; json?: unknown }
@@ -32,12 +33,10 @@ export class LoginError extends Error {
 }
 
 const MAX_LINKS = 5;
-const MAX_JSON_BYTES = 64 * 1024;
 const LOGOUT_RE = /logout|sign.?out|выход|выйти|[?&]_method=delete\b/i;
-const SKIPPED_TYPES = new Set(['image', 'font', 'stylesheet', 'script', 'media']);
 
 /** Только `secret:<имя>` берётся из секретов, остальное — литерал. */
-function credential(value: string, what: string): string {
+export function credential(value: string, what: string): string {
   const m = /^secret:(.+)$/.exec(value);
   if (!m) return value;
   const name = m[1]!.trim();
@@ -46,7 +45,7 @@ function credential(value: string, what: string): string {
   return v;
 }
 
-function nameMatches(pattern: string, name: string): boolean {
+export function nameMatches(pattern: string, name: string): boolean {
   const m = /^\/(.+)\/([a-z]*)$/.exec(pattern);
   return m ? new RegExp(m[1]!, m[2]).test(name) : pattern === name;
 }
@@ -63,7 +62,7 @@ function forbidden(rules: ForbidRule[], link: { pathname: string; search: string
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 const oneLine = (e: unknown): string => String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 200);
 
-async function doLogin(page: Page, o: WalkOptions, origin: string): Promise<void> {
+export async function doLogin(page: Page, o: Pick<WalkOptions, 'login' | 'timeoutMs'>, origin: string): Promise<void> {
   const login = o.login;
   if (!login || !('form' in login)) return;
   const { form } = login;
@@ -109,8 +108,6 @@ async function snapshot(page: Page, o: WalkOptions): Promise<WalkPage> {
   return { path: new URL(page.url()).pathname, aria: await page.locator('body').ariaSnapshot({ timeout: o.timeoutMs }) };
 }
 
-interface Sample { seq: number; method: string; path: string; status?: number; contentType: string; json?: unknown }
-
 /** Образец на `METHOD path`: последний по порядку запросов среди 2xx с json, иначе последний с ответом. */
 function pickSamples(samples: Sample[]): WalkResponse[] {
   const groups = new Map<string, Sample[]>();
@@ -129,32 +126,38 @@ function pickSamples(samples: Sample[]): WalkResponse[] {
     });
 }
 
+/** Для `login.storage_state`: запускает `storage_state_command` (если есть) и возвращает путь к файлу; для формы — `undefined`. */
+export async function resolveStorageState(
+  o: Pick<WalkOptions, 'login' | 'dir' | 'baseUrl' | 'env' | 'timeoutMs' | 'secrets' | 'egressProxy'>,
+): Promise<string | undefined> {
+  if (!o.login || 'form' in o.login) return undefined;
+  try {
+    if (o.login.storage_state_command) {
+      const proxyEnv: Record<string, string> = o.egressProxy
+        ? { HTTP_PROXY: o.egressProxy, HTTPS_PROXY: o.egressProxy, http_proxy: o.egressProxy, https_proxy: o.egressProxy }
+        : {};
+      const res = await execCommand(o.login.storage_state_command, {
+        cwd: o.dir,
+        env: { ...o.env, ...proxyEnv, BASE_URL: o.baseUrl },
+        timeoutMs: o.timeoutMs,
+        secrets: o.secrets,
+      });
+      if (res.timedOut || res.exitCode !== 0) {
+        throw new Error(`storage_state_command завершилась с кодом ${res.exitCode}${res.timedOut ? ' (таймаут)' : ''}\n${res.output}`);
+      }
+    }
+    const storageState = resolve(o.dir, o.login.storage_state);
+    await access(storageState);
+    return storageState;
+  } catch (e) {
+    throw new LoginError(`Вход не удался: ${(e as Error).message}`, { cause: e });
+  }
+}
+
 /** Входит в приложение и обходит `entry` и до 5 ссылок с него; собирает снимки и JSON-ответы. */
 export async function walkArea(o: WalkOptions): Promise<WalkResult> {
   const origin = new URL(o.baseUrl).origin;
-  let storageState: string | undefined;
-  if (o.login && !('form' in o.login)) {
-    try {
-      if (o.login.storage_state_command) {
-        const proxyEnv: Record<string, string> = o.egressProxy
-          ? { HTTP_PROXY: o.egressProxy, HTTPS_PROXY: o.egressProxy, http_proxy: o.egressProxy, https_proxy: o.egressProxy }
-          : {};
-        const res = await execCommand(o.login.storage_state_command, {
-          cwd: o.dir,
-          env: { ...o.env, ...proxyEnv, BASE_URL: o.baseUrl },
-          timeoutMs: o.timeoutMs,
-          secrets: o.secrets,
-        });
-        if (res.timedOut || res.exitCode !== 0) {
-          throw new Error(`storage_state_command завершилась с кодом ${res.exitCode}${res.timedOut ? ' (таймаут)' : ''}\n${res.output}`);
-        }
-      }
-      storageState = resolve(o.dir, o.login.storage_state);
-      await access(storageState);
-    } catch (e) {
-      throw new LoginError(`Вход не удался: ${(e as Error).message}`, { cause: e });
-    }
-  }
+  const storageState = await resolveStorageState(o);
 
   const browser = await chromium.launch(o.egressProxy ? { proxy: { server: o.egressProxy } } : {});
   try {
@@ -170,33 +173,7 @@ export async function walkArea(o: WalkOptions): Promise<WalkResult> {
     }
 
     // Трафик входа в результат не попадает: слушатели ставятся после него.
-    const samples: Sample[] = [];
-    const byReq = new Map<Request, Sample>();
-    const pending: Promise<void>[] = [];
-    context.on('request', (req) => {
-      const url = new URL(req.url());
-      if (url.origin !== origin || SKIPPED_TYPES.has(req.resourceType())) return;
-      const s: Sample = { seq: samples.length, method: req.method(), path: url.pathname, contentType: '' };
-      samples.push(s);
-      byReq.set(req, s);
-    });
-    context.on('response', (resp) => {
-      const s = byReq.get(resp.request());
-      if (!s) return;
-      s.status = resp.status();
-      s.contentType = resp.headers()['content-type'] ?? '';
-      if (!s.contentType.includes('json')) return;
-      pending.push(
-        (async () => {
-          try {
-            const body = await resp.body();
-            if (body.length <= MAX_JSON_BYTES) s.json = JSON.parse(body.toString('utf8'));
-          } catch {
-            /* не JSON или тело недоступно — без json */
-          }
-        })(),
-      );
-    });
+    const collector = attachCollector(context, origin);
 
     const entryUrl = new URL(o.entry, origin);
     await page.goto(entryUrl.href, { timeout: o.timeoutMs });
@@ -241,10 +218,10 @@ export async function walkArea(o: WalkOptions): Promise<WalkResult> {
       }
     }
 
-    await Promise.all(pending);
+    await collector.settle();
     return {
       pages: [...pages.values()].sort((a, b) => cmp(a.path, b.path)),
-      responses: pickSamples(samples),
+      responses: pickSamples(collector.samples),
       skipped,
     };
   } finally {

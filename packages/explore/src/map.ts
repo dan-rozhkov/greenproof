@@ -38,7 +38,7 @@ export type LawDropped = Map<string, { observe: string; reason: string }[]>;
 
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
-function shifted(v: unknown): { ok: true; value: unknown } | { ok: false } {
+export function shifted(v: unknown): { ok: true; value: unknown } | { ok: false } {
   if (v === null || v === undefined) return { ok: false };
   if (typeof v === 'number') {
     if (v === 0) return { ok: true, value: 1 };
@@ -54,7 +54,7 @@ function shifted(v: unknown): { ok: true; value: unknown } | { ok: false } {
 }
 
 /** Как в `deriveCatalog` движка: числовые и uuid-сегменты → `*`. */
-function rulePath(path: string): string {
+export function rulePath(path: string): string {
   return '/' + normalizeUrlPath(path).split('/').filter((x) => x !== '').map((x) => (x === ':id' ? '*' : x)).join('/');
 }
 

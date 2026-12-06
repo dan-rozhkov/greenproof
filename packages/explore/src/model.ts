@@ -34,6 +34,8 @@ export type Transport = (body: {
   costUsd?: number;
   stop: 'end_turn' | 'refusal' | 'max_tokens';
   refusalCategory?: string;
+  /** Обрезано по лимиту, а текста ответа нет: всё ушло на рассуждения. */
+  reasoningOnly?: boolean;
 }>;
 
 export interface ModelClient {
@@ -226,7 +228,10 @@ export function createOpenAITransport(client?: OpenAILike): Transport {
       const refusal = choice?.message?.refusal;
       if (refusal) return { ...base, stop: 'refusal', refusalCategory: String(refusal).slice(0, 200) };
       if (choice?.finish_reason === 'content_filter') return { ...base, stop: 'refusal', refusalCategory: 'content_filter' };
-      if (choice?.finish_reason === 'length') return { ...base, stop: 'max_tokens' };
+      if (choice?.finish_reason === 'length') {
+        const content = typeof choice?.message?.content === 'string' ? choice.message.content : '';
+        return { ...base, stop: 'max_tokens', reasoningOnly: content.trim() === '' };
+      }
       const raw = typeof choice?.message?.content === 'string' ? choice.message.content : '';
       return { ...base, text: raw, stop: 'end_turn' };
     } catch (e) {
@@ -234,7 +239,10 @@ export function createOpenAITransport(client?: OpenAILike): Transport {
         throw new ModelAuthError(`Нет доступа к модели: задайте переменную ${b.apiKeyEnv ?? 'GREENPROOF_LLM_API_KEY'}`, { cause: e });
       }
       if (e instanceof OpenAI.PermissionDeniedError || e instanceof OpenAI.NotFoundError) {
-        throw new ModelAuthError(`Нет доступа к модели ${b.model}: ${scrub(e.message)}`, { cause: e });
+        const hint = /no endpoints found that can handle the requested parameters/i.test(e.message)
+          ? ' (провайдер не поддерживает параметры запроса: попробуйте structured: json_object или GREENPROOF_LLM_STRUCTURED=json_object)'
+          : '';
+        throw new ModelAuthError(`Нет доступа к модели ${b.model}: ${scrub(e.message)}${hint}`, { cause: e });
       }
       if (e instanceof OpenAI.BadRequestError || e instanceof OpenAI.UnprocessableEntityError) {
         throw new ModelConfigError(
@@ -322,6 +330,7 @@ export function createModelClient(opts: {
         throw new ModelBudgetError(`Лимит токенов модели исчерпан: потрачено ${tokens} из ${budgetTokens}`);
       }
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(req.purpose)) throw new Error(`Недопустимый purpose "${req.purpose}"`);
+      const maxTokens = opts.model.max_output_tokens ?? req.maxTokens ?? 16000;
       const user = JSON.stringify(redact(req.payload, opts.secrets), null, 2);
       const hash = createHash('sha256').update(req.system + user).digest('hex');
       const cassetteDir = process.env.GREENPROOF_MODEL_CASSETTE;
@@ -356,7 +365,7 @@ export function createModelClient(opts: {
           purpose: req.purpose,
           system: req.system,
           user,
-          maxTokens: req.maxTokens ?? 16000,
+          maxTokens,
           schema: req.schema as z.ZodType<unknown>,
           structured: opts.model.structured,
           reasoningEffort: opts.model.reasoning_effort,
@@ -374,7 +383,13 @@ export function createModelClient(opts: {
         if (r.stop === 'refusal') {
           throw new ModelRefusalError(`Модель отказалась отвечать${r.refusalCategory ? ` (${r.refusalCategory})` : ''}`);
         }
-        if (r.stop === 'max_tokens') throw new ModelOutputError('Ответ модели обрезан по лимиту токенов');
+        if (r.stop === 'max_tokens') {
+          throw new ModelOutputError(
+            r.reasoningOnly
+              ? `Ответ модели обрезан по лимиту токенов (${maxTokens}): весь лимит ушёл на рассуждения, ответа нет; попробуйте reasoning_effort: low или другую модель`
+              : 'Ответ модели обрезан по лимиту токенов',
+          );
+        }
         if (r.text !== undefined) {
           try {
             value = JSON.parse(r.text);

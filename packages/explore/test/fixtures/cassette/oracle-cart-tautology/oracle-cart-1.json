@@ -1,0 +1,8 @@
+{
+  "promptHash": "handwritten",
+  "value": {
+    "source": "// Тавтологичный оракул: «ожидаемый» итог берётся из того же ответа сервера, который проверяется.\nexport default {\n  initial(_obs: unknown) {\n    return {};\n  },\n  apply(state: unknown, _step: unknown, _obs: unknown) {\n    return state;\n  },\n  check(_state: unknown, obs: { aria: string; net: { method: string; path: string; json?: any }[] }) {\n    const cart = [...obs.net].reverse().find((n) => n.method === 'GET' && n.path === '/api/cart' && n.json);\n    const m = /- status \"Итог\": \"?([^\"\\n]*)\"?/.exec(obs.aria);\n    if (!cart || !m) return [];\n    const want = String(cart.json.total);\n    if (m[1] === want) return [];\n    return [{ law: 'L1', expected: want, actual: m[1], facts: [{ kind: 'screen', role: 'status', name: 'Итог', expected: want, actual: m[1] }], evidence: [] }];\n  },\n};\n"
+  },
+  "inputTokens": 1000,
+  "outputTokens": 500
+}

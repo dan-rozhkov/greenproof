@@ -57,6 +57,56 @@ describe('loadExploreConfig', () => {
     expect(c.model).toMatchObject({ id: 'm1', base_url: 'https://openrouter.ai/api/v1', reasoning_effort: 'low', structured: 'json_object', price: { input: 1, output: 2 }, headers: { 'X-Title': 'gp' } });
   });
 
+  it('structured по умолчанию из GREENPROOF_LLM_STRUCTURED; конфиг важнее; без обоих json_schema; иное значение -> ошибка', () => {
+    const saved = process.env.GREENPROOF_LLM_STRUCTURED;
+    try {
+      delete process.env.GREENPROOF_LLM_STRUCTURED;
+      expect(loadExploreConfig({ areas: { a: { entry: '/a' } } }).model.structured).toBe('json_schema');
+      process.env.GREENPROOF_LLM_STRUCTURED = 'json_object';
+      expect(loadExploreConfig({ areas: { a: { entry: '/a' } } }).model.structured).toBe('json_object');
+      expect(loadExploreConfig({ areas: { a: { entry: '/a' } }, model: { structured: 'prompt' } }).model.structured).toBe('prompt');
+      process.env.GREENPROOF_LLM_STRUCTURED = 'xml';
+      expect(() => loadExploreConfig({ areas: { a: { entry: '/a' } } })).toThrow(/GREENPROOF_LLM_STRUCTURED/);
+    } finally {
+      if (saved === undefined) delete process.env.GREENPROOF_LLM_STRUCTURED; else process.env.GREENPROOF_LLM_STRUCTURED = saved;
+    }
+  });
+
+  it('reasoning_effort по умолчанию из GREENPROOF_LLM_REASONING_EFFORT; конфиг важнее; иное значение -> ошибка model', () => {
+    const saved = process.env.GREENPROOF_LLM_REASONING_EFFORT;
+    try {
+      process.env.GREENPROOF_LLM_REASONING_EFFORT = 'low';
+      expect(loadExploreConfig({ areas: { a: { entry: '/a' } } }).model.reasoning_effort).toBe('low');
+      expect(loadExploreConfig({ areas: { a: { entry: '/a' } }, model: { reasoning_effort: 'high' } }).model.reasoning_effort).toBe('high');
+      process.env.GREENPROOF_LLM_REASONING_EFFORT = 'max';
+      expect(() => loadExploreConfig({ areas: { a: { entry: '/a' } } })).toThrow(/GREENPROOF_LLM_REASONING_EFFORT/);
+      delete process.env.GREENPROOF_LLM_REASONING_EFFORT;
+      expect(loadExploreConfig({ areas: { a: { entry: '/a' } } }).model.reasoning_effort).toBeUndefined();
+    } finally {
+      if (saved === undefined) delete process.env.GREENPROOF_LLM_REASONING_EFFORT; else process.env.GREENPROOF_LLM_REASONING_EFFORT = saved;
+    }
+  });
+
+  it('max_output_tokens: из конфига или GREENPROOF_LLM_MAX_OUTPUT_TOKENS; конфиг важнее; мусор -> ошибка', () => {
+    const saved = process.env.GREENPROOF_LLM_MAX_OUTPUT_TOKENS;
+    const a = { areas: { a: { entry: '/a' } } };
+    try {
+      delete process.env.GREENPROOF_LLM_MAX_OUTPUT_TOKENS;
+      expect(loadExploreConfig(a).model.max_output_tokens).toBeUndefined();
+      expect(loadExploreConfig({ ...a, model: { max_output_tokens: 4000 } }).model.max_output_tokens).toBe(4000);
+      expect(() => loadExploreConfig({ ...a, model: { max_output_tokens: 0 } })).toThrow(/model/);
+      process.env.GREENPROOF_LLM_MAX_OUTPUT_TOKENS = '16384';
+      expect(loadExploreConfig(a).model.max_output_tokens).toBe(16384);
+      expect(loadExploreConfig({ ...a, model: { max_output_tokens: 4000 } }).model.max_output_tokens).toBe(4000);
+      for (const bad of ['abc', '0', '-5', '1.5']) {
+        process.env.GREENPROOF_LLM_MAX_OUTPUT_TOKENS = bad;
+        expect(() => loadExploreConfig(a)).toThrow(/GREENPROOF_LLM_MAX_OUTPUT_TOKENS/);
+      }
+    } finally {
+      if (saved === undefined) delete process.env.GREENPROOF_LLM_MAX_OUTPUT_TOKENS; else process.env.GREENPROOF_LLM_MAX_OUTPUT_TOKENS = saved;
+    }
+  });
+
   it('model: base_url и id по умолчанию из env; неизвестные ключи и effort xhigh отклоняются', () => {
     const saved = { u: process.env.GREENPROOF_LLM_BASE_URL, m: process.env.GREENPROOF_LLM_MODEL };
     process.env.GREENPROOF_LLM_BASE_URL = 'http://localhost:11434/v1';

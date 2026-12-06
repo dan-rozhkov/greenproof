@@ -1,0 +1,189 @@
+import { resolveJsonPath } from './draft.js';
+import type { Law, Observe } from './laws.js';
+import { parseObserveNet } from './laws.js';
+import { shifted } from './map.js';
+import type { CompiledOracle, Violation } from './oracle.js';
+import { checkStory } from './oracle.js';
+import type { NetEntry, Observation, Step } from './observe.js';
+
+export interface Corruption {
+  kind: 'single' | 'consistent';
+  apply(o: Observation[]): Observation[];
+}
+
+export type BlindReason = 'no-observes' | 'no-consistent-detected' | 'oracle-error';
+export interface SelfCheckRow { lawId: string; sighted: boolean; reason?: BlindReason }
+
+const JSON_PATH_PART = /\.(\w+)|\[(\d+)\]/g;
+const NUMBER_RE = /-?\d+(?:\.\d+)?/;
+export const SHIFT_MARK = 'greenproof-shifted';
+
+/** Копия JSON со значением по пути `$.a[0].b`; `undefined`, если пути нет. */
+function withValue(json: unknown, path: string, value: unknown): unknown {
+  const parts = [...path.slice(1).matchAll(JSON_PATH_PART)].map((m) => (m[2] !== undefined ? Number(m[2]) : m[1]!));
+  const clone = JSON.parse(JSON.stringify(json)) as unknown;
+  if (parts.length === 0) return value;
+  let cur: any = clone;
+  for (const p of parts.slice(0, -1)) {
+    if (cur === null || typeof cur !== 'object') return undefined;
+    cur = cur[p as never];
+  }
+  if (cur === null || typeof cur !== 'object') return undefined;
+  cur[parts.at(-1) as never] = value;
+  return clone;
+}
+
+function netMatches(n: NetEntry, method: string, path: string): boolean {
+  return n.method.toUpperCase() === method && n.path === path && n.json !== undefined;
+}
+
+interface NetChange { entry: number; original: unknown; value: unknown }
+
+/** Что менять в `net` наблюдения для факта `observe`: по записи на каждый подходящий ответ. */
+function netChanges(o: Observation, observe: { net: string; json: string }): NetChange[] {
+  const { method, path } = parseObserveNet(observe.net);
+  const out: NetChange[] = [];
+  o.net.forEach((n, entry) => {
+    if (!netMatches(n, method, path)) return;
+    const original = resolveJsonPath(n.json, observe.json);
+    if (original === undefined) return;
+    const s = shifted(original);
+    if (s.ok) out.push({ entry, original, value: s.value });
+  });
+  return out;
+}
+
+const escapeName = (name: string): string => name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+/** Строки блока элемента `- role "name"`: сама строка и вложенные (с большим отступом). */
+function findBlock(lines: string[], role: string, name: string): { start: number; end: number; prefixLen: number } | undefined {
+  const prefix = `- ${role} "${escapeName(name)}"`;
+  const start = lines.findIndex((l) => l.trimStart().startsWith(prefix));
+  if (start < 0) return undefined;
+  const indent = lines[start]!.length - lines[start]!.trimStart().length;
+  let end = start + 1;
+  while (end < lines.length && lines[end]!.length - lines[end]!.trimStart().length > indent) end++;
+  return { start, end, prefixLen: indent + prefix.length };
+}
+
+/** Меняет число в тексте элемента на экране (`from` → `to`, если задано и найдено; иначе первое число); без чисел — добавляет маркер. */
+function corruptScreen(aria: string, role: string, name: string, change?: { from: string; to: string }): string | undefined {
+  const lines = aria.split('\n');
+  const b = findBlock(lines, role, name);
+  if (!b) return undefined;
+  const first = lines[b.start]!;
+  const head = first.slice(0, b.prefixLen);
+  const rest = first.slice(b.prefixLen);
+  if (change && change.from !== '' && rest.includes(change.from)) {
+    lines[b.start] = head + rest.split(change.from).join(change.to);
+    return lines.join('\n');
+  }
+  for (let i = b.start; i < b.end; i++) {
+    const text = i === b.start ? rest : lines[i]!;
+    const m = NUMBER_RE.exec(text);
+    if (!m) continue;
+    const s = shifted(Number(m[0]));
+    if (!s.ok) continue;
+    const replaced = text.slice(0, m.index) + String(s.value) + text.slice(m.index + m[0].length);
+    lines[i] = i === b.start ? head + replaced : replaced;
+    return lines.join('\n');
+  }
+  lines[b.start] = `${head}: "${SHIFT_MARK}"`;
+  return lines.join('\n');
+}
+
+const asText = (v: unknown): string => (typeof v === 'string' ? v : JSON.stringify(v));
+
+function applyNet(o: Observation, observe: { net: string; json: string }): { obs: Observation; changes: NetChange[] } {
+  const changes = netChanges(o, observe);
+  if (changes.length === 0) return { obs: o, changes };
+  const net = o.net.slice();
+  for (const c of changes) {
+    const n = net[c.entry]!;
+    net[c.entry] = { ...n, json: withValue(n.json, observe.json, c.value) };
+  }
+  return { obs: { ...o, net }, changes };
+}
+
+function applyScreen(o: Observation, observe: { screen: { role: string; name: string } }, link?: NetChange): Observation {
+  const aria = corruptScreen(o.aria, observe.screen.role, observe.screen.name, link ? { from: asText(link.original), to: asText(link.value) } : undefined);
+  return aria === undefined ? o : { ...o, aria };
+}
+
+function applicable(o: Observe, recorded: Observation[]): boolean {
+  if ('net' in o) return recorded.some((r) => netChanges(r, o).length > 0);
+  return recorded.some((r) => findBlock(r.aria.split('\n'), o.screen.role, o.screen.name) !== undefined);
+}
+
+/**
+ * Порчи наблюдения (не приложения) по `observes` закона.
+ * `single` — один источник: число в JSON или текст на экране. `consistent` — все источники сразу, как при настоящем баге:
+ * ответ сервера и экран согласны друг с другом, но не с моделью. Порча — чистая функция над записанным наблюдением.
+ */
+export function corruptions(law: Law, recorded: Observation[]): Corruption[] {
+  const observes = law.observes.filter((o) => applicable(o, recorded));
+  const out: Corruption[] = [];
+  for (const o of observes) {
+    out.push({
+      kind: 'single',
+      apply: (obs) => obs.map((x) => ('net' in o ? applyNet(x, o).obs : applyScreen(x, o))),
+    });
+  }
+  if (observes.length > 0) {
+    out.push({
+      kind: 'consistent',
+      apply: (obs) =>
+        obs.map((x) => {
+          let cur = x;
+          let link: NetChange | undefined;
+          for (const o of observes) {
+            if (!('net' in o)) continue;
+            const r = applyNet(cur, o);
+            cur = r.obs;
+            link ??= r.changes[0];
+          }
+          for (const o of observes) if (!('net' in o)) cur = applyScreen(cur, o, link);
+          return cur;
+        }),
+    });
+  }
+  return out;
+}
+
+type Vio = Violation & { step: number };
+const slot = (v: Vio): string => `${v.step}|${v.law}`;
+
+/**
+ * Нарушение «новое» относительно записи: на этом шаге по закону раньше нарушений не было, либо ожидание то же,
+ * а факт изменился вслед за порчей (модель не зависит от порченого источника). Если поменялось и ожидание, оракул
+ * лишь пересчитал его из порченых данных, то есть тавтологичен, и зрячим не считается.
+ */
+function isNew(v: Vio, baseline: Map<string, Vio[]>): boolean {
+  const old = baseline.get(slot(v));
+  if (!old) return true;
+  return old.some((b) => b.expected === v.expected) && !old.some((b) => b.actual === v.actual);
+}
+
+/**
+ * Закон зрячий, если оракул заметил хотя бы одну согласованную порчу (новое нарушение этого закона по сравнению с записью).
+ * Законы без `observes` слепые по построению.
+ */
+export function selfCheck(
+  oracle: CompiledOracle,
+  laws: Law[],
+  story: { steps: Step[]; observations: Observation[] },
+): SelfCheckRow[] {
+  const base = checkStory(oracle, story.steps, story.observations);
+  return laws.map((law): SelfCheckRow => {
+    if (law.observes.length === 0) return { lawId: law.id, sighted: false, reason: 'no-observes' };
+    if (base.error !== undefined) return { lawId: law.id, sighted: false, reason: 'oracle-error' };
+    const known = new Map<string, Vio[]>();
+    for (const v of base.violations.filter((x) => x.law === law.id)) known.set(slot(v), [...(known.get(slot(v)) ?? []), v]);
+    for (const c of corruptions(law, story.observations).filter((x) => x.kind === 'consistent')) {
+      const res = checkStory(oracle, story.steps, c.apply(story.observations));
+      if (res.error !== undefined) return { lawId: law.id, sighted: false, reason: 'oracle-error' };
+      if (res.violations.some((v) => v.law === law.id && isNew(v, known))) return { lawId: law.id, sighted: true };
+    }
+    return { lawId: law.id, sighted: false, reason: 'no-consistent-detected' };
+  });
+}

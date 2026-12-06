@@ -1,7 +1,6 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '@greenproof/engine';
 import { runLawMap } from '../src/map.js';
@@ -10,15 +9,23 @@ import type { Law } from '../src/laws.js';
 // @ts-expect-error: фикстура на чистом JS без типов
 import { startDemoApp } from '../../../fixtures/demo-app/server.mjs';
 
-const suiteDir = fileURLToPath(new URL('../../../fixtures/suite-playwright', import.meta.url));
+// @ts-expect-error: фикстура на чистом JS без типов
+import { copySuite } from '../../../fixtures/suite-copy.mjs';
+
+// Своя копия набора: другие файлы e2e гоняют его параллельно и затирают reports/junit.xml.
+let suite: { dir: string; remove(): Promise<void> };
+let suiteDir: string;
 
 let app: { url: string; stop(): Promise<void> };
 let work: string;
 beforeAll(async () => {
+  suite = await copySuite('suite-playwright');
+  suiteDir = suite.dir;
   app = await startDemoApp(0);
   work = await mkdtemp(join(tmpdir(), 'greenproof-map-'));
 });
 afterAll(async () => {
+  await suite?.remove();
   await app?.stop();
   vi.unstubAllEnvs();
   if (work) await rm(work, { recursive: true, force: true });

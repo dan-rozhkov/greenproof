@@ -11,19 +11,25 @@ import { ReportSchema, type Report } from '../src/report/model.js';
 import { stripVolatile } from '../src/report/verdict.js';
 // @ts-expect-error plain ESM without types
 import { startDemoApp } from '../../../fixtures/demo-app/server.mjs';
+// @ts-expect-error plain ESM without types
+import { copySuite } from '../../../fixtures/suite-copy.mjs';
 
-const fixtureDir = (n: string) => fileURLToPath(new URL(`../../../fixtures/${n}`, import.meta.url));
+// Свои копии наборов: другие файлы e2e гоняют те же наборы параллельно и затирают reports/junit.xml.
+const copies = new Map<string, { dir: string; remove(): Promise<void> }>();
+const fixtureDir = (n: string) => copies.get(n)?.dir ?? fileURLToPath(new URL(`../../../fixtures/${n}`, import.meta.url));
 
 let app: { url: string; stop(): Promise<void> };
 let work: string;
 beforeAll(async () => {
   app = await startDemoApp(0);
   work = await mkdtemp(join(tmpdir(), 'greenproof-e2e-'));
+  for (const n of ['suite-playwright', 'suite-node']) copies.set(n, await copySuite(n));
 });
 afterAll(async () => {
   await app?.stop();
   vi.unstubAllEnvs();
   if (work) await rm(work, { recursive: true, force: true });
+  for (const c of copies.values()) await c.remove();
 });
 
 const rules: CorruptionRule[] = [
