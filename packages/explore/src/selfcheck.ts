@@ -259,11 +259,11 @@ export function selfCheck(
     const mine = relRes.slice(at1, at1 + variants.length);
     at1 += variants.length;
     if (variants.length === 0) { verdict.set(law.id, blind(law.id, 'no-input-story')); continue; }
-    if (base!.error !== undefined) { verdict.set(law.id, blind(law.id, 'oracle-error')); continue; }
+    // relation violations come from host code, so they are present even when the sandbox run errored
     const k = new Map<string, Vio[]>();
     for (const v of base!.violations.filter((x) => x.law === law.id)) k.set(slot(v), [...(k.get(slot(v)) ?? []), v]);
     const ok = mine.filter((r) => r.error === undefined);
-    if (ok.some((r) => r.violations.some((v) => v.law === law.id && isNewRelation(v, k)))) verdict.set(law.id, { lawId: law.id, sighted: true });
+    if (mine.some((r) => r.violations.some((v) => v.law === law.id && isNewRelation(v, k)))) verdict.set(law.id, { lawId: law.id, sighted: true });
     else verdict.set(law.id, blind(law.id, ok.length === 0 ? 'oracle-error' : 'no-consistent-detected'));
   }
 

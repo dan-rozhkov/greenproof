@@ -413,4 +413,10 @@ describe('самопроверка законов-отношений', () => {
     const o = withRelations(await compileOracle(await src('cart-honest')), [withTable]);
     expect(selfCheck(o, [withTable], hoursStory)).toEqual([{ lawId: 'L1', sighted: true }]);
   });
+
+  it('relation stays sighted when the sandbox run throws: its violations come from code', async () => {
+    const withTable = rel({ expect: [{ value: '3.4', shown: '3:24' }, { value: '2', shown: '2:00' }] });
+    const o = withRelations(await compileOracle(`export default { initial() { return {}; }, apply(s: unknown) { return s; }, check() { throw new Error('boom'); } };`), [withTable]);
+    expect(selfCheck(o, [withTable], hoursStory)).toEqual([{ lawId: 'L1', sighted: true }]);
+  });
 });

@@ -50,6 +50,17 @@ describe('relationViolations', () => {
     expect(relationViolations(law(), rec('8.2', '- row "x"', '- gridcell "18:12"\n- gridcell "8:120"'))).toHaveLength(1);
   });
 
+  it('sentence punctuation does not block a match, a number continuing through it does', () => {
+    const ok = (aria: string): number => relationViolations(law(), rec('8.2', '- row "x"', aria)).length;
+    expect(ok('- text "Итого 8:12."')).toBe(0);
+    expect(ok('- text "8:12, 1:30"')).toBe(0);
+    expect(ok('- text ",8:12"')).toBe(0);
+    expect(ok('- text "8:12.5"')).toBe(1);
+    expect(ok('- text "1.8:12"')).toBe(1);
+    expect(ok('- text "18:12"')).toBe(1);
+    expect(ok('- text "8:120"')).toBe(1);
+  });
+
   it('counts growth: a token already on the screen before the fill does not count', () => {
     const before = '- gridcell "1:30"';
     expect(relationViolations(law(), rec('1.5', before, '- gridcell "1:30"\n- gridcell "1:30"'))).toEqual([]);

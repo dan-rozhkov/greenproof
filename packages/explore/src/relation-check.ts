@@ -10,8 +10,11 @@ const NOT_SEEN = 'не видно на экране';
 const MAX_GROWN = 5;
 
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-/** `text` as a standalone token: not glued to letters, digits or number separators (`18:12` is not `8:12`). */
-const tokenRe = (body: string): RegExp => new RegExp(`(?<![\\p{L}\\p{N}:.,])${body}(?![\\p{L}\\p{N}:.,])`, 'gu');
+/**
+ * `text` as a standalone token: not glued to letters or digits, and not continuing a number through `:`, `.` or `,`
+ * (`18:12`, `8:120`, `8:12.5`, `1.8:12` are not `8:12`). Sentence punctuation around it is fine: `8:12.` and `8:12, 1:30` count.
+ */
+const tokenRe = (body: string): RegExp => new RegExp(`(?<![\\p{L}\\p{N}])(?<![\\p{N}][:.,])${body}(?![\\p{L}\\p{N}])(?![:.,]\\p{N})`, 'gu');
 
 const tokens = (aria: string, re: RegExp): string[] => aria.match(re) ?? [];
 const tally = (xs: string[]): Map<string, number> => {

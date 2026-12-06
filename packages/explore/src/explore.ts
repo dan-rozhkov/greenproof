@@ -678,8 +678,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
 
     /** Swaps in the refreshed oracle: self-check, candidates and oracle errors are recomputed on the recorded walk and stories (no replay). */
     const adoptOracle = (adopted: CompiledOracle): void => {
-      let next = adopted;
-      next = withRelations(next, laws);
+      const next = withRelations(adopted, laws);
       c.oracle = next;
       // facts: as on the walk; relations: sighted only when sighted on at least one played recording, otherwise blind with
       // the most telling reason of the walk and the played recordings (input seen but corruption missed: no-consistent-detected)
