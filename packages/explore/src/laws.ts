@@ -157,10 +157,6 @@ export async function saveLaws(path: string, file: LawsFile): Promise<void> {
 const idNum = (id: string): number => Number(id.slice(1));
 const norm = (s: string): string => s.trim().toLowerCase();
 
-/**
- * Принятые и отклонённые законы остаются как есть, прежние черновики того же вида заменяются новыми.
- * Черновик с текстом принятого или отклонённого закона отбрасывается. Новые id идут после наибольшего из прежних.
- */
 export const isRelation = (l: Law): boolean => l.kind === 'relation';
 
 /** Accepted laws plus draft relations (drafts of facts are not active). */
@@ -168,6 +164,10 @@ export function activeLaws(laws: Law[]): Law[] {
   return laws.filter((l) => l.status === 'accepted' || (l.status === 'draft' && isRelation(l)));
 }
 
+/**
+ * Принятые и отклонённые законы остаются как есть, прежние черновики того же вида заменяются новыми.
+ * Черновик с текстом принятого или отклонённого закона отбрасывается. Новые id идут после наибольшего из прежних.
+ */
 export function mergeDraft(
   existing: LawsFile | null,
   area: string,

@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { draftLaws, resolveJsonPath } from '../src/draft.js';
+import { draftLaws, resolveJsonPath, snapshotLiterals, SYSTEM_PROMPT } from '../src/draft.js';
 import type { AreaContext } from '../src/context.js';
 import { createModelClient, ModelBudgetError, ModelRefusalError, type ModelClient } from '../src/model.js';
 
@@ -127,5 +127,53 @@ describe('draftLaws', () => {
     expect(resolveJsonPath(v, '$.a.x')).toBeUndefined();
     expect(resolveJsonPath(v, '$.a.b[1]')).toBeUndefined();
     expect(resolveJsonPath(v, '$')).toBe(v);
+  });
+});
+
+describe('snapshotLiterals', () => {
+  it('число из обхода — снимок', () => {
+    expect(snapshotLiterals('4139 с показываются как 1:08', '{"seconds":4139} cell "1:08"', '')).toEqual(['4139', '1:08']);
+  });
+  it('число из подсказки не снимок', () => {
+    expect(snapshotLiterals('4139 с показываются как 1:08', '{"seconds":4139} cell "1:08"', 'формат 1:08')).toEqual(['4139']);
+  });
+  it('одиночная цифра не литерал', () => {
+    expect(snapshotLiterals('флаг равен 1', '1', '')).toEqual([]);
+  });
+  it('даты', () => {
+    expect(snapshotLiterals('порядок 3/2/2025, 3/1/2025', '3/2/2025 3/1/2025', '')).toEqual(['3/2/2025', '3/1/2025']);
+  });
+});
+
+describe('draftLaws: снимки и unseen', () => {
+  const snapCtx: AreaContext = {
+    ...ctx,
+    hints: 'подсказка',
+    walk: { ...ctx.walk, responses: [{ method: 'GET', path: '/api/plan', status: 200, contentType: 'application/json', json: { plan: 'pro', seats: 4139 } }] },
+    sources: ['hints', 'walk:/x', 'walk:/dashboard'],
+  };
+  const law = (over: object) => ({ text: 'Мест 4139 в тарифе', endpoints: [], observes: [{ net: 'GET /api/plan', json: '$.seats' }], source: 'walk:/dashboard', ...over });
+
+  it('закон из обхода с литералом отброшен snapshot-literal', async () => {
+    const { drafts, dropped } = await draftLaws(snapCtx, fake([law({})]), 'dashboard');
+    expect(drafts).toEqual([]);
+    expect(dropped).toEqual([{ text: 'Мест 4139 в тарифе', reason: 'snapshot-literal' }]);
+  });
+  it('литерал в examples не отбрасывает закон', async () => {
+    const { drafts } = await draftLaws(snapCtx, fake([law({ text: 'Число мест показано', examples: ['4139 мест'] })]), 'dashboard');
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]!.examples).toEqual(['4139 мест']);
+  });
+  it('закон из hints с невиданным screen хранит его как unseen', async () => {
+    const screen = { role: 'button', name: 'Нет такой' };
+    const hint = await draftLaws(snapCtx, fake([law({ source: 'hints', text: 'Кнопка есть', observes: [{ screen }] })]), 'dashboard');
+    expect(hint.drafts[0]!.observes).toEqual([{ screen, unseen: true }]);
+    const walkLaw = await draftLaws(snapCtx, fake([law({ source: 'walk:/x', text: 'Кнопка есть', observes: [{ screen }] })]), 'dashboard');
+    expect(walkLaw.drafts).toEqual([]);
+    expect(walkLaw.droppedObserves).toEqual([{ law: 'Кнопка есть', observe: 'button "Нет такой"', reason: 'screen-not-observed' }]);
+  });
+  it('SYSTEM_PROMPT требует examples и исправленное приложение', () => {
+    expect(SYSTEM_PROMPT).toContain('examples');
+    expect(SYSTEM_PROMPT).toContain('исправленном приложении');
   });
 });

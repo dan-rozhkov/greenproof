@@ -19,6 +19,7 @@ const responseSchema = z.object({
         endpoints: z.array(z.string()),
         observes: z.array(observeSchema),
         source: z.string().min(1),
+        examples: z.array(z.string()).optional(),
       }),
     ),
 });
@@ -35,6 +36,8 @@ export const SYSTEM_PROMPT = `Ты помогаешь описать закон�
 - observes.screen — роль и имя элемента из снимков walk.pages[].aria.
 - endpoints — эндпоинты вида "METHOD /path", которых касается закон.
 - source — ровно одно значение из списка sources: путь файла теста или исходника, hints, openapi или walk:<путь страницы>.
+- Закон — правило, которое должно выполняться и в исправленном приложении, а не снимок увиденного. Конкретные значения из обхода (числа, времена, даты) в text не пиши: примеры кладут в examples (массив строк).
+- Не обобщай свойства набора данных («все записи X», «показано N записей», конкретный порядок дат): это не законы.
 - Закон без наблюдаемых фактов (observes) бесполезен: не предлагай такие.
 Ответ — JSON по схеме.`;
 
@@ -56,6 +59,19 @@ export function resolveJsonPath(value: unknown, path: string): unknown {
     if (cur === undefined) return undefined;
   }
   return cur;
+}
+
+const LITERAL_RE = /\d{1,4}[./-]\d{1,2}[./-]\d{2,4}|\d{1,3}:\d{2}|\d+(?:[.,]\d+)?/g;
+
+/** Literals (numbers of 2+ digits, times, dates) from `text` that occur in `walkText` but not in `otherText`. */
+export function snapshotLiterals(text: string, walkText: string, otherText: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(LITERAL_RE)) {
+    const lit = m[0];
+    if (lit.replace(/\D/g, '').length < 2 || out.includes(lit)) continue;
+    if (walkText.includes(lit) && !otherText.includes(lit)) out.push(lit);
+  }
+  return out;
 }
 
 export interface DroppedObserve { law: string; observe: string; reason: string }
@@ -91,6 +107,8 @@ export async function draftLaws(
 
   const allowed = new Set(ctx.sources);
   const observed = new Set(ctx.walk.responses.map((r) => `${r.method.toUpperCase()} ${r.path}`));
+  const walkText = JSON.stringify(ctx.walk.responses) + ctx.walk.pages.map((p) => p.aria).join('\n');
+  const otherText = JSON.stringify({ hints: ctx.hints, tests: ctx.tests, openapi: ctx.openapi, source: ctx.source });
   const drafts: Draft[] = [];
   const dropped: { text: string; reason: string }[] = [];
   const droppedObserves: DroppedObserve[] = [];
@@ -101,6 +119,11 @@ export async function draftLaws(
       dropped.push({ text: l.text, reason: 'source-not-in-context' });
       continue;
     }
+    const fromWalk = l.source.startsWith('walk:');
+    if (fromWalk && snapshotLiterals(l.text, walkText, otherText).length > 0) {
+      dropped.push({ text: l.text, reason: 'snapshot-literal' });
+      continue;
+    }
     const drop = (observe: string, reason: string): void => {
       droppedObserves.push({ law: l.text, observe, reason });
     };
@@ -109,6 +132,8 @@ export async function draftLaws(
       if ('screen' in o) {
         const label = `${o.screen.role} "${o.screen.name}"`;
         if (ctx.walk.pages.some((p) => ariaHas(p.aria, o.screen.role, o.screen.name))) observes.push(o);
+        // Expectations from hints, tests, etc. may name elements the walk never reached.
+        else if (!fromWalk) observes.push({ screen: o.screen, unseen: true });
         else drop(label, 'screen-not-observed');
         continue;
       }
@@ -138,7 +163,7 @@ export async function draftLaws(
       if (!observed.has(key)) drop(key, 'endpoint-not-observed');
       else if (!endpoints.includes(key)) endpoints.push(key);
     }
-    drafts.push({ text: l.text, endpoints, observes, source: l.source });
+    drafts.push({ text: l.text, endpoints, observes, source: l.source, ...(l.examples?.length ? { examples: l.examples } : {}) });
   }
   return { drafts, dropped, droppedObserves };
 }
