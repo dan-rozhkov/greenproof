@@ -22,7 +22,9 @@ export const TRUNCATED_MARK = '…[обрезано]';
 export const SKIPPED_TYPES = new Set(['image', 'font', 'stylesheet', 'script', 'media']);
 /** Потоки, которые не заканчиваются: тишину сети не ждут. */
 const STREAM_TYPES = new Set(['eventsource', 'websocket']);
-/** Запрос в полёте дольше этого считается долгим (SSE в worker, long poll) и тишину сети не держит. */
+/** Запросы данных: их ждём до таймаута, кроме потока событий (ответ `text/event-stream`). */
+const DATA_TYPES = new Set(['fetch', 'xhr']);
+/** Прочий запрос (скрипт shared worker, документ) в полёте дольше этого тишину сети не держит. */
 export const LONG_REQUEST_MS = 5000;
 
 /** Снимок экрана не длиннее лимита; обрезка помечается маркером. */
@@ -40,8 +42,9 @@ export interface Collector {
   settle(): Promise<void>;
   /**
    * Ждёт, пока нет запросов в полёте и новых запросов не было `quietMs`; не дольше `timeoutMs`.
-   * Потоки (eventsource, websocket) и запросы старше `LONG_REQUEST_MS` не считаются: иначе приложение
-   * с уведомлениями по SSE держит каждый шаг до таймаута.
+   * Не считаются: потоки (eventsource, websocket, fetch с ответом `text/event-stream`) и запросы не fetch/xhr
+   * старше `LONG_REQUEST_MS`; иначе приложение с уведомлениями по SSE держит каждый шаг до таймаута.
+   * Медленный fetch/xhr ждём до `timeoutMs`: его ответ нужен наблюдению.
    */
   idle(quietMs: number, timeoutMs: number): Promise<void>;
   since(mark: number): Sample[];
@@ -62,10 +65,12 @@ export function attachCollector(context: BrowserContext, origin: string, app: Ap
   const samples: Sample[] = [];
   const byReq = new Map<Request, Sample>();
   const pending: Promise<void>[] = [];
-  const inflight = new Map<Request, number>();
+  /** Запрос в полёте → время начала; `long` — может висеть вечно (не fetch/xhr). */
+  const inflight = new Map<Request, { started: number; long: boolean }>();
   let lastActivity = Date.now();
   context.on('request', (req) => {
-    if (!STREAM_TYPES.has(req.resourceType())) inflight.set(req, Date.now());
+    const type = req.resourceType();
+    if (!STREAM_TYPES.has(type)) inflight.set(req, { started: Date.now(), long: !DATA_TYPES.has(type) });
     lastActivity = Date.now();
     const url = new URL(req.url());
     if (!isAppRequest(url, origin, app) || SKIPPED_TYPES.has(req.resourceType())) return;
@@ -79,6 +84,8 @@ export function attachCollector(context: BrowserContext, origin: string, app: Ap
   context.on('requestfinished', finished);
   context.on('requestfailed', finished);
   context.on('response', (resp) => {
+    // Поток событий через fetch: заголовки пришли, тело не кончится — тишину сети не держит.
+    if ((resp.headers()['content-type'] ?? '').includes('text/event-stream')) inflight.delete(resp.request());
     const s = byReq.get(resp.request());
     if (!s) return;
     s.status = resp.status();
@@ -105,8 +112,12 @@ export function attachCollector(context: BrowserContext, origin: string, app: Ap
       const deadline = Date.now() + timeoutMs;
       const busy = (now: number): boolean => {
         if (now - lastActivity < quietMs) return true;
-        for (const started of inflight.values()) if (now - started < LONG_REQUEST_MS) return true;
-        return false;
+        let wait = false;
+        for (const [req, r] of inflight) {
+          if (!r.long || now - r.started < LONG_REQUEST_MS) wait = true;
+          else inflight.delete(req); // висящий скрипт или документ больше не ждём и не храним
+        }
+        return wait;
       };
       while (Date.now() < deadline && busy(Date.now())) await new Promise((r) => setTimeout(r, 25));
     },
