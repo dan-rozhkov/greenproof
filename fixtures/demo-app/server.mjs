@@ -152,7 +152,9 @@ function createHandler(fixed) {
         return send(res, 200, 'text/html; charset=utf-8', DASHBOARD_PAGE);
       case 'GET /cart':
         if (!hasSession(req)) return send(res, 302, 'text/plain', 'Found', { location: '/login' });
-        return send(res, 200, 'text/html; charset=utf-8', page);
+        // no-store: «Назад» всегда перезагружает страницу, а не достаёт её из bfcache. Иначе баг 3 (счётчик
+        // из sessionStorage при back_forward) виден или нет в зависимости от того, взял ли Chromium страницу из кэша.
+        return send(res, 200, 'text/html; charset=utf-8', page, { 'cache-control': 'no-store' });
       case 'GET /api/cart': return json(res, 200, view());
       case 'POST /api/cart/items': {
         const { sku } = await readBody(req);
@@ -182,12 +184,16 @@ function createHandler(fixed) {
   };
 }
 
-/** `fixed`: номера посеянных багов корзины, которые исправлены (по умолчанию из DEMO_FIXED=1,2,3). */
-export function startDemoApp(port = 0, { fixed } = {}) {
+/**
+ * `fixed`: номера посеянных багов корзины, которые исправлены (по умолчанию из DEMO_FIXED=1,2,3).
+ * `host`: адрес прослушивания. Контейнер на Linux видит хост через host-gateway (мост Docker), а не 127.0.0.1,
+ * поэтому тест воркера слушает 0.0.0.0; на macOS Docker Desktop пробрасывает и 127.0.0.1.
+ */
+export function startDemoApp(port = 0, { fixed, host = '127.0.0.1' } = {}) {
   return new Promise((resolve, reject) => {
     const server = createServer(createHandler(fixed ?? parseFixed(process.env.DEMO_FIXED)));
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', () => {
+    server.listen(port, host, () => {
       const { port: p } = server.address();
       resolve({
         url: `http://127.0.0.1:${p}`,

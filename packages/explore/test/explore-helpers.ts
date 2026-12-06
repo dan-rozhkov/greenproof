@@ -22,9 +22,11 @@ export const copies: string[] = [];
 /** Копия набора рядом с демо-приложением (путь reset `../demo-app/...` остаётся верным): explore пишет в неё greenproof/. */
 export async function suiteCopy(): Promise<string> {
   const dir = await mkdtemp(join(root, 'fixtures', '.tmp-explore-'));
-  await cp(join(root, 'fixtures/suite-playwright'), dir, {
+  const from = join(root, 'fixtures/suite-playwright');
+  // Путь относительно источника: в CI репозиторий лежит в .../greenproof/greenproof/, полный путь совпал бы с шаблоном.
+  await cp(from, dir, {
     recursive: true,
-    filter: (src) => !/[\\/](greenproof|reports|test-results|\.auth)([\\/]|$)/.test(src),
+    filter: (src) => !/[\\/](greenproof|reports|test-results|\.auth)([\\/]|$)/.test(src.slice(from.length)),
   });
   copies.push(dir);
   return dir;
