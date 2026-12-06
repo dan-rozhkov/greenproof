@@ -277,6 +277,7 @@ describe('explore: второй раунд историй', () => {
         return real.generate(req);
       },
       charge: (u) => real.charge(u),
+      exhausted: () => real.exhausted(),
       get spentUsd() { return real.spentUsd; },
       get spentTokens() { return real.spentTokens; },
       get costKnown() { return real.costKnown; },

@@ -66,6 +66,7 @@ export function cassetteModel(e: Env, name: string, extra: { budgetTokens?: numb
       return real.generate(req);
     },
     charge: (u) => real.charge(u),
+    exhausted: () => real.exhausted(),
     get spentUsd() { return real.spentUsd; },
     get spentTokens() { return real.spentTokens; },
     get costKnown() { return real.costKnown; },
@@ -98,6 +99,7 @@ export function modelFromDir(e: Env, dir: string, spy?: (req: unknown) => void):
       return real.generate(req);
     },
     charge: (u) => real.charge(u),
+    exhausted: () => real.exhausted(),
     get spentUsd() { return real.spentUsd; },
     get spentTokens() { return real.spentTokens; },
     get costKnown() { return real.costKnown; },

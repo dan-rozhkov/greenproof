@@ -49,28 +49,18 @@ export function createAgentModel(opts: {
       costUsd: costOf(meta),
     });
   };
-  // Бюджет уже исчерпан после прошлого вызова: следующий до модели не доходит.
-  let exhausted: ModelBudgetError | undefined;
-  const chargeOnce = (usage: Usage, meta: unknown): void => {
-    try {
-      charge(usage, meta);
-    } catch (e) {
-      if (e instanceof ModelBudgetError) exhausted = e;
-      throw e;
-    }
-  };
 
   return wrapLanguageModel({
     model: inner,
     middleware: {
       specificationVersion: 'v4',
       transformParams: async ({ params }) => {
-        if (exhausted) throw exhausted;
+        if (opts.client.exhausted()) throw new ModelBudgetError('Бюджет модели исчерпан: вызов агента не отправлен');
         return { ...params, prompt: maskSecretValues(params.prompt, opts.secrets) };
       },
       wrapGenerate: async ({ doGenerate }) => {
         const r = await doGenerate();
-        chargeOnce(r.usage, r.providerMetadata);
+        charge(r.usage, r.providerMetadata);
         return r;
       },
       wrapStream: async ({ doStream }) => {
@@ -78,7 +68,7 @@ export function createAgentModel(opts: {
         const stream = r.stream.pipeThrough(
           new TransformStream({
             transform(chunk, controller) {
-              if (chunk.type === 'finish') chargeOnce(chunk.usage, chunk.providerMetadata);
+              if (chunk.type === 'finish') charge(chunk.usage, chunk.providerMetadata);
               controller.enqueue(chunk);
             },
           }),

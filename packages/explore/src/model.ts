@@ -42,6 +42,8 @@ export interface ModelClient {
   generate<T>(req: { purpose: string; system: string; payload: unknown; schema: z.ZodType<T>; maxTokens?: number }): Promise<T>;
   /** Списывает чужой вызов (например, агента на AI SDK) с общего бюджета; бросает `ModelBudgetError`, если бюджет превышен. */
   charge(usage: { inputTokens: number; outputTokens: number; costUsd?: number }): void;
+  /** Бюджет ($ или токены) исчерпан: следующий вызов модели недопустим. */
+  exhausted(): boolean;
   /** Потрачено $ (только по вызовам, где стоимость известна). */
   readonly spentUsd: number;
   readonly spentTokens?: number;
@@ -320,16 +322,22 @@ export function createModelClient(opts: {
     }
   };
 
+  /** Бросает ModelBudgetError, если бюджет исчерпан (одна и та же граница для generate и charge). */
+  const check = (): void => {
+    if (costKnown && spent >= opts.budgetUsd) {
+      throw new ModelBudgetError(`Бюджет модели исчерпан: потрачено $${spent.toFixed(4)} из $${opts.budgetUsd}`);
+    }
+    if (tokens >= budgetTokens) {
+      throw new ModelBudgetError(`Лимит токенов модели исчерпан: потрачено ${tokens} из ${budgetTokens}`);
+    }
+  };
+
   return {
     charge(u) {
       account(u.inputTokens, u.outputTokens, u.costUsd);
-      if (costKnown && spent > opts.budgetUsd) {
-        throw new ModelBudgetError(`Бюджет модели исчерпан: потрачено $${spent.toFixed(4)} из $${opts.budgetUsd}`);
-      }
-      if (tokens > budgetTokens) {
-        throw new ModelBudgetError(`Лимит токенов модели исчерпан: потрачено ${tokens} из ${budgetTokens}`);
-      }
+      check();
     },
+    exhausted: () => (costKnown && spent >= opts.budgetUsd) || tokens >= budgetTokens,
     get spentUsd() {
       return spent;
     },
@@ -343,12 +351,7 @@ export function createModelClient(opts: {
       return warnings;
     },
     async generate<T>(req: { purpose: string; system: string; payload: unknown; schema: z.ZodType<T>; maxTokens?: number }): Promise<T> {
-      if (costKnown && spent >= opts.budgetUsd) {
-        throw new ModelBudgetError(`Бюджет модели исчерпан: потрачено $${spent.toFixed(4)} из $${opts.budgetUsd}`);
-      }
-      if (tokens >= budgetTokens) {
-        throw new ModelBudgetError(`Лимит токенов модели исчерпан: потрачено ${tokens} из ${budgetTokens}`);
-      }
+      check();
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(req.purpose)) throw new Error(`Недопустимый purpose "${req.purpose}"`);
       const maxTokens = opts.model.max_output_tokens ?? req.maxTokens ?? 16000;
       const user = JSON.stringify(redact(req.payload, opts.secrets), null, 2);

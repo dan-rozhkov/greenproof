@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateText } from 'ai';
+import { z } from 'zod';
 import { MockLanguageModelV3 } from 'ai/test';
 import { createAgentModel } from '../src/agent-model.js';
 import { ModelBudgetError, ModelConfigError, createModelClient } from '../src/model.js';
@@ -61,6 +62,28 @@ describe('createAgentModel', () => {
     const sent = JSON.stringify(base.doGenerateCalls[0]!.prompt);
     expect(sent).not.toContain('pw-secret-777');
     expect(sent).toContain('***');
+  });
+
+  it('файловая часть Uint8Array доходит до модели тем же объектом', async () => {
+    vi.stubEnv('GP_TEST_KEY', 'k');
+    const client = createModelClient({ model: cfg, budgetUsd: 5, secrets: [] });
+    const base = mock(1, 1);
+    const model = createAgentModel({ model: cfg, client, secrets: ['pw-secret-777'], baseModel: base });
+    const data = new Uint8Array([1, 2, 3]);
+    await generateText({ model, messages: [{ role: 'user', content: [{ type: 'text', text: 'x' }, { type: 'file', data, mediaType: 'image/png' }] }] });
+    const parts = base.doGenerateCalls[0]!.prompt.flatMap((m) => (Array.isArray(m.content) ? m.content : [])) as { type: string; data?: unknown }[];
+    expect(parts.find((p) => p.type === 'file')!.data).toBe(data);
+  });
+
+  it('бюджет, исчерпанный другим вызовом клиента, блокирует вызов агента до модели', async () => {
+    vi.stubEnv('GP_TEST_KEY', 'k');
+    const client = createModelClient({ model: cfg, budgetUsd: 5, budgetTokens: 100, secrets: [], transport: async () => ({ value: { a: 1 }, inputTokens: 100, outputTokens: 0, stop: 'end_turn' as const }) });
+    const base = mock(1, 1);
+    const model = createAgentModel({ model: cfg, client, secrets: [], baseModel: base });
+    await client.generate({ purpose: 'p', system: 's', payload: {}, schema: z.object({ a: z.number() }) });
+    expect(client.exhausted()).toBe(true);
+    await expect(generateText({ model, prompt: 'x' })).rejects.toBeInstanceOf(ModelBudgetError);
+    expect(base.doGenerateCalls).toHaveLength(0);
   });
 
   it('без base_url — ModelConfigError', () => {
