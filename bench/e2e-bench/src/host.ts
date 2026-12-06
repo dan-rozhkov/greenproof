@@ -15,9 +15,9 @@ export interface Proc {
   on(event: 'error', cb: (e: Error) => void): unknown;
   kill(signal?: NodeJS.Signals): boolean;
 }
-export type SpawnFn = (cmd: string, args: string[], opts: { cwd: string }) => Proc;
+export type SpawnFn = (cmd: string, args: string[], opts: { cwd: string; env?: NodeJS.ProcessEnv }) => Proc;
 
-const defaultSpawn: SpawnFn = (cmd, args, opts) => nodeSpawn(cmd, args, { cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+const defaultSpawn: SpawnFn = (cmd, args, opts) => nodeSpawn(cmd, args, { cwd: opts.cwd, ...(opts.env ? { env: opts.env } : {}), stdio: ['ignore', 'pipe', 'pipe'] });
 
 export const BOOT_TIMEOUT_MS = 900_000;
 const TAIL_LINES = 30;
