@@ -197,4 +197,10 @@ describe('правки по ревью', () => {
     expect(html).toContain('class="laws"');
     expect(html).toContain('overflow-wrap:anywhere');
   });
+
+  it('карта: пометка конфликта с законом-отношением', () => {
+    const r = base();
+    r.laws.push({ ...r.laws[0]!, id: 'L9', status: 'draft', kind: 'relation', conflicts: [r.laws[0]!.id], source: 'user<b>' });
+    expect(renderExploreHtml(r)).toContain(`противоречит L9 (источник user&lt;b&gt;)`);
+  });
 });

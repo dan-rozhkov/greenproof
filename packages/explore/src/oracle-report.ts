@@ -19,6 +19,8 @@ const law = z.object({
   source: z.string(),
   kind: z.literal('relation').optional(),
   conflicts: z.array(z.string()).optional(),
+  rule: z.string().optional(),
+  output: z.string().optional(),
 });
 
 const locator = z.union([
@@ -173,12 +175,17 @@ function factText(f: ReportFinding['facts'][number]): string {
     : `экран ${f.role} «${f.name}»: ожидалось «${f.expected}», показано «${f.actual}»`;
 }
 
-function findingHtml(f: ReportFinding): string {
+function findingHtml(f: ReportFinding, laws: z.input<typeof law>[]): string {
+  const l = laws.find((x) => x.id === f.law);
+  const lawInfo = l
+    ? `<p class="mut">Закон ${esc(l.id)}: ${esc(l.text)}${l.rule ? `<br>Правило: ${esc(l.rule)}` : ''}<br>Источник: ${esc(l.source)}</p>`
+    : '';
   const prov = f.provisional ? ' · <span class="mut">закон не принят</span>' : '';
   const steps = f.steps.map((s, i) => `<li${i === f.step ? ' aria-current="step"' : ''}>${esc(stepText(s))}${i === f.step ? ' <strong>← здесь расхождение</strong>' : ''}</li>`).join('');
   const facts = f.facts.map((x) => `<li>${esc(factText(x))}</li>`).join('');
   const ev = f.evidence.length ? `<p class="mut">Наблюдения: ${f.evidence.map(esc).join('; ')}</p>` : '';
   return `<article class="finding"><h3>${esc(f.id)} · закон ${esc(f.law)} · ${esc(STATUS_RU[f.status] ?? f.status)}${f.replay === 'regressed' ? ' · регрессия' : ''}${prov}</h3>
+${lawInfo}
 <p><strong>Ожидалось:</strong> ${esc(f.expected)}<br><strong>Получено:</strong> ${esc(f.actual)}</p>
 <p><strong>${esc(suiteText(f.suite))}</strong></p>
 <details open><summary>История ${esc(f.story)}</summary><ol>${steps}</ol></details>
@@ -196,15 +203,16 @@ export function renderOracleHtml(r: OracleReport): string {
     ? `модель ${esc(m.id)}: ${m.costKnown ? `$${m.spentUsd.toFixed(2)} из $${m.budgetUsd}` : 'стоимость неизвестна'}; ${esc(m.spentTokens)} токенов из ${esc(m.budgetTokens)}`
     : 'модель не вызывалась';
   const oracleLine = r.oracle.refreshed ? '<p class="mut">Оракул обновлён перед вторым раундом историй: учтены экраны, появившиеся после действий.</p>' : '';
+  const withFindings = new Set(r.findings.map((f) => f.law));
   const lawsRows = r.laws
-    .filter((l) => l.status === 'accepted')
+    .filter((l) => l.status === 'accepted' || (l.status === 'draft' && l.kind === 'relation' && withFindings.has(l.id)))
     .map((l) => {
       const blind = r.blindLaws.find((b) => b.lawId === l.id);
       const conflicts = r.laws
         .filter((x) => x.kind === 'relation' && x.conflicts?.includes(l.id))
         .map((x) => ` <span class="mut">противоречит ${esc(x.id)} (источник ${esc(x.source)})</span>`)
         .join('');
-      return `<tr><th scope="row">${esc(l.id)}: ${esc(l.text)}${conflicts}</th><td>${blind ? 'слепой' : 'проверен оракулом'}</td></tr>`;
+      return `<tr><th scope="row">${esc(l.id)}: ${esc(l.text)}${l.status === 'draft' ? ' <span class="mut">(черновик)</span>' : ''}${conflicts}</th><td>${blind ? 'слепой' : 'проверен оракулом'}</td></tr>`;
     })
     .join('');
   const list = (title: string, items: string[]): string => (items.length ? `<details><summary>${title}: ${items.length}</summary><ul>${items.join('')}</ul></details>` : '');
@@ -217,7 +225,7 @@ export function renderOracleHtml(r: OracleReport): string {
 <main>
 ${banners.join('\n')}
 <section aria-labelledby="h-sum"><h2 id="h-sum">Сводка</h2><p><strong>${esc(sum)}</strong></p>${oracleLine}</section>
-<section aria-labelledby="h-bugs"><h2 id="h-bugs">Баги</h2>${main.length ? main.map(findingHtml).join('') : '<p class="mut">Подтверждённых багов нет.</p>'}</section>
+<section aria-labelledby="h-bugs"><h2 id="h-bugs">Баги</h2>${main.length ? main.map((f) => findingHtml(f, r.laws)).join('') : '<p class="mut">Подтверждённых багов нет.</p>'}</section>
 <section aria-labelledby="h-laws"><h2 id="h-laws">Законы</h2><div class="wrap"><table class="laws"><caption>Законы и зрячесть оракула</caption><thead><tr><th scope="col">закон</th><th scope="col">оракул</th></tr></thead><tbody>${lawsRows}</tbody></table></div></section>
 <section aria-labelledby="h-more"><h2 id="h-more">Свёрнуто</h2>
 ${list('Сомнительно (не повторилось)', doubtful.map((f) => `<li>${esc(f.law)}: ${esc(f.expected)} → ${esc(f.actual)} <span class="mut">(история ${esc(f.story)})</span></li>`))}

@@ -95,6 +95,18 @@ describe('отчёт оракула', () => {
     expect(OracleReportSchema.parse(JSON.parse(JSON.stringify(report({ findings: [{ ...finding, provisional: true }] })))).findings[0]?.provisional).toBe(true);
   });
 
+  it('HTML: у находки по черновому закону виден закон', () => {
+    const rel = { id: 'L2', text: 'Скидка <i>растёт</i>', status: 'draft' as const, endpoints: [], observes: [], source: 'story:S9', kind: 'relation' as const, rule: 'чем больше, тем <b>дешевле</b>', output: 'цена' };
+    const html = renderOracleHtml(report({ laws: [report().laws[0]!, rel], findings: [{ ...finding, law: 'L2', provisional: true }] }));
+    const block = html.slice(html.indexOf('<article class="finding"'), html.indexOf('</article>'));
+    expect(block).toContain('Скидка &lt;i&gt;растёт&lt;/i&gt;');
+    expect(block).toContain('чем больше, тем &lt;b&gt;дешевле&lt;/b&gt;');
+    expect(block).toContain('story:S9');
+    const table = html.slice(html.indexOf('id="h-laws"'));
+    expect(table).toContain('L2: Скидка');
+    expect(table).toContain('черновик');
+  });
+
   it('HTML: пометка конфликта', () => {
     const base = report().laws[0]!;
     const html = renderOracleHtml(report({ laws: [base, { ...base, id: 'L2', status: 'draft', kind: 'relation', conflicts: ['L1'], source: 'user<b>' }] }));

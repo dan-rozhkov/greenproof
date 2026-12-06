@@ -18,6 +18,8 @@ const law = z.object({
     ]),
   ),
   source: z.string(),
+  kind: z.literal('relation').optional(),
+  conflicts: z.array(z.string()).optional(),
 });
 
 const row = z.object({
@@ -137,7 +139,11 @@ function mapTable(r: ExploreReport): string {
     .map((x) => {
       const s = STATUS_RU[unavailable ? 'unknown' : x.status];
       const tests = x.tests.length ? x.tests.map(esc).join(', ') : '—';
-      return `<tr><th scope="row">${esc(x.lawId)}: ${esc(x.text)}</th><td class="${s.cls}">${esc(s.text)}</td><td>${tests}</td></tr>`;
+      const conflicts = r.laws
+        .filter((l) => l.kind === 'relation' && l.conflicts?.includes(x.lawId))
+        .map((l) => ` <span class="mut">противоречит ${esc(l.id)} (источник ${esc(l.source)})</span>`)
+        .join('');
+      return `<tr><th scope="row">${esc(x.lawId)}: ${esc(x.text)}${conflicts}</th><td class="${s.cls}">${esc(s.text)}</td><td>${tests}</td></tr>`;
     })
     .join('');
   return `${legend}<div class="wrap"><table class="laws"><caption>Карта: закон × статус × тесты</caption><thead><tr><th scope="col">закон</th><th scope="col">статус</th><th scope="col">тесты</th></tr></thead><tbody>${body}</tbody></table></div>`;
