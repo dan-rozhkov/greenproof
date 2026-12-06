@@ -192,6 +192,24 @@ describe('explore: законы-отношения и пробы на стран
     expect(r.findings.filter((f) => f.law === 'L2')).toEqual([]);
   });
 
+  it('принятое отношение: оракул раунда 2 переписан с выдержками, находка не временная', { timeout: 900_000 }, async () => {
+    expect(dir).not.toBe('');
+    const laws = (await fileLaws(dir)).map((l) => (l.id === 'L2' ? { ...l, status: 'accepted' as const } : l));
+    const calls: Call[] = [];
+    const lines: string[] = [];
+    const r = await runExplore(hoursOpts(e, laws, calls, lines));
+    // accepting changes the fingerprint: round 1 rewrites the oracle without excerpts, so round 2 must refresh it with them
+    expect(calls.some((c) => c.purpose === 'oracle-hours-1'), lines.join('\n')).toBe(true);
+    const o2 = calls.find((c) => c.purpose.startsWith('oracle2-'));
+    expect(o2?.payload.relations?.[0], lines.join('\n')).toMatchObject({ law: 'L2' });
+    expect(r.oracle.refreshed).toBe(true);
+    const f = r.findings.find((x) => x.law === 'L2' && x.repeat === 'confirmed');
+    expect(f, JSON.stringify({ findings: r.findings, lines })).toBeDefined();
+    expect(f!.provisional).toBeUndefined();
+    const file = await loadFindings(findingsPath(dir, 'hours'), 'hours');
+    expect(file!.findings.filter((x) => x.law === 'L2').every((x) => x.provisional === undefined)).toBe(true);
+  });
+
   it('исправлено (DEMO_FIXED=4): находок нет', { timeout: 900_000 }, async () => {
     const d = await suiteCopy();
     const fe = await hoursEnv(d, await start([1, 2, 3, 4]));

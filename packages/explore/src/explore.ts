@@ -359,6 +359,16 @@ const sortFindings = (a: { law: string; id: string }, b: { law: string; id: stri
 
 const FINGERPRINT_PREFIX = '// greenproof-fingerprint: ';
 const SCREENS_PREFIX = '// greenproof-screens: ';
+const RELATIONS_PREFIX = '// greenproof-relations: ';
+
+/** Hash of the relation set an oracle was written for with excerpts: ids, input, rule and output. */
+export function relationsHash(laws: Law[]): string {
+  const data = laws
+    .filter(isRelation)
+    .map((l) => ({ id: l.id, input: l.input ?? null, rule: l.rule ?? null, output: l.output ?? null }))
+    .sort((a, b) => cmp(a.id, b.id));
+  return createHash('sha256').update(JSON.stringify(data)).digest('hex').slice(0, 16);
+}
 
 /** Хеш экранов, по которым оракул обновлён: отсортированные aria, склеенные переводом строки. */
 export function screensHash(screens: { aria: string }[]): string {
@@ -384,20 +394,23 @@ export function oracleFingerprint(laws: Law[], falseAlarms: { law: string; expec
   return createHash('sha256').update(JSON.stringify(data)).digest('hex').slice(0, 16);
 }
 
-/** Файл оракула → отпечаток из первой строки и исходник без неё (модель видит только исходник). */
-function splitFingerprint(file: string): { fingerprint?: string; screens?: string; source: string } {
+/** Oracle file → fingerprint from the first line, optional screens and relations markers, and the source without them (the model sees only the source). */
+function splitFingerprint(file: string): { fingerprint?: string; screens?: string; relations?: string; source: string } {
   const nl = file.indexOf('\n');
   const first = nl < 0 ? file : file.slice(0, nl);
   if (!first.startsWith(FINGERPRINT_PREFIX)) return { source: file };
   const fingerprint = first.slice(FINGERPRINT_PREFIX.length).trim();
   let rest = nl < 0 ? '' : file.slice(nl + 1);
-  let screens: string | undefined;
-  if (rest.startsWith(SCREENS_PREFIX)) {
+  const marks: { screens?: string; relations?: string } = {};
+  for (;;) {
+    const prefix = rest.startsWith(SCREENS_PREFIX) ? SCREENS_PREFIX : rest.startsWith(RELATIONS_PREFIX) ? RELATIONS_PREFIX : undefined;
+    if (!prefix) break;
     const n2 = rest.indexOf('\n');
-    screens = rest.slice(SCREENS_PREFIX.length, n2 < 0 ? undefined : n2).trim();
+    const value = rest.slice(prefix.length, n2 < 0 ? undefined : n2).trim();
+    if (value) marks[prefix === SCREENS_PREFIX ? 'screens' : 'relations'] = value;
     rest = n2 < 0 ? '' : rest.slice(n2 + 1);
   }
-  return { fingerprint, ...(screens ? { screens } : {}), source: rest };
+  return { fingerprint, ...marks, source: rest };
 }
 
 /** The recording has a fill/select followed by a save (a POST/PUT/PATCH below 400): material for relation laws. */
@@ -440,8 +453,9 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     let currentSource: string | undefined;
     let currentFingerprint: string | undefined;
     let currentScreens: string | undefined;
+    let currentRelations: string | undefined;
     try {
-      ({ source: currentSource, fingerprint: currentFingerprint, screens: currentScreens } = splitFingerprint(await readFile(oracleFile, 'utf8')));
+      ({ source: currentSource, fingerprint: currentFingerprint, screens: currentScreens, relations: currentRelations } = splitFingerprint(await readFile(oracleFile, 'utf8')));
     } catch {
       currentSource = undefined;
     }
@@ -487,7 +501,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     let reused = false;
     let refreshed = false;
     try {
-      // оракул переписывается, только когда изменился его вход: законы (текст, observes) или ложные тревоги
+      // the oracle is rewritten only when its input changed: the active laws (see oracleFingerprint) or false alarms
       const upToDate = currentSource !== undefined && currentFingerprint === fingerprint;
       if (upToDate) {
         try {
@@ -520,11 +534,11 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
         blindLaws: laws.map((l) => ({ lawId: l.id, reason: 'oracle-error' })),
       });
     }
-    const saveOracle = async (src: string, screensHex?: string): Promise<void> => {
+    const saveOracle = async (src: string, screensHex?: string, relationsHex?: string): Promise<void> => {
       await mkdir(dirname(oracleFile), { recursive: true });
       const body = splitFingerprint(src).source;
       // the fingerprint of the laws the oracle was written for (relations drafted in this run included)
-      const head = `${FINGERPRINT_PREFIX}${oracleFingerprint(laws, falseAlarms)}\n${screensHex ? `${SCREENS_PREFIX}${screensHex}\n` : ''}`;
+      const head = `${FINGERPRINT_PREFIX}${oracleFingerprint(laws, falseAlarms)}\n${screensHex ? `${SCREENS_PREFIX}${screensHex}\n` : ''}${relationsHex ? `${RELATIONS_PREFIX}${relationsHex}\n` : ''}`;
       await writeFile(oracleFile, `${head}${body.endsWith('\n') ? body : `${body}\n`}`);
     };
     if (!reused) await saveOracle(source);
@@ -612,7 +626,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     const relationSightedOnPlayed = (oracle: CompiledOracle, law: Law): boolean =>
       played.some((p) => p.res.recorded.observations.length > 0 && selfCheck(oracle, [law], p.res.recorded)[0]?.sighted === true);
 
-    /** Обновлённый оракул вместо прежнего: самопроверка, кандидаты и ошибки оракула пересчитываются по уже записанному обходу и историям (без повторного проигрывания). */
+    /** Swaps in the refreshed oracle: self-check, candidates and oracle errors are recomputed on the recorded walk and stories (no replay). */
     const adoptOracle = (next: CompiledOracle): void => {
       c.oracle = next;
       // facts: as on the walk; relations: sighted only when sighted on at least one played recording
@@ -736,7 +750,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     round1.push(...adoptBaseline(undefined, limit - stories.length));
     let budgetOk = await playAll(round1);
 
-    // 6а. законы-отношения: один вызов модели по сыгранным историям (кто бы их ни записал); черновики участвуют в этом прогоне как временные
+    // 6a. Relation laws: one model call over the played stories (whoever recorded them); drafts take part in this run as provisional laws
     const newRelations: Law[] = [];
     if (!c.signal?.aborted && !c.degraded.has('model-budget') && !model.exhausted() && played.some((p) => hasInputSave(p.res.recorded))) {
       try {
@@ -775,39 +789,47 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       }
     }
 
-    // 6б. второй раунд: экраны, которые появились только после действий (их нет в снимках обхода), и пробы законов-отношений.
-    // Раунд необязателен: первый завершён, поэтому сбой второго не делает отчёт partial, а только degraded.
+    // 6b. Round 2: screens that appeared only after actions (absent from the walk snapshots) and probes of relation laws.
+    // The round is optional: round 1 is complete, so a round-2 failure makes the report degraded, not partial.
     const remaining = limit - stories.length;
+    const browserLeft = (): boolean => (Date.now() - c.startedMs) / 60_000 < o.cfg.budget.browser_minutes;
+    let screens: Screen[] = [];
+    /** The oracle is fit for probes (refreshed, or already current). */
+    let refreshedOk = false;
+    /** Model calls of round 2 are allowed (goals / stories). */
+    let modelRound2 = false;
     if (sighted.size > 0 && budgetOk && !c.signal?.aborted && remaining > 0 && !c.degraded.has('model-budget')) {
-      const screens = newScreens(walk, played.map((p) => ({ story: p.story, recorded: p.res.recorded })), o.secrets);
-      const relationsActive = laws.some(isRelation);
-      if (screens.length > 0 || newRelations.length > 0 || relationsActive) {
-        if ((Date.now() - c.startedMs) / 60_000 >= o.cfg.budget.browser_minutes) {
+      screens = newScreens(walk, played.map((p) => ({ story: p.story, recorded: p.res.recorded })), o.secrets);
+      const excerpts = relationExcerpts(laws, playedRecs());
+      const relHash = relationsHash(laws);
+      // relations need a rewrite unless the oracle file was reused and already written with excerpts for this relation set
+      const relNeedsRefresh = excerpts.length > 0 && !(reused && currentRelations === relHash);
+      if (screens.length > 0 || relNeedsRefresh || laws.some(isRelation)) {
+        if (!browserLeft()) {
           c.partial = true;
           c.degraded.add('browser-budget');
           budgetOk = false;
         } else {
-          // оракул писался до того, как эти экраны и отношения появились: перед вторым раундом он дополняется
-          let refreshedOk = false;
+          modelRound2 = true;
           const hash = screensHash(screens);
-          if (screens.length === 0 && newRelations.length === 0) {
-            // only relations of past runs: the current oracle was written for them already
+          if (screens.length === 0 && !relNeedsRefresh) {
+            // only relations the current oracle was written for already
             refreshedOk = true;
-          } else if (reused && currentScreens === hash && newRelations.length === 0) {
-            // файл оракула уже обновлён по этим же экранам: правка не нужна, истории раунда 2 идут с текущим оракулом
+          } else if (reused && currentScreens === hash && !relNeedsRefresh) {
+            // the oracle file was already refreshed for these screens: no rewrite, round 2 uses the current oracle
             progress('Оракул, раунд 2: уже учитывает эти экраны, обновление пропущено');
             refreshedOk = true;
           } else {
             try {
-              progress(newRelations.length === 0
+              progress(newRelations.length === 0 && !relNeedsRefresh
                 ? `Оракул, раунд 2: обновление по новым экранам (${screens.length})`
-                : `Оракул, раунд 2: обновление (новых экранов ${screens.length}, отношений ${newRelations.length})`);
+                : `Оракул, раунд 2: обновление (новых экранов ${screens.length}, отношений ${laws.filter(isRelation).length})`);
               const res = await writeOracle(context, laws, recorded.observations, model, o.area, {
                 current: source,
                 screens,
                 purposePrefix: 'oracle2',
                 validate: played.map((p) => ({ steps: p.res.recorded.steps, observations: p.res.recorded.observations })),
-                relations: relationExcerpts(laws, playedRecs()),
+                relations: excerpts,
                 ...(falseAlarms.length ? { falseAlarms } : {}),
               });
               if (!res.built) {
@@ -825,7 +847,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
                   progress(`Предупреждение: обновлённый оракул отвергнут (зрячих законов на обходе ${nextSighted} вместо ${prevSighted}); второй раунд историй пропущен, оракул первого раунда`);
                 } else {
                   source = res.source;
-                  await saveOracle(source, hash);
+                  await saveOracle(source, hash, excerpts.length > 0 ? relHash : undefined);
                   adoptOracle(next);
                   sightedLaws = laws.filter((l) => sighted.has(l.id));
                   refreshed = true;
@@ -843,75 +865,80 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
               }
             }
           }
-          if (refreshedOk && sighted.size > 0) {
-            // пробы: записанная история с подменённым значением поля, без модели
-            const noProbes: { law: string; input: RelationInput; values: string[] }[] = [];
-            const sources = playedRecs().filter((p) => !p.story.probe);
-            let room = Math.min(MAX_PROBES_PER_RUN, limit - stories.length);
-            let seq = 0;
-            const nextSeq = (): number => ++seq;
-            const probes: Story[] = [];
-            for (const law of laws.filter(isRelation)) {
-              const seen = sighted.has(law.id) && relationSightedOnPlayed(c.oracle, law);
-              const built = seen && room > 0 ? probeStories(law, sources, { reset: !!o.cfg.reset, nextId: () => '', max: room, nextSeq }) : [];
-              const adopted = adopt(built);
-              room -= adopted.length;
-              probes.push(...adopted);
-              if (adopted.length === 0 && law.input) {
-                const values = [...new Set((law.probes ?? []).flatMap((p) => [...(p.same ?? []), ...(p.values ?? [])]))];
-                noProbes.push({ law: law.id, input: law.input, values });
-                // the agent may still bring the field in a round-2 goal: its violations are kept until the final self-check
-                sighted.add(law.id);
-              }
-            }
-            if (probes.length > 0) {
-              progress(`Пробы: ${probes.length}`);
-              budgetOk = await playAll(probes);
-            }
-            sightedLaws = laws.filter((l) => sighted.has(l.id));
-            const remaining2 = limit - stories.length;
-            if (budgetOk && remaining2 > 0 && (screens.length > 0 || noProbes.length > 0)) {
-              /** Сбой предложения второго раунда не фатален: отчёт по первому раунду. */
-              const round2Failed = (e: unknown): void => {
-                if (c.signal?.aborted || isFatalModelError(e)) throw e;
-                if (e instanceof ModelBudgetError) {
-                  c.degraded.add('model-budget');
-                } else {
-                  c.degraded.add('stories-round2');
-                  progress(`Предупреждение: второй раунд историй пропущен (${firstLine(e)}); отчёт по историям первого раунда`);
-                }
-              };
-              let round2: Story[] = [];
-              if (agentModel) {
-                let goals2: { goal: string; laws: string[] }[] = [];
-                try {
-                  progress(`Цели, раунд 2: модель предлагает (новых экранов ${screens.length})`);
-                  goals2 = await proposeGoals(sightedLaws, context, walk, model, o.area, Math.min(MAX_GOALS_PER_ROUND, remaining2), { screens, round: 2, ...(noProbes.length ? { probes: noProbes } : {}) });
-                } catch (e) {
-                  round2Failed(e);
-                }
-                const rec = await recordGoals(goals2);
-                if (rec.budget) c.degraded.add('model-budget');
-                round2 = rec.adopted;
-              } else if (screens.length > 0) {
-                let proposed2: Story[] = [];
-                try {
-                  progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
-                  proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining2 + 1, { screens, round: 2, ...(context.hints ? { hints: context.hints } : {}), signal: c.signal, onRetryError: retryFailed(2) });
-                } catch (e) {
-                  round2Failed(e);
-                }
-                if (proposed2.length > remaining2) {
-                  c.degraded.add('stories-budget');
-                  proposed2 = proposed2.slice(0, remaining2);
-                }
-                round2 = adopt(proposed2);
-              }
-              if (screens.length > 0) round2.push(...adoptBaseline(screens, remaining2 - round2.length));
-              budgetOk = await playAll(round2);
-            }
-          }
         }
+      }
+    } else if (budgetOk && !c.signal?.aborted && remaining > 0 && laws.some(isRelation) && browserLeft()) {
+      // the model is out (or round 2 is gated off): probes need no model, they run with the current oracle
+      refreshedOk = true;
+    }
+
+    if (refreshedOk && sighted.size > 0) {
+      // probes: the recorded story with the input value substituted, no model
+      const noProbes: { law: string; input: RelationInput; values: string[] }[] = [];
+      const sources = playedRecs().filter((p) => !p.story.probe);
+      let room = Math.min(MAX_PROBES_PER_RUN, limit - stories.length);
+      // the suffix counter continues past probes already in the corpus: a stand without reset keeps the records unique
+      let seq = corpus.filter((s) => s.probe).length;
+      const nextSeq = (): number => ++seq;
+      const probes: Story[] = [];
+      for (const law of laws.filter(isRelation)) {
+        const seen = sighted.has(law.id) && relationSightedOnPlayed(c.oracle, law);
+        const built = seen && room > 0 ? probeStories(law, sources, { reset: !!o.cfg.reset, nextId: () => '', max: room, nextSeq }) : [];
+        const adopted = adopt(built);
+        room -= adopted.length;
+        probes.push(...adopted);
+        if (adopted.length === 0 && law.input) {
+          const values = [...new Set((law.probes ?? []).flatMap((p) => [...(p.same ?? []), ...(p.values ?? [])]))];
+          noProbes.push({ law: law.id, input: law.input, values });
+          // the agent may still bring the field in a round-2 goal: its violations are kept until the final self-check
+          sighted.add(law.id);
+        }
+      }
+      if (probes.length > 0) {
+        progress(`Пробы: ${probes.length}`);
+        budgetOk = await playAll(probes);
+      }
+      sightedLaws = laws.filter((l) => sighted.has(l.id));
+      const remaining2 = limit - stories.length;
+      if (modelRound2 && budgetOk && remaining2 > 0 && (screens.length > 0 || noProbes.length > 0)) {
+        /** A failed round-2 proposal is not fatal: the report covers round 1. */
+        const round2Failed = (e: unknown): void => {
+          if (c.signal?.aborted || isFatalModelError(e)) throw e;
+          if (e instanceof ModelBudgetError) {
+            c.degraded.add('model-budget');
+          } else {
+            c.degraded.add('stories-round2');
+            progress(`Предупреждение: второй раунд историй пропущен (${firstLine(e)}); отчёт по историям первого раунда`);
+          }
+        };
+        let round2: Story[] = [];
+        if (agentModel) {
+          let goals2: { goal: string; laws: string[] }[] = [];
+          try {
+            progress(`Цели, раунд 2: модель предлагает (новых экранов ${screens.length})`);
+            goals2 = await proposeGoals(sightedLaws, context, walk, model, o.area, Math.min(MAX_GOALS_PER_ROUND, remaining2), { screens, round: 2, ...(noProbes.length ? { probes: noProbes } : {}) });
+          } catch (e) {
+            round2Failed(e);
+          }
+          const rec = await recordGoals(goals2);
+          if (rec.budget) c.degraded.add('model-budget');
+          round2 = rec.adopted;
+        } else if (screens.length > 0) {
+          let proposed2: Story[] = [];
+          try {
+            progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
+            proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining2 + 1, { screens, round: 2, ...(context.hints ? { hints: context.hints } : {}), signal: c.signal, onRetryError: retryFailed(2) });
+          } catch (e) {
+            round2Failed(e);
+          }
+          if (proposed2.length > remaining2) {
+            c.degraded.add('stories-budget');
+            proposed2 = proposed2.slice(0, remaining2);
+          }
+          round2 = adopt(proposed2);
+        }
+        if (screens.length > 0) round2.push(...adoptBaseline(screens, remaining2 - round2.length));
+        budgetOk = await playAll(round2);
       }
     }
 

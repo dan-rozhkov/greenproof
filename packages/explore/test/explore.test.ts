@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { stripVolatile } from '@greenproof/engine';
 import { ModelBudgetError, ModelConfigError, ModelOutputError, createModelClient, type ModelClient } from '../src/model.js';
-import { runExplore, runReplay, loadStories, oracleFingerprint } from '../src/explore.js';
+import { runExplore, runReplay, loadStories, oracleFingerprint, relationsHash } from '../src/explore.js';
 import { findingsPath, loadFindings, saveFindings } from '../src/findings.js';
 import { oraclePath } from '../src/oracle.js';
 import type { OracleReport } from '../src/oracle-report.js';
@@ -162,5 +162,17 @@ describe('отпечаток оракула', () => {
       { input: { page: '/cart', locator: { kind: 'label', value: 'Minutes' } } },
     ];
     for (const v of variants) expect(oracleFingerprint([...laws(), { ...rel, ...v }], []), JSON.stringify(v)).not.toBe(fp);
+  });
+
+  it('relationsHash: меняется от правила и набора отношений, не от фактов и статуса', () => {
+    const rel: Law = {
+      id: 'L4', kind: 'relation', status: 'draft', text: 'r', endpoints: [], observes: [], source: 'domain',
+      input: { page: '/cart', locator: { kind: 'label', value: 'Hours' } }, rule: 'd → h:mm', output: 'cell',
+    };
+    const h = relationsHash([...laws(), rel]);
+    expect(relationsHash([rel])).toBe(h);
+    expect(relationsHash([{ ...rel, status: 'accepted' }])).toBe(h);
+    expect(relationsHash([{ ...rel, rule: 'other' }])).not.toBe(h);
+    expect(relationsHash([rel, { ...rel, id: 'L5' }])).not.toBe(h);
   });
 });
