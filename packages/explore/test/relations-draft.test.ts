@@ -64,8 +64,11 @@ describe('draftRelations', () => {
   });
   it('больше MAX_RELATIONS — over-limit; пробы сверх 8 обрезаются', async () => {
     const many = Array.from({ length: MAX_RELATIONS + 1 }, (_, i) => rel({ text: `t${i}`, rule: `r${i}` }));
-    const r = await run(many);
-    expect(r.dropped).toEqual([{ text: `t${MAX_RELATIONS}`, reason: 'over-limit' }]);
+    const bad = [rel({ text: 'b1', input: { story: 'S9', step: 1 } }), rel({ text: 'b2', input: { story: 'S9', step: 1 } })];
+    const r = await run([...bad, ...many]);
+    expect(r.drafts).toHaveLength(MAX_RELATIONS);
+    expect(r.dropped.filter((d) => d.reason === 'over-limit')).toEqual([{ text: `t${MAX_RELATIONS}`, reason: 'over-limit' }]);
+    expect(r.dropped.filter((d) => d.reason === 'input-not-observed')).toHaveLength(2);
     const { drafts } = await run([rel({ probes: [{ same: ['1', '2', '3', '4', '5'] }, { values: ['6', '7', '8', '9', '10'] }] })]);
     expect(drafts[0]!.probes).toEqual([{ same: ['1', '2', '3', '4', '5'] }, { values: ['6', '7', '8'] }]);
   });
@@ -92,6 +95,44 @@ describe('draftRelations', () => {
       agent: { answer: 'видно *** 8:11' },
     });
     expect(cap.payload.sources).toContain('domain');
+  });
+  it('пробы: дубли между группами убираются до обрезки; same из одного значения становится values', async () => {
+    const { drafts } = await run([rel({ probes: [{ same: ['1', '2'] }, { values: ['1', '3', '4', '5', '6', '7', '8', '9'] }] })]);
+    expect(drafts[0]!.probes).toEqual([{ same: ['1', '2'] }, { values: ['3', '4', '5', '6', '7', '8'] }]);
+    const cut = await run([rel({ probes: [{ values: ['a', 'b', 'c', 'd', 'e', 'f', 'g'] }, { same: ['x', 'y'] }] })]);
+    expect(cut.drafts[0]!.probes).toEqual([{ values: ['a', 'b', 'c', 'd', 'e', 'f', 'g'] }, { values: ['x'] }]);
+  });
+  it('payload: не больше 12 историй, каждое поле представлено; только не-GET ответы; laws без черновых и отклонённых фактов', async () => {
+    const mk = (id: string, label: string): PlayedRec => {
+      const r = rec(id, '1');
+      const loc = { kind: 'label', value: label } as const;
+      (r.recorded.steps[1] as any).locator = loc;
+      r.recorded.observations[2]!.net = [...save, { method: 'GET', path: '/api/g', status: 200, json: { a: 1 } }];
+      return r;
+    };
+    const played = [...Array.from({ length: 18 }, (_, i) => mk(`A${i}`, 'F0')), mk('B1', 'F1'), mk('B2', 'F2')];
+    const laws: Law[] = [
+      { id: 'L1', status: 'accepted', text: 'a', endpoints: [], observes: [], source: 'hints' },
+      { id: 'L2', status: 'draft', text: 'd', endpoints: [], observes: [], source: 'hints' },
+      { id: 'L3', status: 'rejected', text: 'r', endpoints: [], observes: [], source: 'hints' },
+      { id: 'L4', status: 'rejected', kind: 'relation', text: 'rr', endpoints: [], observes: [], source: 'domain', input: { page: '/', locator: hours }, rule: 'x', output: 'y' },
+    ];
+    const cap: { payload?: any } = {};
+    await run([], played, laws, cap);
+    const ids = cap.payload.stories.map((s: any) => s.id);
+    expect(ids).toHaveLength(12);
+    expect(ids).toEqual(expect.arrayContaining(['A0', 'B1', 'B2']));
+    expect(cap.payload.stories[0].after.responses).toHaveLength(1);
+    expect(cap.payload.laws.map((l: any) => l.id)).toEqual(['L1', 'L4']);
+    const withConflicts = await run([rel({ conflicts: ['L1', 'L2', 'L3'] })], undefined, laws);
+    expect(withConflicts.drafts[0]!.conflicts).toEqual(['L1']);
+  });
+  it('payload: секрет в значении ввода и в ответе сохранения маскируется', async () => {
+    const r = rec('S1', 'sekret');
+    r.recorded.observations[2]!.net = [{ method: 'POST', path: '/api/t', status: 201, json: { token: 'sekret' } }];
+    const cap: { payload?: any } = {};
+    await run([], [r], [], cap);
+    expect(JSON.stringify(cap.payload.stories)).not.toContain('sekret');
   });
   it('промпт', () => {
     for (const s of ['функция ввода', 'domain', 'не подгоняется', '0.1']) expect(RELATIONS_SYSTEM_PROMPT).toContain(s);

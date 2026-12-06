@@ -36,6 +36,8 @@ export const RELATIONS_SYSTEM_PROMPT = `Ты помогаешь описать �
 - laws — уже известные законы (с id, видом и статусом): принятые и отклонённые не предлагай повторно. Законы-факты, которым отношение противоречит, перечисли своими id в conflicts (они не отключаются, а показываются как «под вопросом»).
 - Не обобщай свойства набора данных; без визуала, скорости и безопасности.`;
 
+const MAX_PAYLOAD_STORIES = 12;
+
 export interface PlayedRec { story: Story; recorded: { steps: Step[]; observations: Observation[] } }
 type Draft = Omit<Law, 'id' | 'status'>;
 type InputStep = Extract<Step, { kind: 'fill' | 'select' }>;
@@ -51,7 +53,7 @@ function pageBefore(rec: PlayedRec['recorded'], i: number): string {
   return (goto?.kind === 'goto' ? goto.path : undefined) ?? rec.observations[0]?.path ?? '/';
 }
 
-function storyPayload(p: PlayedRec, secrets: string[]): unknown {
+function storyPayload(p: PlayedRec, secrets: string[]): { key: string; value: unknown } | undefined {
   const { steps, observations } = p.recorded;
   const first = steps.findIndex(isInput);
   if (first < 0) return undefined;
@@ -61,7 +63,7 @@ function storyPayload(p: PlayedRec, secrets: string[]): unknown {
     isInput(s) && i < save ? [{ step: i, kind: s.kind, locator: stepLocator(s), value: s.value, path: pageBefore(p.recorded, i) }] : [],
   );
   const obs = observations[save]!;
-  return maskSecretValues(
+  const value = maskSecretValues(
     {
       id: p.story.id,
       fills,
@@ -69,23 +71,48 @@ function storyPayload(p: PlayedRec, secrets: string[]): unknown {
       after: {
         path: obs.path,
         aria: truncateAria(obs.aria),
-        responses: obs.net.filter((n) => n.json !== undefined),
+        responses: obs.net.filter((n) => n.method.toUpperCase() !== 'GET' && n.json !== undefined),
       },
       ...(p.story.agent ? { agent: { answer: p.story.agent.answer, qa: p.story.agent.qa } } : {}),
     },
     secrets,
   );
+  return { key: locatorKey(steps[first]!) ?? '', value };
+}
+
+/** At most MAX_PAYLOAD_STORIES stories: one per distinct input locator first, then the rest in order. */
+function pickStories(all: { key: string; value: unknown }[]): unknown[] {
+  const seen = new Set<string>();
+  const firsts = new Set<number>();
+  all.forEach((s, i) => {
+    if (!seen.has(s.key)) {
+      seen.add(s.key);
+      firsts.add(i);
+    }
+  });
+  const order = [...all.keys()].filter((i) => firsts.has(i)).concat([...all.keys()].filter((i) => !firsts.has(i)));
+  return order.slice(0, MAX_PAYLOAD_STORIES).sort((a, b) => a - b).map((i) => all[i]!.value);
 }
 
 /** Keeps at most MAX_PROBES_PER_LAW values in group order; a `same` group cut below 2 values becomes `values`. */
 function limitProbes(probes: Probe[]): Probe[] {
   let left = MAX_PROBES_PER_LAW;
   const out: Probe[] = [];
+  const used = new Set<string>();
+  const take = (xs: string[] | undefined): string[] => {
+    const r: string[] = [];
+    for (const x of xs ?? []) {
+      if (r.length >= left) break;
+      if (used.has(x)) continue;
+      used.add(x);
+      r.push(x);
+    }
+    left -= r.length;
+    return r;
+  };
   for (const p of probes) {
-    const same = (p.same ?? []).slice(0, left);
-    left -= same.length;
-    const values = (p.values ?? []).slice(0, left);
-    left -= values.length;
+    const same = take(p.same);
+    const values = take(p.values);
     if (same.length >= 2) out.push({ same }, ...(values.length ? [{ values }] : []));
     else if (same.length + values.length > 0) out.push({ values: [...same, ...values] });
   }
@@ -100,17 +127,17 @@ export async function draftRelations(
   area: string,
   secrets: string[],
 ): Promise<{ drafts: Draft[]; dropped: { text: string; reason: string }[] }> {
-  const stories = played.flatMap((p) => {
+  const stories = pickStories(played.flatMap((p) => {
     const s = storyPayload(p, secrets);
     return s === undefined ? [] : [s];
-  });
+  }));
   const res = await model.generate({
     purpose: `relations-${area}`,
     system: RELATIONS_SYSTEM_PROMPT,
     payload: {
       area,
       sources: [...ctx.sources, 'domain'],
-      laws: laws.filter((l) => l.status !== 'rejected' || isRelation(l)).map((l) => ({
+      laws: laws.filter((l) => l.status === 'accepted' || isRelation(l)).map((l) => ({
         id: l.id, kind: isRelation(l) ? 'relation' : 'fact', status: l.status, text: l.text, ...(l.rule ? { rule: l.rule } : {}),
       })),
       hints: ctx.hints,
@@ -124,7 +151,7 @@ export async function draftRelations(
   });
 
   const allowed = new Set([...ctx.sources, 'domain']);
-  const facts = new Set(laws.filter((l) => !isRelation(l)).map((l) => l.id));
+  const facts = new Set(laws.filter((l) => !isRelation(l) && l.status === 'accepted').map((l) => l.id));
   const texts = new Set(laws.map((l) => norm(l.text)));
   const rules = new Set<string>();
   const ruleKey = (loc: string, rule: string): string => `${loc}\n${norm(rule)}`;
@@ -135,8 +162,7 @@ export async function draftRelations(
   const drafts: Draft[] = [];
   const dropped: { text: string; reason: string }[] = [];
 
-  res.relations.slice(MAX_RELATIONS).forEach((r) => dropped.push({ text: r.text, reason: 'over-limit' }));
-  for (const r of res.relations.slice(0, MAX_RELATIONS)) {
+  for (const r of res.relations) {
     const drop = (reason: string): void => void dropped.push({ text: r.text, reason });
     const rec = played.find((p) => p.story.id === r.input.story);
     const step = rec?.recorded.steps[r.input.step];
@@ -158,6 +184,10 @@ export async function draftRelations(
     const key = ruleKey(locatorKey(step)!, r.rule);
     if (texts.has(norm(r.text)) || rules.has(key)) {
       drop('duplicate');
+      continue;
+    }
+    if (drafts.length >= MAX_RELATIONS) {
+      drop('over-limit');
       continue;
     }
     texts.add(norm(r.text));
