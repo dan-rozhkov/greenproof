@@ -186,6 +186,12 @@ export function localCorruptions(law: Law, recorded: Observation[], steps?: Step
   return out.slice(0, MAX_LOCAL_CORRUPTIONS);
 }
 
+/**
+ * Общий бюджет итоговой самопроверки (по всем записям прогона), мс. Без него «записи × законы × локальные порчи» с медленным
+ * оракулом тянутся десятки минут, а синхронные прогоны не дают обработать SIGINT/SIGTERM.
+ */
+export const FINAL_SELF_CHECK_BUDGET_MS = 180_000;
+
 type Vio = Violation & { step: number };
 const slot = (v: Vio): string => `${v.step}|${v.law}`;
 
@@ -210,11 +216,13 @@ function isNew(v: Vio, baseline: Map<string, Vio[]>): boolean {
  * MAX_LOCAL_CORRUPTIONS (на длинной записи в лимит попадает другой набор порч, чем при «все суффиксы, затем все одиночные»); локальные порчи
  * пробуются для любого незамеченного закона: «поплывшее» на полной порче ожидание не доказывает тавтологию (модель могла
  * взять его из истории других шагов). Вердикт по закону от порядка внутри пакета не зависит.
+ * `deadline`: прогоны, не начатые до него, считаются ошибкой оракула (закон слепой с `oracle-error`, если не решён раньше).
  */
 export function selfCheck(
   oracle: CompiledOracle,
   laws: Law[],
   story: { steps: Step[]; observations: Observation[] },
+  opts: { deadline?: number } = {},
 ): SelfCheckRow[] {
   const blind = (lawId: string, reason: BlindReason): SelfCheckRow => ({ lawId, sighted: false, reason });
   const active = laws.filter((l) => l.observes.length > 0);
@@ -224,7 +232,7 @@ export function selfCheck(
     if (c) fulls.set(law.id, c.apply(story.observations));
   }
   const phase1 = [{ steps: story.steps, observations: story.observations }, ...[...fulls.values()].map((observations) => ({ steps: story.steps, observations }))];
-  const res1 = active.length > 0 ? checkStories(oracle, phase1) : [];
+  const res1 = active.length > 0 ? checkStories(oracle, phase1, opts) : [];
   const base = res1[0];
   const fullRes = new Map([...fulls.keys()].map((id, i) => [id, res1[i + 1]!]));
 
@@ -249,7 +257,7 @@ export function selfCheck(
   }
 
   if (localRuns.length > 0) {
-    const res2 = checkStories(oracle, localRuns.flatMap((x) => x.runs.map((observations) => ({ steps: story.steps, observations }))));
+    const res2 = checkStories(oracle, localRuns.flatMap((x) => x.runs.map((observations) => ({ steps: story.steps, observations }))), opts);
     let at = 0;
     for (const { law, runs } of localRuns) {
       const mine = res2.slice(at, at + runs.length);

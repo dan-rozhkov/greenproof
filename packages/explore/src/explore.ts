@@ -25,7 +25,7 @@ import { ORACLE_STEP_FORMAT, OracleError, checkStory, compileOracle, oraclePath,
 import { OracleReportSchema, stepSchema, type OracleReport, type ReportFinding } from './oracle-report.js';
 import { playStory, type PlayResult, type Story } from './player.js';
 import type { recordGoal } from './recorder.js';
-import { selfCheck, type SelfCheckRow } from './selfcheck.js';
+import { FINAL_SELF_CHECK_BUDGET_MS, selfCheck, type SelfCheckRow } from './selfcheck.js';
 import { checkSuite, type SuiteVerdict } from './suitecheck.js';
 import { walkArea, type WalkResult } from './walk.js';
 
@@ -281,17 +281,34 @@ async function agentFor(o: ExploreRunOptions, client: ModelClient): Promise<{ mo
   }
 }
 
-/** Самопроверка на записи обхода и на исполненных частях историй: закон зрячий, если оракул заметил согласованную порчу хотя бы на одной записи. */
-function finalSelfCheck(oracle: CompiledOracle, laws: Law[], walkRows: SelfCheckRow[], recordings: { steps: Step[]; observations: Observation[] }[]): SelfCheckRow[] {
+/**
+ * Самопроверка на записи обхода и на исполненных частях историй: закон зрячий, если оракул заметил согласованную порчу хотя бы на одной записи.
+ * Зрячим может стать только закон из `eligible` (тех, чьи находки собирались при проигрывании): иначе отчёт назвал бы закон зрячим,
+ * хотя его нарушения были отброшены. Общий срок — `budgetMs`; не успели — `exhausted`, оставшиеся законы остаются слепыми.
+ */
+export function finalSelfCheck(
+  oracle: CompiledOracle,
+  laws: Law[],
+  walkRows: SelfCheckRow[],
+  recordings: { steps: Step[]; observations: Observation[] }[],
+  eligible: Set<string>,
+  budgetMs: number = FINAL_SELF_CHECK_BUDGET_MS,
+): { rows: SelfCheckRow[]; exhausted: boolean } {
   const rows = new Map(walkRows.map((r) => [r.lawId, r]));
+  const deadline = Date.now() + budgetMs;
+  let exhausted = false;
   for (const rec of recordings) {
     if (rec.observations.length === 0) continue;
-    const pending = laws.filter((l) => !rows.get(l.id)?.sighted && rows.get(l.id)?.reason !== 'no-observes');
+    const pending = laws.filter((l) => eligible.has(l.id) && !rows.get(l.id)?.sighted);
     if (pending.length === 0) break;
-    for (const r of selfCheck(oracle, pending, rec)) if (r.sighted) rows.set(r.lawId, r);
+    if (Date.now() >= deadline) { exhausted = true; break; }
+    for (const r of selfCheck(oracle, pending, rec, { deadline })) if (r.sighted) rows.set(r.lawId, r);
   }
-  return laws.map((l) => rows.get(l.id)!);
+  if (Date.now() >= deadline && laws.some((l) => eligible.has(l.id) && !rows.get(l.id)?.sighted)) exhausted = true;
+  return { rows: laws.map((l) => rows.get(l.id)!), exhausted };
 }
+
+const SELF_CHECK_EXHAUSTED = `Предупреждение: самопроверка по историям не уложилась в ${FINAL_SELF_CHECK_BUDGET_MS / 1000} с; непроверенные законы остались слепыми`;
 
 function blindFrom(rows: SelfCheckRow[]): { lawId: string; reason: string }[] {
   return rows.filter((r) => !r.sighted).map((r) => ({ lawId: r.lawId, reason: r.reason ?? 'no-consistent-detected' }));
@@ -786,7 +803,8 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     }
 
     // окончательная зрячесть: по обходу и по исполненным историям; слепые законы находок не дают
-    const finalRows = finalSelfCheck(c.oracle, laws, rows, played.map((p) => p.res.recorded));
+    const { rows: finalRows, exhausted } = finalSelfCheck(c.oracle, laws, rows, played.map((p) => p.res.recorded), c.sighted);
+    if (exhausted) progress(SELF_CHECK_EXHAUSTED);
     const finalSighted = new Set(finalRows.filter((r) => r.sighted).map((r) => r.lawId));
     const blindLaws = blindFrom(finalRows);
 
@@ -911,7 +929,8 @@ export async function runReplay(opts: ExploreRunOptions): Promise<OracleReport> 
       }
     }
 
-    const finalRows = finalSelfCheck(oracle, laws, rows, replayRecordings);
+    const { rows: finalRows, exhausted } = finalSelfCheck(oracle, laws, rows, replayRecordings, sighted);
+    if (exhausted) progress(SELF_CHECK_EXHAUSTED);
     const finalSighted = new Set(finalRows.filter((r) => r.sighted).map((r) => r.lawId));
     const blindLaws = blindFrom(finalRows);
 
