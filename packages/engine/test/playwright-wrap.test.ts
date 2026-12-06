@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -55,5 +56,22 @@ test('в e2e', async () => { expect(1).toBe(1); });`);
     expect(r.stdout).toContain('1 passed');
     expect(await readFile(join(dir, 'setup-ran'), 'utf8')).toBe('1');
     expect((await readFile(join(dir, 'server-cwd'), 'utf8')).endsWith('/app')).toBe(true);
+  });
+});
+
+describe('browserCommand: явный --config на саму обёртку (его пишет greenproof init)', () => {
+  it('не принимает обёртку за конфиг клиента и не оборачивает дважды', async () => {
+    const { browserCommand } = await import('../src/pipeline/single-run.js');
+    const d = await mkdtemp(join(tmpdir(), 'gp-wrap-self-'));
+    try {
+      await writeFile(join(d, 'playwright.config.ts'), 'export default {};');
+      const ctx = { dir: d } as Parameters<typeof browserCommand>[0];
+      const cmd = await browserCommand(ctx, `npx playwright test --config ${W} --reporter=junit`);
+      expect(cmd).toBe(`npx playwright test --config ${W} --reporter=junit`);
+      expect(await readFile(join(d, W), 'utf8')).toContain('playwright.config.ts');
+      expect(await readFile(join(d, W), 'utf8')).not.toContain('.greenproof/playwright.config.ts"');
+    } finally {
+      await rm(d, { recursive: true, force: true });
+    }
   });
 });

@@ -212,3 +212,37 @@ describe('greenproof check: сбои запуска', () => {
     expect(r.out).not.toContain('мимо greenproof');
   });
 });
+
+describe('greenproof init', () => {
+  const exec = (args: string[]) =>
+    new Promise<{ code: number | null; out: string }>((resolve) => {
+      const child = spawn('node', [cli, ...args], {
+        env: { ...process.env, FRONT_PORT: new URL(demo.front).port, API_PORT: new URL(demo.api).port },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      child.stdout.on('data', (d: Buffer) => { out += d.toString(); });
+      child.stderr.on('data', (d: Buffer) => { out += d.toString(); });
+      child.on('exit', (code) => resolve({ code, out }));
+    });
+
+  it('suite-split без greenproof.yml: init --yes (код 0), затем run даёт отчёт, где «показывает план» не harmful', { timeout: 600_000 }, async () => {
+    const copy = join(tmp, 'suite-init');
+    await cp(suite, copy, { recursive: true, filter: (src) => !/node_modules|reports|test-results|greenproof\.yml|\.greenproof/.test(src.replace(suite, '')) });
+    await symlink(join(root, 'node_modules'), join(copy, 'node_modules'));
+    // адрес фронта в конфиге Playwright собирается из окружения, поэтому init берёт его из .env
+    await writeFile(join(copy, '.env'), `BASE_URL=${demo.front}\n`);
+    const i = await exec(['init', copy, '--yes']);
+    expect(i.code, i.out).toBe(0);
+    expect(existsSync(join(copy, 'greenproof.yml'))).toBe(true);
+    expect(existsSync(join(copy, '.greenproof'))).toBe(true);
+    const out = join(tmp, 'out-init');
+    const r = await exec(['run', copy, '--yes', '--no-open', '--catalog', catalog, '--out', out]);
+    expect(r.code, r.out).toBe(0);
+    const report = ReportSchema.parse(JSON.parse(await readFile(join(out, 'report.json'), 'utf8')));
+    const plan = report.tests.filter((t) => t.name.includes('показывает план'));
+    expect(plan.length).toBeGreaterThan(0);
+    expect(plan.every((t) => t.verdict !== 'harmful')).toBe(true);
+    expect(existsSync(join(copy, '.greenproof/junit.xml'))).toBe(true);
+  });
+});

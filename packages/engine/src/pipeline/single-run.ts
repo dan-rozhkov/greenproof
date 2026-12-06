@@ -7,7 +7,7 @@ import { parseJunit } from '../junit.js';
 import type { TestCase, TestId } from '../ids.js';
 import { execCommand } from '../runner/exec.js';
 import { buildEnv } from '../runner/env.js';
-import { findUserConfig, rewritePlaywrightCommand, writePlaywrightWrapper } from '../runner/playwright-wrap.js';
+import { WRAPPER_DIR, WRAPPER_FILE, findUserConfig, rewritePlaywrightCommand, writePlaywrightWrapper } from '../runner/playwright-wrap.js';
 
 /** run.reset упал или не уложился в reset_timeout_sec: прогон после него не имеет смысла. */
 export class ResetFailedError extends Error {
@@ -38,10 +38,16 @@ export interface RunOutcome {
   tests?: TestCase[];
 }
 
+function isWrapperPath(p: string): boolean {
+  return p.replace(/^\.\//, '').replace(/\\/g, '/') === `${WRAPPER_DIR}/${WRAPPER_FILE}`;
+}
+
 /** Режим browser: подменяет конфиг Playwright обёрткой с прокси (обёртка пишется один раз на прогон). */
 export async function browserCommand(ctx: RunCtx, command: string): Promise<string> {
   const probe = rewritePlaywrightCommand(command, '');
-  const userConfig = probe.userConfig ?? findUserConfig(ctx.dir);
+  // `--config .greenproof/playwright.config.ts` (его пишет greenproof init) — это сама обёртка, а не конфиг клиента
+  const explicit = probe.userConfig && !isWrapperPath(probe.userConfig) ? probe.userConfig : undefined;
+  const userConfig = explicit ?? findUserConfig(ctx.dir);
   if (!userConfig) throw new Error('режим proxy.mode: browser: не найден playwright.config.* (укажите --config в run.command)');
   // один конфиг клиента на прогон: обёртка кэшируется в RunCtx
   ctx.wrapper ??= await writePlaywrightWrapper(ctx.dir, userConfig);

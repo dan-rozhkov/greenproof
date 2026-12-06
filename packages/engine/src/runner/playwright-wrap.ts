@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
@@ -88,7 +88,15 @@ export default cfg;
 
 /** Пишет обёртку в `<dir>/.greenproof/playwright.config.ts`, возвращает путь относительно dir. */
 export async function writePlaywrightWrapper(dir: string, userConfig: string): Promise<string> {
-  const abs = resolve(dir, userConfig);
+  // реальный путь: Playwright считает пути тестов от realpath, и через симлинк (macOS: /var → /private/var) они уезжали бы в `../../..`
+  const abs = (() => {
+    const p = resolve(dir, userConfig);
+    try {
+      return realpathSync(p);
+    } catch {
+      return p;
+    }
+  })();
   await mkdir(join(dir, WRAPPER_DIR), { recursive: true });
   await writeFile(join(dir, WRAPPER_DIR, WRAPPER_FILE), wrapperSource(abs));
   return `${WRAPPER_DIR}/${WRAPPER_FILE}`;

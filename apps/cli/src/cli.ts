@@ -31,6 +31,7 @@ import {
   type StandCheck,
 } from '@greenproof/engine';
 import { runCheck } from './check.js';
+import { runInit } from './init.js';
 import { UserError, changedTestFiles, confirmEstimate, defaultBaseRef, gitBase, installStopHandlers, localSummaryLines, openReport, probeStand, shouldOpenReport, stopExitCode } from './local.js';
 import {
   LoginError,
@@ -342,6 +343,18 @@ program
     const egressProxy = egressProxyEnv();
     const proxyPort = parsePort(process.env.GREENPROOF_PROXY_PORT);
     process.exitCode = await runCheck(dirArg, { ...o, ...(egressProxy ? { egressProxy } : {}), ...(proxyPort !== undefined ? { proxyPort } : {}) });
+  });
+
+program
+  .command('init')
+  .description('определить фреймворк и адрес приложения, создать greenproof.yml и .greenproof/, запустить check')
+  .argument('[dir]', 'каталог e2e-набора', '.')
+  .option('--force', 'перезаписать существующий greenproof.yml')
+  .option('--yes', 'не задавать вопросов')
+  .action(async (dirArg: string, o: { force?: boolean; yes?: boolean }) => {
+    const egressProxy = egressProxyEnv();
+    const proxyPort = parsePort(process.env.GREENPROOF_PROXY_PORT);
+    process.exitCode = await runInit(dirArg, { ...o, ...(egressProxy ? { egressProxy } : {}), ...(proxyPort !== undefined ? { proxyPort } : {}) });
   });
 
 const STATUS_LINE: Record<LawMapRow['status'], string> = {
