@@ -303,3 +303,25 @@ describe('мягкая остановка и оценка', () => {
     expect(r.partial_reason).toBe('budget');
   });
 });
+
+describe('onEstimate после остановки', () => {
+  it('stop во время трассировки: onEstimate не вызывается', async () => {
+    const srv = createServer((_q, res) => { res.setHeader('content-type', 'application/json'); res.end('{}'); });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      const J2 = '<testsuites><testsuite name="s"><testcase classname="a.spec" name="t1"/><testcase classname="a.spec" name="t2"/></testsuite></testsuites>';
+      await writeFile(join(dir, 'gen.sh'), `echo run >> runs.txt\ncurl -s --noproxy '*' "$BASE_URL/api/x" >/dev/null\nsleep 0.6\ncat > r.xml <<'X'\n${J2}\nX\n`);
+      const c = cfg({ command: 'sh gen.sh', single: 'sh gen.sh', junit: 'r.xml' });
+      c.app.base_url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+      c.corruptions = [{ id: 'api-500', match: { method: 'GET', path: '/api/x' }, action: { fail: 500 } }];
+      const ac = new AbortController();
+      void (async () => { for (let i = 0; i < 400; i++) { try { if ((await readFile(join(dir, 'runs.txt'), 'utf8')).trim().split('\n').length >= 2) break; } catch { /* ещё нет */ } await new Promise((r) => setTimeout(r, 25)); } ac.abort(); })();
+      let called = 0;
+      const r = await runSensitivity({ dir, config: c, workDir: join(dir, 'work'), stop: ac.signal, onEstimate: async () => { called++; } });
+      expect(called).toBe(0);
+      expect(r.partial_reason).toBe('stopped_by_user');
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+});

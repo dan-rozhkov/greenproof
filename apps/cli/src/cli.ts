@@ -31,7 +31,7 @@ import {
   type Report,
   type StandCheck,
 } from '@greenproof/engine';
-import { confirmEstimate, installStopHandlers } from './local.js';
+import { confirmEstimate, installStopHandlers, stopExitCode } from './local.js';
 import {
   LoginError,
   ModelAuthError,
@@ -318,12 +318,14 @@ program
     const proxyPort = parsePort(process.env.GREENPROOF_PROXY_PORT);
     const workDir = await mkdtemp(join(tmpdir(), 'greenproof-run-'));
     const handlers = installStopHandlers({ onForceExit: () => { if (!o.keepWork) rmSync(workDir, { recursive: true, force: true }); } });
+    let finished: Report | undefined;
     try {
       const report = await runSensitivity({ dir, config, workDir, signal: handlers.hard, stop: handlers.stop, onEstimate: (e) => confirmEstimate(e, { yes: o.yes === true }), ...(proxyPort !== undefined ? { proxyPort } : {}), ...(egressProxy ? { egressProxy } : {}), ...(targetFiles !== undefined ? { targetFiles } : {}), ...(standAuth ? { standAuth } : {}) });
+      finished = report;
       const out = await writeReport(resolve(o.out), report);
       console.log(o.json ? JSON.stringify(report, null, 2) : summary(report, out.html));
       if (report.sensitivity.reason === 'reset-failed') { console.error('Команда run.reset упала или превысила reset_timeout_sec (отчёт записан)'); process.exitCode = 2; }
-      if (o.gate && policy && !handlers.signalled()) {
+      if (o.gate && policy && stopExitCode(handlers.signalled(), report) === undefined) {
         const changed = targetFiles ?? [];
         const baseSources: Record<string, string | null> = {};
         for (const path of new Set(matchTargets(changed, report.tests).byTest.values())) baseSources[path] = base ? await base.show(path) : null;
@@ -332,7 +334,7 @@ program
         (o.json ? console.error : console.log)(gateText(g));
         if (g.conclusion === 'failure') process.exitCode = 5;
       }
-      if (upload && !handlers.signalled()) {
+      if (upload && stopExitCode(handlers.signalled(), report) === undefined) {
         const url = await uploadReport(upload, report, handlers.hard, egressProxy);
         // с --json stdout остаётся чистым JSON
         (o.json ? console.error : console.log)(`Ссылка на отчёт: ${url}`);
@@ -344,9 +346,10 @@ program
       if (o.keepWork) console.error(`Рабочий каталог: ${workDir}`);
       else await rm(workDir, { recursive: true, force: true });
     }
-    if (handlers.signalled()) {
+    const code = stopExitCode(handlers.signalled(), finished);
+    if (code !== undefined) {
       console.error('Прервано');
-      process.exit(handlers.signalled() === 'SIGINT' ? 130 : 143);
+      process.exit(code);
     }
   });
 

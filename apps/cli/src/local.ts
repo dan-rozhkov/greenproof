@@ -73,3 +73,13 @@ export async function confirmEstimate(
   // на паузе Ctrl-C приходит в readline, а не процессу: передаём его обработчикам как обычный сигнал
   if (interrupted) process.kill(process.pid, 'SIGINT');
 }
+
+/**
+ * Код выхода после сигнала. 130/143 — если прогон оборван без отчёта (`report` не задан) или отчёт частичный
+ * по остановке пользователя; иначе (сигнал пришёл, но отчёт полный) — undefined: завершаем как обычно.
+ */
+export function stopExitCode(sig: NodeJS.Signals | undefined, report?: { partial_reason?: string }): number | undefined {
+  if (sig === undefined) return undefined;
+  if (report !== undefined && report.partial_reason !== 'stopped_by_user') return undefined;
+  return sig === 'SIGTERM' ? 143 : 130;
+}

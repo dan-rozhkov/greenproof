@@ -295,7 +295,7 @@ export async function runSensitivity(opts: RunOptions): Promise<Report> {
     rules = catalog;
     const eligible = baseTests.filter((t) => t.baseline === 'passed' && t.verdict === undefined);
     const pairs = targetPairs(catalog, eligible, cfg.budget.max_tests_per_corruption, rawVisited, primaryHost);
-    if (opts.onEstimate) {
+    if (opts.onEstimate && !opts.stop?.aborted) {
       const perPairMs = traceDurations.length > 0 ? traceDurations.reduce((a, b) => a + b, 0) / traceDurations.length : 0;
       await opts.onEstimate({ pairs: pairs.length, perPairMs, totalMs: Math.min(pairs.length * perPairMs, budget.remainingMs) });
     }
