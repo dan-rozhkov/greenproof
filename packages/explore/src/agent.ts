@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { AreaContext } from './context.js';
 import type { Law } from './laws.js';
-import type { ModelClient } from './model.js';
+import { ModelOutputError, type ModelClient } from './model.js';
 import { TRUNCATED_MARK, truncateAria, type Observation, type Step } from './observe.js';
 import { checkStory, compileOracle } from './oracle.js';
 import type { Story } from './player.js';
@@ -78,24 +78,32 @@ export async function writeOracle(
   let previous: { source: string; error: string } | undefined;
   let source = '';
   for (let n = 1; n <= MAX_ORACLE_ATTEMPTS; n++) {
-    const res = await model.generate({
-      purpose: `oracle-${area}-${n}`,
-      system: ORACLE_SYSTEM_PROMPT,
-      payload: {
-        area,
-        laws: accepted.map(lawView),
-        tests: ctx.tests,
-        hints: ctx.hints,
-        openapi: ctx.openapi,
-        walk: ctx.walk,
-        recorded,
-        ...(extra?.current ? { current: extra.current } : {}),
-        ...(extra?.falseAlarms?.length ? { falseAlarms: extra.falseAlarms } : {}),
-        ...(previous ? { previous } : {}),
-      },
-      schema: oracleSchema,
-      maxTokens: AGENT_MAX_TOKENS,
-    });
+    let res: { source: string };
+    try {
+      res = await model.generate({
+        purpose: `oracle-${area}-${n}`,
+        system: ORACLE_SYSTEM_PROMPT,
+        payload: {
+          area,
+          laws: accepted.map(lawView),
+          tests: ctx.tests,
+          hints: ctx.hints,
+          openapi: ctx.openapi,
+          walk: ctx.walk,
+          recorded,
+          ...(extra?.current ? { current: extra.current } : {}),
+          ...(extra?.falseAlarms?.length ? { falseAlarms: extra.falseAlarms } : {}),
+          ...(previous ? { previous } : {}),
+        },
+        schema: oracleSchema,
+        maxTokens: AGENT_MAX_TOKENS,
+      });
+    } catch (e) {
+      // обрезанный или негодный ответ — неудачная попытка, а не падение прогона; на последней ошибка выходит наружу
+      if (!(e instanceof ModelOutputError) || n === MAX_ORACLE_ATTEMPTS) throw e;
+      previous = { source: '', error: `${oneLine(e)}: ответ не получен, пиши оракул короче и без длинных рассуждений` };
+      continue;
+    }
     source = res.source;
     let error: string | undefined;
     try {

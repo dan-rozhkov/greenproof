@@ -144,7 +144,7 @@ npm run greenproof -- explore dashboard fixtures/suite-playwright --base-url htt
 | `base_url` | адрес API, по умолчанию `GREENPROOF_LLM_BASE_URL` |
 | `id` | идентификатор модели, по умолчанию `GREENPROOF_LLM_MODEL` |
 | `api_key_env` | имя переменной с ключом, по умолчанию `GREENPROOF_LLM_API_KEY` |
-| `structured` | `json_schema` (по умолчанию), `json_object` или `prompt` — как просить JSON |
+| `structured` | `json_schema` (по умолчанию), `json_object` или `prompt` — как просить JSON; по умолчанию `GREENPROOF_LLM_STRUCTURED` |
 | `reasoning_effort` | `low`, `medium`, `high` — если модель поддерживает; по умолчанию `GREENPROOF_LLM_REASONING_EFFORT` |
 | `max_output_tokens` | максимум токенов ответа для всех вызовов; по умолчанию `GREENPROOF_LLM_MAX_OUTPUT_TOKENS` |
 | `price` | `{ input, output }`, $ за 1M токенов; нужен, чтобы считать расходы в $ |

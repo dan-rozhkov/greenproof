@@ -57,6 +57,21 @@ describe('loadExploreConfig', () => {
     expect(c.model).toMatchObject({ id: 'm1', base_url: 'https://openrouter.ai/api/v1', reasoning_effort: 'low', structured: 'json_object', price: { input: 1, output: 2 }, headers: { 'X-Title': 'gp' } });
   });
 
+  it('structured по умолчанию из GREENPROOF_LLM_STRUCTURED; конфиг важнее; без обоих json_schema; иное значение -> ошибка', () => {
+    const saved = process.env.GREENPROOF_LLM_STRUCTURED;
+    try {
+      delete process.env.GREENPROOF_LLM_STRUCTURED;
+      expect(loadExploreConfig({ areas: { a: { entry: '/a' } } }).model.structured).toBe('json_schema');
+      process.env.GREENPROOF_LLM_STRUCTURED = 'json_object';
+      expect(loadExploreConfig({ areas: { a: { entry: '/a' } } }).model.structured).toBe('json_object');
+      expect(loadExploreConfig({ areas: { a: { entry: '/a' } }, model: { structured: 'prompt' } }).model.structured).toBe('prompt');
+      process.env.GREENPROOF_LLM_STRUCTURED = 'xml';
+      expect(() => loadExploreConfig({ areas: { a: { entry: '/a' } } })).toThrow(/GREENPROOF_LLM_STRUCTURED/);
+    } finally {
+      if (saved === undefined) delete process.env.GREENPROOF_LLM_STRUCTURED; else process.env.GREENPROOF_LLM_STRUCTURED = saved;
+    }
+  });
+
   it('reasoning_effort по умолчанию из GREENPROOF_LLM_REASONING_EFFORT; конфиг важнее; иное значение -> ошибка model', () => {
     const saved = process.env.GREENPROOF_LLM_REASONING_EFFORT;
     try {

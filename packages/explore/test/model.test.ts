@@ -304,6 +304,15 @@ describe('боевой транспорт (подменённый client)', () =
       expect(err.cause).toBe(e);
     }
   });
+  it('404 OpenRouter «No endpoints … requested parameters» -> подсказка про structured: json_object', async () => {
+    const msg = 'No endpoints found that can handle the requested parameters.';
+    const e = new (OpenAI.NotFoundError as any)(404, { message: msg }, msg, new Headers());
+    const err = await gen(mk(() => { throw e; }).c).catch((x) => x);
+    expect(err).toBeInstanceOf(ModelAuthError);
+    expect(err.message).toMatch(/GREENPROOF_LLM_STRUCTURED=json_object/);
+    const plain = new (OpenAI.NotFoundError as any)(404, { message: 'nope' }, 'nope', new Headers());
+    expect((await gen(mk(() => { throw plain; }).c).catch((x) => x)).message).not.toMatch(/json_object/);
+  });
   it('соединение -> ModelOutputError с адресом без учётных данных; ключ не попадает в текст', async () => {
     process.env.GP_TEST_KEY = 'sk-super-secret';
     try {

@@ -5,7 +5,7 @@ import { AGENT_MAX_TOKENS, MAX_SCREENS, MAX_SCREENS_PER_STORY, MAX_SCREEN_ARIA_C
 import type { AreaContext } from '../src/context.js';
 import type { ExploreConfig } from '../src/config.js';
 import type { Law } from '../src/laws.js';
-import { createModelClient, type Transport } from '../src/model.js';
+import { createModelClient, ModelOutputError, type Transport } from '../src/model.js';
 import { MAX_ARIA_CHARS, TRUNCATED_MARK, truncateAria, type Observation, type Step } from '../src/observe.js';
 
 const honest = await readFile(fileURLToPath(new URL('./fixtures/oracles/cart-honest.ts', import.meta.url)), 'utf8');
@@ -64,6 +64,26 @@ describe('writeOracle', () => {
     expect(user).not.toContain('s3cr3t-val-42');
     expect(user).not.toContain('abc-session');
     expect(user).toContain('"total": 0');
+  });
+});
+
+describe('writeOracle: негодный ответ модели', () => {
+  it('обрезанный ответ — неудачная попытка: следующая получает previous с ошибкой и строит оракул', async () => {
+    let i = 0;
+    const spy = vi.fn<Transport>(() => (i++ === 0
+      ? Promise.resolve({ value: null, inputTokens: 1, outputTokens: 1, stop: 'max_tokens' as const })
+      : ok({ source: honest })));
+    const m = createModelClient({ model, budgetUsd: 5, secrets: [], transport: spy });
+    const r = await writeOracle(ctx, laws, [obs(0)], m, 'cart');
+    expect(r).toMatchObject({ attempts: 2, built: true, source: honest });
+    const second = JSON.parse(spy.mock.calls[1]![0].user);
+    expect(second.previous.error).toMatch(/обрезан/);
+  });
+  it('обрезан во всех трёх попытках -> ModelOutputError наружу', async () => {
+    const spy = vi.fn<Transport>(() => Promise.resolve({ value: null, inputTokens: 1, outputTokens: 1, stop: 'max_tokens' as const }));
+    const m = createModelClient({ model, budgetUsd: 5, secrets: [], transport: spy });
+    await expect(writeOracle(ctx, laws, [obs(0)], m, 'cart')).rejects.toBeInstanceOf(ModelOutputError);
+    expect(spy).toHaveBeenCalledTimes(3);
   });
 });
 

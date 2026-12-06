@@ -239,7 +239,10 @@ export function createOpenAITransport(client?: OpenAILike): Transport {
         throw new ModelAuthError(`Нет доступа к модели: задайте переменную ${b.apiKeyEnv ?? 'GREENPROOF_LLM_API_KEY'}`, { cause: e });
       }
       if (e instanceof OpenAI.PermissionDeniedError || e instanceof OpenAI.NotFoundError) {
-        throw new ModelAuthError(`Нет доступа к модели ${b.model}: ${scrub(e.message)}`, { cause: e });
+        const hint = /no endpoints found that can handle the requested parameters/i.test(e.message)
+          ? ' (провайдер не поддерживает параметры запроса: попробуйте structured: json_object или GREENPROOF_LLM_STRUCTURED=json_object)'
+          : '';
+        throw new ModelAuthError(`Нет доступа к модели ${b.model}: ${scrub(e.message)}${hint}`, { cause: e });
       }
       if (e instanceof OpenAI.BadRequestError || e instanceof OpenAI.UnprocessableEntityError) {
         throw new ModelConfigError(

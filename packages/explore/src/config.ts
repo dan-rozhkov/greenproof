@@ -89,7 +89,7 @@ const schema = z
         base_url: z.string().url().optional(),
         id: z.string().min(1).optional(),
         api_key_env: z.string().min(1).default('GREENPROOF_LLM_API_KEY'),
-        structured: z.enum(['json_schema', 'json_object', 'prompt']).default('json_schema'),
+        structured: z.enum(['json_schema', 'json_object', 'prompt']).optional(),
         reasoning_effort: z.enum(['low', 'medium', 'high']).optional(),
         price: z.object({ input: z.number().nonnegative(), output: z.number().nonnegative() }).strict().optional(),
         headers: z.record(z.string(), z.string()).optional(),
@@ -102,6 +102,11 @@ const schema = z
         const env = m.reasoning_effort ? undefined : process.env.GREENPROOF_LLM_REASONING_EFFORT || undefined;
         if (env !== undefined && env !== 'low' && env !== 'medium' && env !== 'high') {
           ctx.addIssue({ code: 'custom', message: `GREENPROOF_LLM_REASONING_EFFORT: ожидается low, medium или high, получено "${env}"` });
+          return z.NEVER;
+        }
+        const envStructured = m.structured ? undefined : process.env.GREENPROOF_LLM_STRUCTURED || undefined;
+        if (envStructured !== undefined && envStructured !== 'json_schema' && envStructured !== 'json_object' && envStructured !== 'prompt') {
+          ctx.addIssue({ code: 'custom', message: `GREENPROOF_LLM_STRUCTURED: ожидается json_schema, json_object или prompt, получено "${envStructured}"` });
           return z.NEVER;
         }
         let maxOut = m.max_output_tokens;
@@ -120,6 +125,7 @@ const schema = z
           base_url: m.base_url ?? (process.env.GREENPROOF_LLM_BASE_URL || undefined),
           id: m.id ?? (process.env.GREENPROOF_LLM_MODEL || undefined),
           reasoning_effort: m.reasoning_effort ?? env,
+          structured: m.structured ?? envStructured ?? 'json_schema',
         };
       })
       .prefault({}),
