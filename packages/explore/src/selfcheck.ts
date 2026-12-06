@@ -207,6 +207,14 @@ function isNew(v: Vio, baseline: Map<string, Vio[]>): boolean {
   return old.some((b) => b.expected === v.expected) && !old.some((b) => b.actual === v.actual);
 }
 
+/**
+ * Novelty for relation laws: the input moves, the recorded observation stays, so the ACTUAL stays and the EXPECTED moves.
+ * A violation is new if its slot had no baseline violation or its expectation differs from every baseline one.
+ */
+function isNewRelation(v: Vio, baseline: Map<string, Vio[]>): boolean {
+  const old = baseline.get(slot(v));
+  return !old || old.every((b) => b.expected !== v.expected);
+}
 
 /**
  * Закон зрячий, если оракул заметил хотя бы одну согласованную порчу (новое нарушение этого закона по сравнению с записью).

@@ -394,4 +394,16 @@ describe('самопроверка законов-отношений', () => {
       { lawId: 'L2', sighted: false, reason: 'no-input-story' },
     ]);
   });
+
+  it('отношение на баге приложения: честный оракул зрячий, тавтологичный слепой', async () => {
+    const buggy = {
+      steps: [hoursStory.steps[0]!, fill('3.40'), save],
+      observations: [hoursObs(), hoursObs(), hoursObs('3:23', 12239)],
+    };
+    const honest = await compileOracle(await src('hours-honest'));
+    expect(checkStory(honest, buggy.steps, buggy.observations).violations).toHaveLength(1);
+    expect(selfCheck(honest, [rel()], buggy)).toEqual([{ lawId: 'L1', sighted: true }]);
+    const taut = await compileOracle(await src('hours-ignores-input'));
+    expect(selfCheck(taut, [rel()], buggy)).toEqual([{ lawId: 'L1', sighted: false, reason: 'no-consistent-detected' }]);
+  });
 });
