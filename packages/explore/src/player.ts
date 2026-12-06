@@ -91,10 +91,6 @@ export class ResetError extends Error {
   }
 }
 
-/**
- * Проигрывает историю: reset, новый контекст, вход, entry, шаги; после каждого шага снимает наблюдение.
- * Браузер идёт через прокси движка, поэтому `proxyLog` показывает, какие запросы реально ушли на стенд.
- */
 /** Возвращает стенд в чистое состояние командой `reset` (если задана); сбой — `ResetError`. Общая для проигрывателя и записи агентом. */
 export async function runReset(o: Pick<PlayOptions, 'reset' | 'baseUrl' | 'env' | 'dir' | 'timeoutMs' | 'secrets' | 'inheritEnv'>): Promise<void> {
   if (!o.reset) return;
@@ -102,6 +98,10 @@ export async function runReset(o: Pick<PlayOptions, 'reset' | 'baseUrl' | 'env' 
   if (res.timedOut || res.exitCode !== 0) throw new ResetError(`reset завершился с кодом ${res.exitCode}${res.timedOut ? ' (таймаут)' : ''}\n${res.output}`);
 }
 
+/**
+ * Проигрывает историю: reset, новый контекст, вход, entry, шаги; после каждого шага снимает наблюдение.
+ * Браузер идёт через прокси движка, поэтому `proxyLog` показывает, какие запросы реально ушли на стенд.
+ */
 export async function playStory(o: PlayOptions): Promise<PlayResult> {
   const origin = new URL(o.baseUrl).origin;
   await runReset(o);
