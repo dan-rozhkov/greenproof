@@ -231,6 +231,34 @@ describe('run.retry_baseline_failures', () => {
     expect(t1.verdict).toBe('harmful');
     expect(t1.reason).toBe('fails-in-baseline');
   });
+  it('хостед-умолчания (inherit_env: false, retry: false, origins: []) на loopback: окружение скрыто, упавший harmful без повтора', async () => {
+    process.env.GP_HOSTED_PROBE = 'visible';
+    try {
+      await writeFile(join(dir, 'gen.sh'), `echo run >> runs.txt\necho "[$GP_HOSTED_PROBE]" > env.txt\ncurl -s --noproxy '*' "$BASE_URL/api/x" >/dev/null\ncat > r.xml <<'X'\n${FAIL}\nX\n`);
+      const exec = async (over: Partial<GreenproofConfig['run']>) => {
+        await rm(join(dir, 'runs.txt'), { force: true });
+        const c = cfg({ command: 'sh gen.sh', single: 'sh gen.sh', junit: 'r.xml', ...over });
+        c.app.base_url = url;
+        c.app.origins = [];
+        c.corruptions = [{ id: 'api-500', match: { method: 'GET', path: '/api/x' }, action: { fail: 500 } }];
+        const r = await runSensitivity({ dir, config: c, workDir: join(dir, 'work') });
+        return { r, runs: (await readFile(join(dir, 'runs.txt'), 'utf8')).trim().split('\n').length };
+      };
+      const hosted = await exec({ inherit_env: false, retry_baseline_failures: false });
+      expect((await readFile(join(dir, 'env.txt'), 'utf8')).trim()).toBe('[]');
+      const t1 = hosted.r.tests.find((t) => t.name === 't1')!;
+      expect(t1.verdict).toBe('harmful');
+      expect(t1.reason).toBe('fails-in-baseline');
+      expect(t1.baseline).toBe('failed');
+      expect(hosted.r.degraded).not.toContain('loopback-third-party');
+      // тот же набор с повтором и inherit_env: на один запуск больше и окружение видно
+      const local = await exec({ inherit_env: true, retry_baseline_failures: true });
+      expect(local.runs).toBe(hosted.runs + 1);
+      expect((await readFile(join(dir, 'env.txt'), 'utf8')).trim()).toBe('[visible]');
+    } finally {
+      delete process.env.GP_HOSTED_PROBE;
+    }
+  });
   it('все упали в baseline, все прошли при повторе → нет stand-suspect', async () => {
     const ALLFAIL = '<testsuites><testsuite name="s"><testcase classname="a.spec" name="t1"><failure message="boom"/></testcase><testcase classname="a.spec" name="t2"><failure message="boom"/></testcase></testsuite></testsuites>';
     await writeFile(join(dir, 'gen.sh'), `curl -s --noproxy '*' "$BASE_URL/api/x" >/dev/null\nif [ -f flag ]; then cat > r.xml <<'X'\n${PASS}\nX\nelse touch flag; cat > r.xml <<'X'\n${ALLFAIL}\nX\nfi\n`);
