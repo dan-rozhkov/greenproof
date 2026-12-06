@@ -8,12 +8,13 @@ import { BrowserController } from '@sideform/browser-agent/controller';
 import type { ExploreConfig, ForbidRule } from './config.js';
 import { ModelBudgetError } from './model.js';
 import type { Step } from './observe.js';
-import { guardRoutes } from './player.js';
+import { guardBridge } from './agent-guard.js';
+import { guardRoutes, runReset } from './player.js';
 import { reproToSteps } from './repro.js';
 import { LoginError, credential, doLogin, resolveStorageState } from './walk.js';
 
 /** Пределы одной цели: запросов к модели и времени. */
-export const AGENT_MAX_REQUESTS = 40;
+export const AGENT_MAX_REQUESTS = 30;
 export const AGENT_DEADLINE_MS = 240_000;
 
 /** Раздел промпта агента: стенд тестовый, данные меняются и сохраняются, опасное запрещено. */
@@ -29,6 +30,8 @@ export interface RecordOptions {
   baseUrl: string;
   entry: string;
   login?: ExploreConfig['login'];
+  /** Команда `reset`: выполняется перед каждой записью, как перед каждой историей в `playStory`. */
+  reset?: string;
   forbid: ForbidRule[];
   secrets: string[];
   agentModel: LanguageModel;
@@ -64,13 +67,24 @@ function watchBudget(model: LanguageModel, onBudget: () => void): LanguageModel 
 }
 
 /**
- * Записывает цель: отдельный браузер (маршрут блокирует `forbid` и платёжные хосты), вход до агента,
- * `runBrowseAgent` с repro-трассой и перевод трассы в шаги истории. Агент ходит без прокси движка и коллектора:
- * наблюдения потом снимает обычный `playStory`.
+ * Записывает цель: `reset` стенда, отдельный браузер (маршрут блокирует `forbid` и платёжные хосты), вход до агента,
+ * `runBrowseAgent` с repro-трассой и перевод трассы в шаги истории. Действия агента по элементам с запрещёнными
+ * именами (`forbid`, выход) мост отклоняет. Агент ходит без прокси движка и коллектора: наблюдения потом снимает
+ * обычный `playStory`.
  */
 export async function recordGoal(goal: string, o: RecordOptions): Promise<RecordResult> {
   const origin = new URL(o.baseUrl).origin;
   const timeoutMs = o.timeoutMs ?? 60_000;
+  // запись начинается с того же чистого стенда, с которого потом играется история
+  await runReset({
+    ...(o.reset ? { reset: o.reset } : {}),
+    baseUrl: o.baseUrl,
+    ...(o.env ? { env: o.env } : {}),
+    dir: o.dir,
+    timeoutMs,
+    secrets: o.secrets,
+    ...(o.inheritEnv ? { inheritEnv: true } : {}),
+  });
   const storageState = await resolveStorageState({
     ...(o.login ? { login: o.login } : {}),
     dir: o.dir,
@@ -113,7 +127,9 @@ export async function recordGoal(goal: string, o: RecordOptions): Promise<Record
       model: watchBudget(o.agentModel, () => {
         budget = true;
       }),
-      browser: controllerBridge(controller),
+      browser: guardBridge(controllerBridge(controller), o.forbid),
+      // модели текстовые: инструмент снимка экрана только тратит ход
+      screenshots: false,
       url: new URL(o.entry, origin).href,
       maxRequests: AGENT_MAX_REQUESTS,
       deadlineMs: AGENT_DEADLINE_MS,

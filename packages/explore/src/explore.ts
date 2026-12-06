@@ -55,7 +55,7 @@ export interface ExploreRunOptions {
 }
 
 /** Целей в одном раунде не больше этого (и не больше остатка budget.stories). */
-export const MAX_GOALS_PER_ROUND = 6;
+export const MAX_GOALS_PER_ROUND = 4;
 
 export class ReplayError extends Error {
   constructor(message: string) {
@@ -613,6 +613,7 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
           baseUrl: o.baseUrl,
           entry: o.areaCfg.entry,
           ...(o.cfg.login ? { login: o.cfg.login } : {}),
+          ...(o.cfg.reset ? { reset: o.cfg.reset } : {}),
           forbid: o.cfg.forbid,
           secrets: o.secrets,
           agentModel: agentModel!,

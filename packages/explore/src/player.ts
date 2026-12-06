@@ -43,7 +43,7 @@ export interface PlayResult {
 /** Встроенный список: что проигрыватель не нажимает и не запрашивает никогда, даже без `forbid` в конфиге. */
 const BUILTIN_FORBID_NAMES = [/удалить\s+(мой\s+)?(аккаунт|профиль)/i, /delete\s+(my\s+)?(account|profile)/i];
 const PAYMENT_HOSTS = /(^|\.)(stripe\.com|paypal\.com|yookassa\.ru|yoomoney\.ru|cloudpayments\.ru|tinkoff\.ru|checkout\.com|braintreegateway\.com|adyen\.com)$/i;
-const LOGOUT_RE = /logout|sign.?out|выход|выйти/i;
+export const LOGOUT_RE = /logout|sign.?out|выход|выйти/i;
 
 let sharedCaDir: Promise<string> | undefined;
 const caDir = (): Promise<string> => (sharedCaDir ??= mkdtemp(join(tmpdir(), 'greenproof-player-ca-')));
@@ -95,13 +95,16 @@ export class ResetError extends Error {
  * Проигрывает историю: reset, новый контекст, вход, entry, шаги; после каждого шага снимает наблюдение.
  * Браузер идёт через прокси движка, поэтому `proxyLog` показывает, какие запросы реально ушли на стенд.
  */
+/** Возвращает стенд в чистое состояние командой `reset` (если задана); сбой — `ResetError`. Общая для проигрывателя и записи агентом. */
+export async function runReset(o: Pick<PlayOptions, 'reset' | 'baseUrl' | 'env' | 'dir' | 'timeoutMs' | 'secrets' | 'inheritEnv'>): Promise<void> {
+  if (!o.reset) return;
+  const res = await execCommand(o.reset, { cwd: o.dir, env: { ...o.env, BASE_URL: o.baseUrl }, timeoutMs: o.timeoutMs, secrets: o.secrets, ...(o.inheritEnv ? { inheritEnv: true } : {}) });
+  if (res.timedOut || res.exitCode !== 0) throw new ResetError(`reset завершился с кодом ${res.exitCode}${res.timedOut ? ' (таймаут)' : ''}\n${res.output}`);
+}
+
 export async function playStory(o: PlayOptions): Promise<PlayResult> {
   const origin = new URL(o.baseUrl).origin;
-  const baseEnv = { ...o.env, BASE_URL: o.baseUrl };
-  if (o.reset) {
-    const res = await execCommand(o.reset, { cwd: o.dir, env: baseEnv, timeoutMs: o.timeoutMs, secrets: o.secrets, ...(o.inheritEnv ? { inheritEnv: true } : {}) });
-    if (res.timedOut || res.exitCode !== 0) throw new ResetError(`reset завершился с кодом ${res.exitCode}${res.timedOut ? ' (таймаут)' : ''}\n${res.output}`);
-  }
+  await runReset(o);
   let storageState: string | undefined;
   if (o.login && !('form' in o.login)) {
     storageState = await resolveStorageState({ ...o, ...(o.env ? { env: o.env } : {}) });

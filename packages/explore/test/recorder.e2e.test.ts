@@ -8,8 +8,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ModelBudgetError } from '../src/model.js';
 import type { Step } from '../src/observe.js';
 import { playStory } from '../src/player.js';
+import { AGENT_FORBID_MESSAGE } from '../src/agent-guard.js';
 import { recordGoal } from '../src/recorder.js';
-import { act, call, done, findElement, scripted, type Turn } from './agent-script.js';
+import { act, call, done, findElement, lastToolOutput, scripted, type Turn } from './agent-script.js';
 
 let server: Server;
 let url: string;
@@ -90,5 +91,38 @@ describe('recordGoal: агент записывает историю', () => {
     if (!('steps' in r)) return;
     expect(r.steps.some((s) => s.kind === 'select' && s.value === 'week')).toBe(true);
     expect(r.steps.some((s) => s.kind === 'click' && JSON.stringify(s).includes('dialog'))).toBe(false);
+  });
+
+  it('forbid по имени: нажатие Save по индексу и по тексту отклонено, агент видит ошибку; reset перед записью', { timeout: 180_000 }, async () => {
+    const seen: unknown[] = [];
+    const turns: (Turn | ((p: unknown[]) => Turn))[] = [
+      call('browse_snapshot', {}),
+      (p) => {
+        const el = findElement(p, ['Save']);
+        return act({ action: 'click', index: el.index, snapshotId: el.snapshotId });
+      },
+      (p) => {
+        seen.push(lastToolOutput(p));
+        return act({ action: 'click', target: 'Save' });
+      },
+      (p) => {
+        seen.push(lastToolOutput(p));
+        return done('Сохранить не дали');
+      },
+    ];
+    const r = await recordGoal('Сохрани строку', {
+      baseUrl: url,
+      entry: '/',
+      reset: 'echo reset >> reset.log',
+      forbid: [{ role: 'button', name: 'Save' }],
+      secrets: [],
+      agentModel: scripted(turns),
+      insecureTls: false,
+      dir: tmp,
+    });
+    expect(seen).toHaveLength(2);
+    for (const out of seen) expect(JSON.stringify(out)).toContain(AGENT_FORBID_MESSAGE);
+    if ('steps' in r) expect(r.steps.some((s) => isClick(s, 'Save') || isClick(s, 'dialog'))).toBe(false);
+    expect((await readFile(join(tmp, 'reset.log'), 'utf8')).trim().split('\n')).toEqual(['reset']);
   });
 });
