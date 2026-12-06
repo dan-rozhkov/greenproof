@@ -1,9 +1,11 @@
 import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadConfig, stripVolatile, type GreenproofConfig } from '@greenproof/engine';
+import { ModelOutputError } from '../src/model.js';
 import { loadExploreConfig, type ExploreConfig } from '../src/config.js';
 import { runExplore, runReplay, loadStories, oracleFingerprint, type ExploreRunOptions } from '../src/explore.js';
 import { findingsPath, loadFindings, saveFindings } from '../src/findings.js';
@@ -280,6 +282,45 @@ describe('explore: слепые законы, обход, бюджеты', () =>
     expect(r.stories.played).toBe(5);
   });
 
+  it('второй раунд упал (ModelOutputError): находки первого раунда есть, degraded stories-round2, не partial', { timeout: 900_000 }, async () => {
+    const dir = await suiteCopy();
+    const app = await start([]);
+    const e = await env(dir, app);
+    const lines: string[] = [];
+    const model = cassetteModel(e, 'oracle-cart', {
+      spy: (req) => {
+        if ((req as { purpose: string }).purpose === 'stories-cart-2') throw new ModelOutputError('Ответ модели обрезан по лимиту токенов\nвторая строка');
+      },
+    });
+    const r = await runExplore(opts(e, { model, onProgress: (l) => lines.push(l) }));
+    expect(r.degraded).toContain('stories-round2');
+    expect(r.degraded).not.toContain('model-budget');
+    expect(r.partial).toBe(false);
+    expect(r.stories.total).toBe(4);
+    expect(r.findings.length).toBeGreaterThan(0);
+    const warn = lines.find((l) => l.includes('второй раунд историй пропущен'));
+    expect(warn).toContain('Ответ модели обрезан');
+    expect(warn).not.toContain('вторая строка');
+  });
+
+  it('второй раунд: бюджет минут браузера исчерпан после первого -> модель не зовётся, browser-budget', { timeout: 900_000 }, async () => {
+    const dir = await suiteCopy();
+    const app = await start([]);
+    const e = await env(dir, app);
+    const purposes: string[] = [];
+    const realNow = Date.now.bind(Date);
+    let jump = 0;
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + jump);
+    try {
+      const model = cassetteModel(e, 'oracle-cart', { spy: (req) => purposes.push((req as { purpose: string }).purpose) });
+      const r = await runExplore(opts(e, { model, onProgress: (l) => { if (/^История S4:/.test(l)) setTimeout(() => { jump = 3_600_000; }, 0); } }));
+      expect(purposes.filter((p) => p.startsWith('stories-'))).toEqual(['stories-cart-1']);
+      expect(r.degraded).toContain('browser-budget');
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it('второй раунд не запускается, если корзина историй исчерпана (stories: 4)', { timeout: 900_000 }, async () => {
     const dir = await suiteCopy();
     const app = await start([]);
@@ -297,7 +338,7 @@ describe('explore: слепые законы, обход, бюджеты', () =>
     const e = await env(dir, app);
     const purposes: string[] = [];
     // кассета с одной историей из одного goto: экран совпадает со снимком обхода
-    const tmp = await mkdtemp(join(root, 'fixtures', '.tmp-cassette-'));
+    const tmp = await mkdtemp(join(tmpdir(), 'gp-cassette-'));
     copies.push(tmp);
     await cp(join(cassettes, 'oracle-cart'), tmp, { recursive: true });
     await writeFile(join(tmp, 'stories-cart-1.json'), JSON.stringify({ promptHash: 'handwritten', value: { stories: [{ laws: ['L1'], steps: [{ kind: 'goto', path: '/cart' }] }] }, inputTokens: 1000, outputTokens: 500 }));

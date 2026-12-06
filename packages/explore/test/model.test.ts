@@ -140,6 +140,16 @@ describe('боевой транспорт (подменённый client)', () =
     const partial = gen(mk(() => resp({ finish_reason: 'length', message: { content: '{"answer":', refusal: null } })).c);
     await expect(partial).rejects.toThrow(/^Ответ модели обрезан по лимиту токенов$/);
   });
+  it('max_output_tokens перекрывает и умолчание, и maxTokens запроса; сообщение об обрезке показывает действующее значение', async () => {
+    const a = mk(() => resp(), { max_output_tokens: 8000 });
+    await a.c.generate({ purpose: 'p', system: 's', payload: {}, schema, maxTokens: 48000 });
+    expect(args(a.create).max_tokens).toBe(8000);
+    const b = mk(() => resp());
+    await b.c.generate({ purpose: 'p', system: 's', payload: {}, schema, maxTokens: 48000 });
+    expect(args(b.create).max_tokens).toBe(48000);
+    const t = mk(() => resp({ finish_reason: 'length', message: { content: '', refusal: null } }), { max_output_tokens: 8000 });
+    await expect(t.c.generate({ purpose: 'p', system: 's', payload: {}, schema, maxTokens: 48000 })).rejects.toThrow(/\(8000\): весь лимит/);
+  });
   it('reasoning_effort передаётся, если задан', async () => {
     const { create, c } = mk(() => resp(), { reasoning_effort: 'low' });
     await gen(c);

@@ -73,7 +73,7 @@ export const OracleReportSchema = z.object({
     warnings: z.array(z.string()),
   }),
   partial: z.boolean(),
-  degraded: z.array(z.enum(['model-budget', 'no-reset', 'browser-budget', 'stories-budget', 'context-truncated', 'oracle-not-built'])),
+  degraded: z.array(z.enum(['model-budget', 'no-reset', 'browser-budget', 'stories-budget', 'stories-round2', 'context-truncated', 'oracle-not-built'])),
   laws: z.array(law),
   oracle: z.object({ built: z.boolean(), attempts: z.number(), reused: z.boolean() }),
   blindLaws: z.array(z.object({ lawId: z.string(), reason: z.string() })),
@@ -114,6 +114,7 @@ const DEGRADED_RU: Record<OracleReport['degraded'][number], string> = {
   'no-reset': 'в конфиге нет reset: истории могли влиять друг на друга',
   'browser-budget': 'бюджет минут браузера исчерпан',
   'stories-budget': 'истории сверх лимита budget.stories не проиграны',
+  'stories-round2': 'второй раунд историй не получен (ошибка модели): проиграны истории первого раунда',
   'context-truncated': 'контекст урезан',
   'oracle-not-built': 'оракул не построен за 3 попытки',
 };

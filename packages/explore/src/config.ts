@@ -26,6 +26,8 @@ export interface ExploreConfig {
     extra_body?: Record<string, unknown>;
     /** Имя поля лимита ответа; по умолчанию max_completion_tokens для api.openai.com, иначе max_tokens. */
     max_tokens_param?: 'max_completion_tokens' | 'max_tokens';
+    /** Максимум токенов ответа для всех вызовов модели; перекрывает и умолчание 16000, и 48000 оракула/историй. По умолчанию GREENPROOF_LLM_MAX_OUTPUT_TOKENS. */
+    max_output_tokens?: number;
   };
   /** `budget.model_usd` явно задан в конфиге (иначе действует умолчание). */
   model_usd_explicit: boolean;
@@ -93,6 +95,7 @@ const schema = z
         headers: z.record(z.string(), z.string()).optional(),
         extra_body: z.record(z.string(), z.unknown()).optional(),
         max_tokens_param: z.enum(['max_completion_tokens', 'max_tokens']).optional(),
+        max_output_tokens: z.number().int().positive().optional(),
       })
       .strict()
       .transform((m, ctx) => {
@@ -101,8 +104,19 @@ const schema = z
           ctx.addIssue({ code: 'custom', message: `GREENPROOF_LLM_REASONING_EFFORT: ожидается low, medium или high, получено "${env}"` });
           return z.NEVER;
         }
+        let maxOut = m.max_output_tokens;
+        const envMax = maxOut !== undefined ? undefined : process.env.GREENPROOF_LLM_MAX_OUTPUT_TOKENS || undefined;
+        if (envMax !== undefined) {
+          const n = Number(envMax);
+          if (!/^\d+$/.test(envMax) || !Number.isSafeInteger(n) || n <= 0) {
+            ctx.addIssue({ code: 'custom', message: `GREENPROOF_LLM_MAX_OUTPUT_TOKENS: ожидается положительное целое, получено "${envMax}"` });
+            return z.NEVER;
+          }
+          maxOut = n;
+        }
         return {
           ...m,
+          max_output_tokens: maxOut,
           base_url: m.base_url ?? (process.env.GREENPROOF_LLM_BASE_URL || undefined),
           id: m.id ?? (process.env.GREENPROOF_LLM_MODEL || undefined),
           reasoning_effort: m.reasoning_effort ?? env,

@@ -327,6 +327,7 @@ export function createModelClient(opts: {
         throw new ModelBudgetError(`Лимит токенов модели исчерпан: потрачено ${tokens} из ${budgetTokens}`);
       }
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(req.purpose)) throw new Error(`Недопустимый purpose "${req.purpose}"`);
+      const maxTokens = opts.model.max_output_tokens ?? req.maxTokens ?? 16000;
       const user = JSON.stringify(redact(req.payload, opts.secrets), null, 2);
       const hash = createHash('sha256').update(req.system + user).digest('hex');
       const cassetteDir = process.env.GREENPROOF_MODEL_CASSETTE;
@@ -361,7 +362,7 @@ export function createModelClient(opts: {
           purpose: req.purpose,
           system: req.system,
           user,
-          maxTokens: req.maxTokens ?? 16000,
+          maxTokens,
           schema: req.schema as z.ZodType<unknown>,
           structured: opts.model.structured,
           reasoningEffort: opts.model.reasoning_effort,
@@ -382,7 +383,7 @@ export function createModelClient(opts: {
         if (r.stop === 'max_tokens') {
           throw new ModelOutputError(
             r.reasoningOnly
-              ? `Ответ модели обрезан по лимиту токенов (${req.maxTokens ?? 16000}): весь лимит ушёл на рассуждения, ответа нет; попробуйте reasoning_effort: low или другую модель`
+              ? `Ответ модели обрезан по лимиту токенов (${maxTokens}): весь лимит ушёл на рассуждения, ответа нет; попробуйте reasoning_effort: low или другую модель`
               : 'Ответ модели обрезан по лимиту токенов',
           );
         }

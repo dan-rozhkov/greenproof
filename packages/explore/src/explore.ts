@@ -515,26 +515,37 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     const round1 = adopt(proposed);
     let budgetOk = await playAll(round1);
 
-    // 6б. второй раунд: экраны, которые появились только после действий (их нет в снимках обхода)
+    // 6б. второй раунд: экраны, которые появились только после действий (их нет в снимках обхода).
+    // Раунд необязателен: первый завершён, поэтому сбой второго не делает отчёт partial, а только degraded.
     const remaining = limit - stories.length;
     if (sighted.size > 0 && budgetOk && !c.signal?.aborted && remaining > 0 && !c.degraded.has('model-budget')) {
-      const screens = newScreens(walk, played.map((p) => ({ story: p.story, recorded: p.res.recorded })));
+      const screens = newScreens(walk, played.map((p) => ({ story: p.story, recorded: p.res.recorded })), o.secrets);
       if (screens.length > 0) {
-        let proposed2: Story[] = [];
-        try {
-          progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
-          proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2 });
-        } catch (e) {
-          if (!(e instanceof ModelBudgetError)) throw e;
+        if ((Date.now() - c.startedMs) / 60_000 >= o.cfg.budget.browser_minutes) {
           c.partial = true;
-          c.degraded.add('model-budget');
+          c.degraded.add('browser-budget');
+          budgetOk = false;
+        } else {
+          let proposed2: Story[] = [];
+          try {
+            progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
+            proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining + 1, { screens, round: 2 });
+          } catch (e) {
+            if (c.signal?.aborted) throw e;
+            if (e instanceof ModelBudgetError) {
+              c.degraded.add('model-budget');
+            } else {
+              c.degraded.add('stories-round2');
+              const msg = String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 300);
+              progress(`Предупреждение: второй раунд историй пропущен (${msg}); отчёт по историям первого раунда`);
+            }
+          }
+          if (proposed2.length > remaining) {
+            c.degraded.add('stories-budget');
+            proposed2 = proposed2.slice(0, remaining);
+          }
+          budgetOk = await playAll(adopt(proposed2));
         }
-        if (proposed2.length > remaining) {
-          c.partial = true;
-          c.degraded.add('stories-budget');
-          proposed2 = proposed2.slice(0, remaining);
-        }
-        budgetOk = await playAll(adopt(proposed2));
       }
     }
 

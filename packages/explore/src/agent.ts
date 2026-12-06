@@ -2,9 +2,10 @@ import { z } from 'zod';
 import type { AreaContext } from './context.js';
 import type { Law } from './laws.js';
 import type { ModelClient } from './model.js';
-import { TRUNCATED_MARK, type Observation, type Step } from './observe.js';
+import { TRUNCATED_MARK, truncateAria, type Observation, type Step } from './observe.js';
 import { checkStory, compileOracle } from './oracle.js';
 import type { Story } from './player.js';
+import { maskSecretValues } from './redact.js';
 import type { WalkResult } from './walk.js';
 
 export const MAX_ORACLE_ATTEMPTS = 3;
@@ -38,7 +39,7 @@ export const STORIES_SYSTEM_PROMPT = `Ты предлагаешь истории
 - role и name бери из снимков walk.pages[].aria (например, button "Добавить яблоко") или, если передан screens, из screens[].aria. Экраны из screens появились только после действий: история, которая берёт оттуда элемент, сначала повторяет steps этого экрана (с goto) и только потом использует элемент. path начинается с /.
 - wait.ms не больше 1000. «Дважды подряд» — два click подряд без wait или с wait 0..300.
 - Придумывай не только «счастливый путь»: пустые и предельные значения, «отмени и повтори», «дважды подряд», «вернись назад (back) и проверь», «перезагрузи (reload) посреди».
-- Думай, как отменить сделанное: удалить добавленное, проверить итог и счётчики после удаления.
+- Если в снимках (walk.pages или screens) видны элементы, которыми можно отменить сделанное (удалить, убрать, очистить), используй их: удали добавленное и проверь итог и счётчики после удаления. Не выдумывай элементов, которых нет в снимках.
 - Не нажимай «удалить аккаунт», оплату, выход из системы.
 - Каждая история ссылается на законы (laws) из списка, которые она проверяет. Начинай историю с goto на страницу области.
 - Если у стенда нет сброса состояния, создавай свои данные с уникальными метками.
@@ -134,27 +135,36 @@ export interface Screen { path: string; aria: string; steps: Step[] }
 
 export const MAX_SCREENS = 12;
 export const MAX_SCREEN_ARIA_CHARS = 4000;
+/** Из каждой истории берутся последние экраны: они глубже по состоянию. */
+export const MAX_SCREENS_PER_STORY = 3;
 
-/** Новые экраны из проигранных историй (для второго раунда): aria, которой нет среди снимков обхода; дубли по тексту отброшены, порядок появления. */
+/**
+ * Новые экраны из проигранных историй (для второго раунда): aria, которой нет среди снимков обхода; дубли по тексту отброшены.
+ * Снимки обхода приводятся к виду наблюдений проигрывателя (обрезка и маскирование секретов), иначе одинаковые страницы выглядят разными.
+ * Из каждой истории берутся последние MAX_SCREENS_PER_STORY новых экранов, всего не больше MAX_SCREENS; порядок детерминирован.
+ */
 export function newScreens(
   walk: WalkResult,
   played: { story: Story; recorded: { steps: Step[]; observations: Observation[] } }[],
+  secrets: string[] = [],
 ): Screen[] {
-  const seen = new Set(walk.pages.map((p) => p.aria.trim()));
+  const seen = new Set(walk.pages.map((p) => maskSecretValues(truncateAria(p.aria), secrets).trim()));
   const out: Screen[] = [];
   for (const { story, recorded } of played) {
+    const fresh: Screen[] = [];
     for (let i = 0; i < recorded.observations.length; i++) {
-      if (out.length >= MAX_SCREENS) return out;
       const obs = recorded.observations[i]!;
       const aria = obs.aria.trim();
       if (aria === '' || seen.has(aria)) continue;
       seen.add(aria);
-      out.push({
+      fresh.push({
         path: obs.path,
         aria: aria.length <= MAX_SCREEN_ARIA_CHARS ? aria : aria.slice(0, MAX_SCREEN_ARIA_CHARS) + TRUNCATED_MARK,
         steps: story.steps.slice(0, i + 1),
       });
     }
+    out.push(...fresh.slice(-MAX_SCREENS_PER_STORY));
+    if (out.length >= MAX_SCREENS) return out.slice(0, MAX_SCREENS);
   }
   return out;
 }

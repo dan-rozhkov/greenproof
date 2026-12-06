@@ -1,12 +1,12 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { AGENT_MAX_TOKENS, MAX_SCREENS, MAX_SCREEN_ARIA_CHARS, newScreens, proposeStories, writeOracle } from '../src/agent.js';
+import { AGENT_MAX_TOKENS, MAX_SCREENS, MAX_SCREENS_PER_STORY, MAX_SCREEN_ARIA_CHARS, newScreens, proposeStories, writeOracle } from '../src/agent.js';
 import type { AreaContext } from '../src/context.js';
 import type { ExploreConfig } from '../src/config.js';
 import type { Law } from '../src/laws.js';
 import { createModelClient, type Transport } from '../src/model.js';
-import { TRUNCATED_MARK, type Observation, type Step } from '../src/observe.js';
+import { MAX_ARIA_CHARS, TRUNCATED_MARK, truncateAria, type Observation, type Step } from '../src/observe.js';
 
 const honest = await readFile(fileURLToPath(new URL('./fixtures/oracles/cart-honest.ts', import.meta.url)), 'utf8');
 const model: ExploreConfig['model'] = { base_url: 'http://llm.test/v1', id: 'm', api_key_env: 'K', structured: 'json_schema' };
@@ -138,15 +138,28 @@ describe('newScreens', () => {
     expect(r[1]!.steps).toEqual([goto, add, add]);
   });
 
-  it('не больше 12 экранов; длинная aria обрезается с маркером', () => {
+  it('из истории берутся последние 3 новых экрана; всего не больше 12; длинная aria обрезается с маркером', () => {
     const steps: Step[] = Array.from({ length: 20 }, () => add);
-    const story = { id: 'S1', laws: ['L1'], steps };
-    const r = newScreens(walk, [{ story, recorded: rec(steps, steps.map((_, i) => o(`- x "${i}"`))) }]);
+    const one = { id: 'S1', laws: ['L1'], steps };
+    const r1 = newScreens(walk, [{ story: one, recorded: rec(steps, steps.map((_, i) => o(`- x "${i}"`))) }]);
+    expect(MAX_SCREENS_PER_STORY).toBe(3);
+    expect(r1.map((s) => s.aria)).toEqual(['- x "17"', '- x "18"', '- x "19"']);
+    expect(r1[2]!.steps).toHaveLength(20);
+    const many = Array.from({ length: 6 }, (_, k) => ({ id: `S${k}`, laws: ['L1'], steps: [add, add, add, add] }));
+    const r = newScreens(walk, many.map((st, k) => ({ story: st, recorded: rec(st.steps, st.steps.map((_, i) => o(`- y "${k}-${i}"`))) })));
     expect(r).toHaveLength(MAX_SCREENS);
-    expect(r[11]!.steps).toHaveLength(12);
+    expect(r.map((s) => s.aria)).toEqual(many.slice(0, 4).flatMap((_, k) => [1, 2, 3].map((i) => `- y "${k}-${i}"`)));
     const long = newScreens(walk, [{ story: { id: 'S1', laws: ['L1'], steps: [goto] }, recorded: rec([goto], [o('- x ' + 'я'.repeat(MAX_SCREEN_ARIA_CHARS + 50))]) }]);
     expect(long[0]!.aria.endsWith(TRUNCATED_MARK)).toBe(true);
     expect(long[0]!.aria).toHaveLength(MAX_SCREEN_ARIA_CHARS + TRUNCATED_MARK.length);
+  });
+
+  it('aria обхода приводится к виду наблюдений: обрезка и маскирование секретов не делают страницу «новой»', () => {
+    const big = '- text "' + 'я'.repeat(MAX_ARIA_CHARS + 500) + '"';
+    const w = { ...walk, pages: [...walk.pages, { path: '/big', aria: big }, { path: '/me', aria: '- text "token s3cret-xyz"' }] } as typeof walk;
+    const st = { id: 'S1', laws: ['L1'], steps: [goto, add] };
+    const r = newScreens(w, [{ story: st, recorded: rec(st.steps, [o(truncateAria(big), '/big'), o('- text "token ***"', '/me')]) }], ['s3cret-xyz']);
+    expect(r).toEqual([]);
   });
 });
 

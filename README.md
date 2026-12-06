@@ -146,8 +146,13 @@ npm run greenproof -- explore dashboard fixtures/suite-playwright --base-url htt
 | `api_key_env` | имя переменной с ключом, по умолчанию `GREENPROOF_LLM_API_KEY` |
 | `structured` | `json_schema` (по умолчанию), `json_object` или `prompt` — как просить JSON |
 | `reasoning_effort` | `low`, `medium`, `high` — если модель поддерживает; по умолчанию `GREENPROOF_LLM_REASONING_EFFORT` |
+| `max_output_tokens` | максимум токенов ответа для всех вызовов; по умолчанию `GREENPROOF_LLM_MAX_OUTPUT_TOKENS` |
 | `price` | `{ input, output }`, $ за 1M токенов; нужен, чтобы считать расходы в $ |
 | `headers` | дополнительные HTTP-заголовки |
+
+Лимит ответа: законы просят 16000 токенов, оракул и истории — 48000 (модели с рассуждениями
+тратят много на мысли). Если провайдер отклоняет такой запрос (400, например у gpt-4o предел 16384),
+задайте `max_output_tokens` (или `GREENPROOF_LLM_MAX_OUTPUT_TOKENS`): он заменяет оба значения для всех вызовов.
 
 Бюджет: `budget.model_usd` ($5) действует, когда стоимость известна (задан `price`
 или провайдер её сообщает); `budget.model_tokens` (300000) — лимит токенов всегда.
