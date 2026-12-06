@@ -12,10 +12,10 @@
 
 ## Global Constraints
 
-- **Код начинать только после мержа плана 8 (`feat/agent-stories`) в `main`.** Ветка исполнения — `feat/relation-laws` от `main` после мержа; спека и этот план — в ветке `docs/relation-laws`, влить её первой.
-- Мало памяти: браузерные тесты — только `*.e2e.test.ts`; локально гонять `npx vitest run --project unit <файл>` для правимого файла и `npm run typecheck`; полный набор — в CI на PR. Перед любым браузерным, живым прогоном или bench спросить сессии greenproof-fb / greenproof-be «окно твоё?». Без параллельных агентов.
+- Ветка исполнения — `feat/relation-laws` от `feat/agent-stories` (владелец подтвердил 2026-12-06: не ждать мержа плана 8); после мержа плана 8 перебазировать на `main`.
+- Браузерные тесты — `*.e2e.test.ts`; локально — тест правимого файла и `npm run typecheck`, полный набор `packages/explore` — один раз перед PR. Окно у других сессий не спрашивать (владелец подтвердил 2026-12-06).
+- По `AGENTS.md`: сообщения коммитов, комментарии в коде и README — только по-английски. Тексты для человека в CLI/отчёте и промпты модели остаются по-русски, как в остальном `packages/explore`.
 - Данные bench (тексты случаев, подсказки, значения, результаты) в git, тесты, фикстуры и документы не кладём — только id случаев и итоговые числа (найдено/прогонов). Примеры в тестах — только из demo-app.
-- Тексты для человека, промпты и комментарии — по-русски.
 - Лимиты (спека): не больше 6 отношений за прогон, не больше 8 значений проб на закон, не больше 16 историй-проб за прогон; ответ агента в истории — до 2000 символов.
 - Повтор в CI (`--replay`) остаётся без модели и только по принятым законам.
 - Существующие файлы законов, историй и находок остаются читаемыми: все новые поля необязательные.
@@ -229,9 +229,9 @@ export function agentNote(answer: string, qa: unknown, secrets: string[]): { ans
   - `исправлено (DEMO_FIXED=4): находок нет`.
   - `черновые отношения прошлого прогона` — второй прогон в том же каталоге: отношение участвует с начала, не дублируется.
   - `replay пропускает истории-пробы непринятого закона`.
-- [ ] **Step 2:** спросить окно у greenproof-fb / greenproof-be; `npx vitest run --project unit packages/explore/test/explore-relations.e2e.test.ts` — FAIL.
+- [ ] **Step 2:** `npx vitest run --project unit packages/explore/test/explore-relations.e2e.test.ts` — FAIL.
 - [ ] **Step 3:** реализация пунктов 1–7.
-- [ ] **Step 4:** e2e — PASS; с окном — один раз `npx vitest run --project unit packages/explore`; typecheck.
+- [ ] **Step 4:** e2e — PASS; один раз `npx vitest run --project unit packages/explore`; typecheck.
 - [ ] **Step 5: Commit** `feat(explore): законы-отношения и пробы в конвейере explore`; push; PR в `main` (решения без владельца — из спеки); code-review; мерж после зелёного CI.
 
 ### Task 10: Живая проверка и bench
@@ -239,5 +239,5 @@ export function agentNote(answer: string, qa: unknown, secrets: string[]): { ans
 **Files:** без изменений кода; итоги — в описании PR и памяти проекта; данные bench — только локально.
 
 - [ ] **Step 1:** живой прогон на demo-app с `qwen/qwen4-35b-a3b`, без hints: баг 4 найден; на `DEMO_FIXED=4` находок нет. Ключ OpenRouter — по правилу памяти проекта (читать в момент запуска, не печатать).
-- [ ] **Step 2:** с окном от greenproof-fb — bench `kimai-decimal-duration` buggy/clean × blind/hinted × 3 прогона скриптом попыток greenproof-fb. Критерий: buggy blind — хотя бы 1 из 3, hinted — 3 из 3; clean — не больше 1 ложной находки на прогон. Плюс 2 других случая с вводом как контроль ложных находок.
+- [ ] **Step 2:** bench `kimai-decimal-duration` buggy/clean × blind/hinted × 3 прогона скриптом попыток greenproof-fb. Критерий: buggy blind — хотя бы 1 из 3, hinted — 3 из 3; clean — не больше 1 ложной находки на прогон. Плюс 2 других случая с вводом как контроль ложных находок.
 - [ ] **Step 3:** итоговые числа — в описание PR и память проекта; при провале критерия — записка владельцу с разбором, без правок кода в этом плане.
