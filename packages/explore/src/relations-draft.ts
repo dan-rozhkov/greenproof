@@ -1,0 +1,182 @@
+import { z } from 'zod';
+import { AGENT_MAX_TOKENS } from './agent.js';
+import type { AreaContext } from './context.js';
+import type { Law, Probe } from './laws.js';
+import { isRelation } from './laws.js';
+import type { ModelClient } from './model.js';
+import { truncateAria } from './observe.js';
+import type { Locator, Observation, Step } from './observe.js';
+import type { Story } from './player.js';
+import { maskSecretValues } from './redact.js';
+import { inputFills, locatorKey, MAX_PROBES_PER_LAW, MAX_RELATIONS, saveIndex } from './relation.js';
+
+const responseSchema = z.object({
+  relations: z.array(
+    z.object({
+      text: z.string().min(1),
+      input: z.object({ story: z.string().min(1), step: z.number().int().min(0) }),
+      rule: z.string().min(1),
+      output: z.string().min(1),
+      probes: z.array(z.object({ same: z.array(z.string()).optional(), values: z.array(z.string()).optional() })),
+      examples: z.array(z.string()),
+      source: z.string().min(1),
+      conflicts: z.array(z.string()),
+    }),
+  ),
+});
+
+export const RELATIONS_SYSTEM_PROMPT = `Ты помогаешь описать законы-отношения области веб-приложения: как результат вычисляется из введённого значения. Ответ по-русски, JSON по схеме.
+Правила:
+- Закон-отношение — функция ввода: как результат получается из введённого значения поля (text — одно утверждение, rule — как вычислить результат, output — словами, где результат виден). Без чисел, увиденных на выходе, кроме examples.
+- Вход задаётся ссылкой input: { story, step } на шаг fill или select из stories; локатор сам не переписывай. Предлагай не больше 6 отношений.
+- source: если о поле говорит подсказка (hints) или тест, укажи их источник из sources; иначе domain — общепринятый смысл формата поля.
+- Если наблюдение после сохранения (after, agent.answer) противоречит правилу, это кандидат в баг, а не повод поменять правило: правило не подгоняется под наблюдение. Не записывай наблюдённое значение как норму.
+- probes — значения для проверки ввода: группы same (один смысл в разных форматах, которые поле по общепринятому смыслу должно принимать) и values (граничные): ноль, предел, дроби, не представимые точно в двоичном виде (0.1, 0.2, 1.15, 3.4), границы округления. Не больше 8 значений на закон.
+- examples — примеры для человека вида "2.5 → 2:30", не ожидания.
+- laws — уже известные законы (с id, видом и статусом): принятые и отклонённые не предлагай повторно. Законы-факты, которым отношение противоречит, перечисли своими id в conflicts (они не отключаются, а показываются как «под вопросом»).
+- Не обобщай свойства набора данных; без визуала, скорости и безопасности.`;
+
+export interface PlayedRec { story: Story; recorded: { steps: Step[]; observations: Observation[] } }
+type Draft = Omit<Law, 'id' | 'status'>;
+type InputStep = Extract<Step, { kind: 'fill' | 'select' }>;
+
+const isInput = (s: Step): s is InputStep => s.kind === 'fill' || s.kind === 'select';
+const stepLocator = (s: InputStep): Locator => ('locator' in s ? s.locator : { kind: 'role', role: s.role, name: s.name });
+const norm = (s: string): string => s.trim().toLowerCase();
+
+/** Path of the page where the step at `i` happened: the observation before it. */
+function pageBefore(rec: PlayedRec['recorded'], i: number): string {
+  if (i > 0) return rec.observations[i - 1]?.path ?? rec.observations[0]?.path ?? '/';
+  const goto = rec.steps.find((s) => s.kind === 'goto');
+  return (goto?.kind === 'goto' ? goto.path : undefined) ?? rec.observations[0]?.path ?? '/';
+}
+
+function storyPayload(p: PlayedRec, secrets: string[]): unknown {
+  const { steps, observations } = p.recorded;
+  const first = steps.findIndex(isInput);
+  if (first < 0) return undefined;
+  const save = saveIndex(steps, observations, first);
+  if (save === undefined) return undefined;
+  const fills = steps.flatMap((s, i) =>
+    isInput(s) && i < save ? [{ step: i, kind: s.kind, locator: stepLocator(s), value: s.value, path: pageBefore(p.recorded, i) }] : [],
+  );
+  const obs = observations[save]!;
+  return maskSecretValues(
+    {
+      id: p.story.id,
+      fills,
+      save,
+      after: {
+        path: obs.path,
+        aria: truncateAria(obs.aria),
+        responses: obs.net.filter((n) => n.json !== undefined),
+      },
+      ...(p.story.agent ? { agent: { answer: p.story.agent.answer, qa: p.story.agent.qa } } : {}),
+    },
+    secrets,
+  );
+}
+
+/** Keeps at most MAX_PROBES_PER_LAW values in group order; a `same` group cut below 2 values becomes `values`. */
+function limitProbes(probes: Probe[]): Probe[] {
+  let left = MAX_PROBES_PER_LAW;
+  const out: Probe[] = [];
+  for (const p of probes) {
+    const same = (p.same ?? []).slice(0, left);
+    left -= same.length;
+    const values = (p.values ?? []).slice(0, left);
+    left -= values.length;
+    if (same.length >= 2) out.push({ same }, ...(values.length ? [{ values }] : []));
+    else if (same.length + values.length > 0) out.push({ values: [...same, ...values] });
+  }
+  return out;
+}
+
+export async function draftRelations(
+  ctx: AreaContext,
+  laws: Law[],
+  played: PlayedRec[],
+  model: ModelClient,
+  area: string,
+  secrets: string[],
+): Promise<{ drafts: Draft[]; dropped: { text: string; reason: string }[] }> {
+  const stories = played.flatMap((p) => {
+    const s = storyPayload(p, secrets);
+    return s === undefined ? [] : [s];
+  });
+  const res = await model.generate({
+    purpose: `relations-${area}`,
+    system: RELATIONS_SYSTEM_PROMPT,
+    payload: {
+      area,
+      sources: [...ctx.sources, 'domain'],
+      laws: laws.filter((l) => l.status !== 'rejected' || isRelation(l)).map((l) => ({
+        id: l.id, kind: isRelation(l) ? 'relation' : 'fact', status: l.status, text: l.text, ...(l.rule ? { rule: l.rule } : {}),
+      })),
+      hints: ctx.hints,
+      tests: ctx.tests,
+      openapi: ctx.openapi,
+      source: ctx.source,
+      stories,
+    },
+    schema: responseSchema,
+    maxTokens: AGENT_MAX_TOKENS,
+  });
+
+  const allowed = new Set([...ctx.sources, 'domain']);
+  const facts = new Set(laws.filter((l) => !isRelation(l)).map((l) => l.id));
+  const texts = new Set(laws.map((l) => norm(l.text)));
+  const rules = new Set<string>();
+  const ruleKey = (loc: string, rule: string): string => `${loc}\n${norm(rule)}`;
+  for (const l of laws) {
+    const k = l.input && locatorKey({ kind: 'fill', locator: l.input.locator, value: '' });
+    if (isRelation(l) && k && l.rule) rules.add(ruleKey(k, l.rule));
+  }
+  const drafts: Draft[] = [];
+  const dropped: { text: string; reason: string }[] = [];
+
+  res.relations.slice(MAX_RELATIONS).forEach((r) => dropped.push({ text: r.text, reason: 'over-limit' }));
+  for (const r of res.relations.slice(0, MAX_RELATIONS)) {
+    const drop = (reason: string): void => void dropped.push({ text: r.text, reason });
+    const rec = played.find((p) => p.story.id === r.input.story);
+    const step = rec?.recorded.steps[r.input.step];
+    if (!rec || !step || !isInput(step)) {
+      drop('input-not-observed');
+      continue;
+    }
+    if (!allowed.has(r.source)) {
+      drop('source-not-in-context');
+      continue;
+    }
+    const locator = stepLocator(step);
+    const tmp: Law = { id: '', text: r.text, status: 'draft', endpoints: [], observes: [], source: r.source, kind: 'relation', input: { page: '', locator } };
+    const own = inputFills(tmp, rec.recorded);
+    if (!own) {
+      drop('no-save');
+      continue;
+    }
+    const key = ruleKey(locatorKey(step)!, r.rule);
+    if (texts.has(norm(r.text)) || rules.has(key)) {
+      drop('duplicate');
+      continue;
+    }
+    texts.add(norm(r.text));
+    rules.add(key);
+    const probes = limitProbes(r.probes);
+    drafts.push({
+      text: r.text,
+      kind: 'relation',
+      endpoints: [],
+      observes: [],
+      source: r.source,
+      input: { page: pageBefore(rec.recorded, r.input.step), locator },
+      rule: r.rule,
+      output: r.output,
+      ...(probes.length ? { probes } : {}),
+      ...(r.examples.length ? { examples: r.examples } : {}),
+      stories: played.filter((p) => inputFills(tmp, p.recorded)).map((p) => p.story.id),
+      ...(r.conflicts.some((c) => facts.has(c)) ? { conflicts: r.conflicts.filter((c) => facts.has(c)) } : {}),
+    });
+  }
+  return { drafts, dropped };
+}
