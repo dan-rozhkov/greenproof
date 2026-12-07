@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import type { FileIndex } from './code-tools.js';
 import { AREA_NAME_RE } from './config.js';
-import { specKindOf } from './spec.js';
+import { maskSecretLines, specKindOf } from './spec.js';
 
 const run = promisify(execFile);
 
@@ -192,7 +192,9 @@ export async function quoteContext(index: FileIndex, file: string, quote: string
   if (text === undefined) return undefined;
   const hit = locateQuote(text, quote);
   if (!hit) return undefined;
-  return hit.src.slice(Math.max(0, hit.first - lines), Math.min(hit.src.length, hit.last + lines + 1)).join('\n');
+  // masking keeps one line per line, so the quote's line numbers still hold
+  const masked = maskSecretLines(hit.src.join('\n')).split('\n');
+  return masked.slice(Math.max(0, hit.first - lines), Math.min(hit.src.length, hit.last + lines + 1)).join('\n');
 }
 
 async function git(root: string, args: string[]): Promise<string | undefined> {

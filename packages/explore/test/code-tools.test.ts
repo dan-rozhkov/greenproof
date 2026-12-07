@@ -14,6 +14,24 @@ TEST_LINES[11] = 'self::parseDecimal("1.5");';
 TEST_LINES[12] = 'password = hunter2';
 TEST_LINES[13] = 'token value TOPSECRETVALUE here';
 
+/** One line per secret form; `value` must never come back from read or grep. */
+const SECRET_FORMS = [
+  { line: '  "password": "hunter2a",', value: 'hunter2a' },
+  { line: "  'DB_PASSWORD' => 'hunter2b',", value: 'hunter2b' },
+  { line: 'APP_KEY=base64:QUJDREVGR0hJSktM', value: 'QUJDREVGR0hJSktM' },
+  { line: 'STRIPE_SK = "sk_live_51abcdef"', value: '51abcdef' },
+  { line: 'DATABASE_URL=postgres://admin:pa55wordX@db.local/app', value: 'pa55wordX' },
+  { line: "const gh = 'ghp_abcdEFGH1234';", value: 'abcdEFGH1234' },
+  { line: 'slack hook xoxb-1111-2222-slackval', value: 'slackval' },
+  { line: 'aws id AKIAABCDEFGHIJKLMNOP here', value: 'ABCDEFGHIJKLMNOP' },
+  { line: '"client_secret": "csval42"', value: 'csval42' },
+  { line: 'private_key: pkval43', value: 'pkval43' },
+  { line: 'ACCESS_KEY = akval44', value: 'akval44' },
+  { line: 'auth: authval45', value: 'authval45' },
+  { line: 'secret_token => tokval46', value: 'tokval46' },
+];
+const PEM = ['-----BEGIN RSA PRIVATE KEY-----', 'MIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu', 'KUpRKfFLfRYC9AIKjbJTWit+CqvjWYzvQwECAwEAAQ', '-----END RSA PRIVATE KEY-----'];
+
 async function put(rel: string, content: string | Buffer): Promise<void> {
   await mkdir(join(dir, rel, '..'), { recursive: true });
   await writeFile(join(dir, rel), content);
@@ -34,6 +52,11 @@ beforeAll(async () => {
   await put('long/l.txt', 'needle ' + 'x'.repeat(500));
   await put('huge/h.txt', Array.from({ length: 20_000 }, (_, i) => `l${i}`.padEnd(44, 'x')).join('\n'));
   await put('straddle/s.txt', 'needle ' + 'y'.repeat(290) + 'SECRETTAIL zzz');
+  await put('docs/setup.md', SECRET_FORMS.map((f) => f.line).join('\n') + '\n' + PEM.join('\n') + '\nafter the key block\nauthor: Jane\n');
+  await put('redos/r.txt', Array.from({ length: 20 }, () => 'aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd eeeeeeeeee fffff').join('\n'));
+  // the long line comes after the first 8 KB, so the file is not taken for minified and is indexed
+  await put('wide/w.txt', [...Array.from({ length: 200 }, () => 'p'.repeat(60)), 'needle' + 'x'.repeat(2100), 'short line'].join('\n'));
+  await put('pkg/deep/nested/a.test.ts', 'it()');
   index = await buildFileIndex({ root: dir });
   tools = makeCodeTools(index, ['TOPSECRETVALUE']);
 });
@@ -196,10 +219,71 @@ describe('find', () => {
     expect((await tools.find({ pattern: '**/*Test.php' })).text).toContain('tests/Utils/DurationTest.php');
   });
 
+  it('a glob without a folder matches at any depth', async () => {
+    expect((await tools.find({ pattern: '*.test.ts' })).text).toBe('pkg/deep/nested/a.test.ts');
+  });
+
   it('matches a case-insensitive substring', async () => {
     const r = await tools.find({ pattern: 'duration' });
     expect(r.text).toContain('tests/Utils/DurationTest.php');
     expect(r.text).toContain('src/Utils/Duration.php');
+  });
+});
+
+describe('secret forms', () => {
+  it('read masks every form and a whole PEM private key block, and keeps ordinary lines', async () => {
+    const r = await tools.read({ path: 'docs/setup.md' });
+    for (const f of SECRET_FORMS) expect(r.text, f.line).not.toContain(f.value);
+    for (const l of PEM) expect(r.text).not.toContain(l);
+    expect(r.text).toContain('after the key block');
+    expect(r.text).toContain('author: Jane');
+    const rows = r.text.split('\n');
+    expect(rows.slice(0, SECRET_FORMS.length + PEM.length).every((l) => l.endsWith(': <masked>'))).toBe(true);
+  });
+
+  it('a read range inside the PEM block is masked too', async () => {
+    const at = SECRET_FORMS.length + 2;
+    const r = await tools.read({ path: 'docs/setup.md', from: at, to: at + 1 });
+    expect(r.text).toBe(`${at}: <masked>\n${at + 1}: <masked>`);
+  });
+
+  it.each(SECRET_FORMS.map((f) => [f.line, f.value]))('grep cannot match or show %s', async (_line, value) => {
+    expect((await tools.grep({ pattern: value!, path: 'docs' })).text).toBe('no matches');
+  });
+
+  it('grep cannot match inside a PEM block nor show it', async () => {
+    expect((await tools.grep({ pattern: 'MIIBOg', path: 'docs' })).text).toBe('no matches');
+    expect((await tools.grep({ pattern: 'PRIVATE KEY', path: 'docs' })).text).toBe('no matches');
+    const all = (await tools.grep({ pattern: '.', path: 'docs' })).text;
+    for (const f of SECRET_FORMS) expect(all).not.toContain(f.value);
+    expect(all).not.toContain('KUpRKf');
+    expect(all).toContain('author: Jane');
+  });
+});
+
+describe('grep safety', () => {
+  it('a catastrophic pattern times out with a hint instead of freezing the process', { timeout: 15_000 }, async () => {
+    const t0 = Date.now();
+    const r = await tools.grep({ pattern: '(\\w+\\s?)+:', path: 'redos' });
+    expect(r).toEqual({ text: 'grep timed out: simplify the pattern' });
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    // the next call works as before
+    expect((await tools.grep({ pattern: 'parseDecimal', path: 'src' })).text).toContain('src/Utils/Duration.php:3:');
+  });
+
+  it('lines longer than 2000 characters are not matched', async () => {
+    expect((await tools.grep({ pattern: 'needle', path: 'wide' })).text).toBe('no matches');
+    expect((await tools.grep({ pattern: 'short', path: 'wide' })).text).toBe('wide/w.txt:202: short line');
+  });
+});
+
+describe('read ranges', () => {
+  it('a non-numeric bound or to < from is explained, not empty', async () => {
+    const path = 'tests/Utils/DurationTest.php';
+    expect((await tools.read({ path, from: 'abc' as never })).text).toBe('bad range: from=abc, to=undefined');
+    expect((await tools.read({ path, from: 1, to: Number.NaN })).text).toBe('bad range: from=1, to=NaN');
+    expect((await tools.read({ path, from: 5, to: 3 })).text).toBe('bad range: from=5, to=3');
+    expect((await tools.read({ path, from: '3' as never, to: '4' as never })).text).toBe('3: // line 3\n4: // line 4');
   });
 });
 
