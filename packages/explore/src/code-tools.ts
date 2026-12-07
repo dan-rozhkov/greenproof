@@ -1,5 +1,5 @@
 import { readFile, realpath, stat } from 'node:fs/promises';
-import { isAbsolute, join, normalize, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import { matchGlob } from '@greenproof/engine';
 import { maskSecretValues } from './redact.js';
 import { listRepoFiles, looksMinified, maskSecretLines, MAX_SCANNED_FILES } from './spec.js';
@@ -28,11 +28,22 @@ export interface ToolReply {
   blocked?: boolean;
 }
 
+/** Real path of `p`; when it does not exist, the real path of its nearest existing ancestor plus the rest. */
+async function realish(p: string): Promise<string> {
+  try {
+    return await realpath(p);
+  } catch {
+    const parent = dirname(p);
+    return parent === p ? p : join(await realish(parent), basename(p));
+  }
+}
+
 /** The repository files a code reader may see: no secrets, vcs or vendor folders, binaries, big or minified files, symlinks out of the root. */
 export async function buildFileIndex(o: { root: string; exclude?: string[]; stateFile?: string; maxFiles?: number }): Promise<FileIndex> {
   const root = await realpath(o.root);
-  const exclude = new Set((o.exclude ?? []).map((p) => (p.endsWith(sep) ? p.slice(0, -1) : p)));
-  const state = o.stateFile && o.stateFile.startsWith(root + sep) ? o.stateFile.slice(root.length + 1).split(sep).join('/') : undefined;
+  const exclude = new Set(await Promise.all((o.exclude ?? []).map((p) => realish(p.endsWith(sep) ? p.slice(0, -1) : p))));
+  const stateReal = o.stateFile ? await realish(o.stateFile) : undefined;
+  const state = stateReal && stateReal.startsWith(root + sep) ? stateReal.slice(root.length + 1).split(sep).join('/') : undefined;
   const listed = await listRepoFiles(root, exclude, state, o.maxFiles ?? MAX_SCANNED_FILES);
 
   const keep = new Array<boolean>(listed.files.length).fill(false);
@@ -167,7 +178,8 @@ export function makeCodeTools(
         if (text === undefined) continue;
         const lines = text.split('\n');
         for (let n = 0; n < lines.length; n++) {
-          const line = lines[n]!;
+          // Mask before matching: a probe such as `^password = h` must not reveal a masked value.
+          const line = mask(maskLine(lines[n]!));
           if (!re.test(line)) continue;
           if (out.length >= MAX_RESULTS) {
             more = true;

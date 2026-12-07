@@ -33,6 +33,7 @@ beforeAll(async () => {
   await put('many/m.txt', Array.from({ length: 250 }, () => 'needle').join('\n'));
   await put('long/l.txt', 'needle ' + 'x'.repeat(500));
   await put('huge/h.txt', Array.from({ length: 20_000 }, (_, i) => `l${i}`.padEnd(44, 'x')).join('\n'));
+  await put('straddle/s.txt', 'needle ' + 'y'.repeat(290) + 'SECRETTAIL zzz');
   index = await buildFileIndex({ root: dir });
   tools = makeCodeTools(index, ['TOPSECRETVALUE']);
 });
@@ -71,6 +72,25 @@ describe('buildFileIndex', () => {
       expect(idx.files).toHaveLength(3);
     } finally {
       await rm(d, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('buildFileIndex through a symlinked root', () => {
+  it('honours stateFile and exclude given via the unresolved path', async () => {
+    const real = await mkdtemp(join(tmpdir(), 'code-tools-real-'));
+    const linkRoot = `${real}-link`;
+    await symlink(real, linkRoot);
+    try {
+      await mkdir(join(real, 'out'), { recursive: true });
+      await writeFile(join(real, 'a.txt'), 'x');
+      await writeFile(join(real, 'out/o.txt'), 'x');
+      await writeFile(join(real, 'auth-state.json'), '{}');
+      const idx = await buildFileIndex({ root: linkRoot, stateFile: join(linkRoot, 'auth-state.json'), exclude: [join(linkRoot, 'out'), join(linkRoot, 'missing')] });
+      expect(idx.files).toEqual(['a.txt']);
+    } finally {
+      await rm(linkRoot, { force: true });
+      await rm(real, { recursive: true, force: true });
     }
   });
 });
@@ -148,6 +168,19 @@ describe('grep', () => {
 
   it('reports no matches', async () => {
     expect((await tools.grep({ pattern: 'zzzzqqq' })).text).toBe('no matches');
+  });
+
+  it('cannot be used as an oracle for masked values', async () => {
+    expect((await tools.grep({ pattern: 'hunter' })).text).toBe('no matches');
+    expect((await tools.grep({ pattern: '^password = h' })).text).toBe('no matches');
+    expect((await tools.grep({ pattern: 'TOPSECRET' })).text).toBe('no matches');
+  });
+
+  it('masks a secret that straddles the 300-char cut', async () => {
+    const t = makeCodeTools(index, ['SECRETTAIL']);
+    const r = await t.grep({ pattern: 'needle', path: 'straddle' });
+    expect(r.text).not.toContain('SECRET');
+    expect(r.text).not.toContain('TAIL');
   });
 
   it('masks secrets in results', async () => {
