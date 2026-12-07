@@ -73,6 +73,21 @@ The round-2 refresh happens only when there are new screens (relations no longer
 
 Relations whose probe stories were played are left out of the round-2 goals payload; only relations without probes are passed (`probes` field, as today).
 
+### 7. Oracle calls ask OpenRouter for the fastest provider (added after the interim bench run)
+
+Interim run after parts 1-4 (13m34s, $0.14, caught): oracle round 1 still took 3:06, because its first attempt failed with `Ответ модели не JSON: Unexpected end of JSON input`; round 2 took 3:24. Replaying the logged round-1 payload at `low` (3 calls with default routing, 3 with `provider.sort: "throughput"`):
+
+| Routing | Provider | Time | Result |
+|---|---|---|---|
+| default | Relace | 64 s | empty content, `finish_reason: stop` (all tokens were reasoning): the "not JSON" failure |
+| default | DeepInfra | 67 s | ok |
+| default | Parasail | 124 s | ok |
+| throughput | Crusoe | 23 s, 31 s, 33 s | ok |
+
+So time and the failed attempts depend on which provider OpenRouter picks. `ModelClient.generate` gets an optional per-request `fast?: true`; with an OpenRouter base URL it merges `provider.sort: "throughput"` into the request body, unless `explore.model.extra_body.provider.sort` is set. Other providers ignore it. Only `writeOracle` passes it. An empty answer with `finish_reason: stop` is reported like a reasoning-only cut (`весь лимит ушёл на рассуждения`-style message: `пустой ответ`), so the retry note is right.
+
+Decision without the owner: the fast provider costs about twice per token (Crusoe $0.21/$0.88 per M vs DeepInfra $0.11/$0.34 for deepseek-v4.1-flash), about +$0.01-0.02 per run for two oracle calls. The agent's many calls keep the default (price-weighted) routing. Cost of a mistake: a few cents per run; an explicit `provider.sort` in `extra_body` turns it off.
+
 ## Decisions taken without the owner (cost of a mistake)
 
 - **Oracle at `low` by default.** Measured equal or better on both models for this case. Cost: on some other app a harder oracle may need more reasoning and lose sighted laws; the user can set `reasoning_effort` explicitly.

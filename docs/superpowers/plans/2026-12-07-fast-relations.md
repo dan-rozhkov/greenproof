@@ -159,7 +159,23 @@
 - [ ] **Step 4: Run touched tests; then the full suite once: `npx vitest run --project unit packages/explore` and `npx vitest run --project unit apps/cli bench`; `npx tsc -b`.**
 - [ ] **Step 5: Commit** `perf(explore): round-2 oracle refresh runs in the background and only for new screens`
 
-### Task 7: Bench measurement (lead session, not a subagent)
+### Task 7: Oracle calls ask OpenRouter for the fastest provider
+
+**Files:**
+- Modify: `packages/explore/src/model.ts` (`ModelClient.generate` request type; the transport body; empty-content handling near the `finish_reason` checks)
+- Modify: `packages/explore/src/agent.ts` (`writeOracle`: pass `fast: true`)
+- Test: `packages/explore/test/model.test.ts`, `packages/explore/test/agent.test.ts`
+
+**Interfaces:**
+- Produces: `generate<T>(req: { ...; reasoningEffort?; fast?: true })`. Transport body gets `extraBody` with `provider: { ...extraBody.provider, sort: 'throughput' }` when `req.fast` and the base URL host is OpenRouter (`isOpenRouter(hostOf(baseUrl))`) and `opts.model.extra_body?.provider?.sort` is unset. Otherwise the body is unchanged.
+
+- [ ] **Step 1: Failing tests** (fake transport capturing `extraBody`): OpenRouter + `fast` → `extraBody.provider` is `{ require_parameters: true, sort: 'throughput' }`; OpenRouter + `fast` + config `extra_body: { provider: { sort: 'price' } }` → `sort: 'price'`; non-OpenRouter base URL + `fast` → no `provider` key added; no `fast` → unchanged. `writeOracle` passes `fast: true`. A transport answer with `stop: 'end_turn'` and `text: ''` gives a `ModelOutputError` whose message contains `пустой ответ`.
+- [ ] **Step 2: Run, expect FAIL.**
+- [ ] **Step 3: Implement.** Empty content: in `generate`, before `JSON.parse`, `text.trim() === ''` → `ModelOutputError('Модель вернула пустой ответ (всё ушло в рассуждения?); попробуйте reasoning_effort: low или другую модель')`.
+- [ ] **Step 4: Run, expect PASS; `npx tsc -b`.**
+- [ ] **Step 5: Commit** `perf(explore): oracle calls ask OpenRouter for the fastest provider; an empty answer is reported as such`
+
+### Task 8: Bench measurement (lead session, not a subagent)
 
 - [ ] Ask `greenproof-31` via SendMessage «бенч свободен?», wait for the answer.
 - [ ] `set -a; . ~/.greenproof-live/openrouter.env; set +a`; `GREENPROOF_LLM_MODEL=deepseek/deepseek-v4.1-flash`, judge a different model; run `npm run bench -- run --mode hunt --level hinted --ids kimai-decimal-duration --variants buggy --repeats 1`, then `--variants clean`; `npm run bench -- judge`.
