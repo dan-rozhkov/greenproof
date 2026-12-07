@@ -1,5 +1,7 @@
 # greenproof
 
+**Status: frozen on 2026-12-07.** The bug-hunting mode did not find real bugs without hints on the e2e-bench measurement (the code reader alone suspected the real bug in 1 of 8 cases). Results, reasons and the one untested idea are in `docs/10-freeze.md`.
+
 **Статус: работают движок, CLI, законы области, гейт PR и локальный режим (`docs/08-local.md`); хостед-сервис и публикация в npm — в планах.**
 
 Сервис, который берёт любой e2e-набор — чей угодно, на любом фреймворке — и

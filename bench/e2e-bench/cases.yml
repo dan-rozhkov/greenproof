@@ -12,6 +12,9 @@
   status: ok
 - id: firefly-running-balance
   app: firefly
+  repo:
+    url: https://github.com/firefly-iii/firefly-iii.git
+    refs: { buggy: "v6.7.3", clean: "v6.7.4", decoy: "v6.7.4" }
   entry: /accounts/asset
   login:
     form:
@@ -23,6 +26,9 @@
   note: поля формы без доступных меток (CSS-селекторы), вход проверить в smoke
 - id: mealie-shopping-scale
   app: mealie
+  repo:
+    url: https://github.com/mealie-recipes/mealie.git
+    refs: { buggy: "v3.29.0", clean: "v3.30.0", decoy: "v3.30.0" }
   entry: /g/home/r/crumble-cake
   login:
     form:
@@ -109,6 +115,9 @@
   status: ok
 - id: forgejo-rename-shown-as-new
   app: forgejo
+  repo:
+    url: https://codeberg.org/forgejo/forgejo.git
+    refs: { buggy: "v17.0.1", clean: "v17.0.2", decoy: "v17.0.2" }
   entry: /acme/storefront/pulls
   login:
     form:
@@ -170,6 +179,9 @@
   note: "приложение только во --internal сети, прокси ходит по IP контейнера; Docker Desktop на macOS не маршрутизирует к IP контейнеров (на Linux должно работать)"
 - id: akaunting-contact-drafts-owed
   app: akaunting-drafts
+  repo:
+    url: https://github.com/akaunting/akaunting.git
+    refs: { buggy: "3.3.0", clean: "3.3.1", decoy: "3.3.1" }
   entry: /1/sales/customers
   login:
     form:
@@ -189,6 +201,9 @@
   note: вход через logins/login.ts (путь не меняется после входа или форма не по общим селекторам)
 - id: lubelogger-duplicate-multi-vehicle
   app: lubelogger-duplicate
+  repo:
+    url: https://github.com/hargata/lubelog.git
+    refs: { buggy: "v1.7.1", clean: "v1.7.2", decoy: "v1.7.2" }
   entry: /Vehicle/Index?vehicleId=1
   login:
     storage_state_command: node bench/e2e-bench/logins/login.ts lubelogger-duplicate bench/e2e-bench/results/state/lubelogger-duplicate.json
@@ -217,6 +232,9 @@
   status: ok
 - id: inventree-transfer-merge-status
   app: inventree
+  repo:
+    url: https://github.com/inventree/InvenTree.git
+    refs: { buggy: "1.6.1", clean: "1.6.2", decoy: "1.6.2" }
   entry: /web/stock/location/1/stock-items
   login:
     form:

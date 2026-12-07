@@ -1,4 +1,4 @@
-// e2e-bench CLI: smoke, run, judge, score. Usage: node bench/e2e-bench/src/cli.ts <command> [flags] (see README.md).
+// e2e-bench CLI: smoke, run, suspect, judge, score. Usage: node bench/e2e-bench/src/cli.ts <command> [flags] (see README.md).
 // Exit codes: 0 ok, 1 some attempts stayed invalid after retries, 2 bad arguments or Docker is not running.
 import { spawn as nodeSpawn } from 'node:child_process';
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
@@ -20,6 +20,7 @@ import {
   type ManifestCase,
 } from './source.ts';
 import { main as smokeMain } from './smoke.ts';
+import { runSuspect } from './suspect.ts';
 import type { Level, Mode } from './workdir.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -47,6 +48,7 @@ const USAGE = `usage: cli.ts <command> [flags]
   smoke   [--ids a,b] [--variants clean,buggy] [--out file]
   run     --mode hunt|regress --level blind|hinted [--split dev|heldout] [--ids a,b] [--variants buggy,clean,decoy] [--repeats 3] [--retries 2]
   judge
+  suspect [--split dev|heldout] [--ids a,b] [--repeats 3]   (code reader only, buggy release, judged at once)
   score   --mode hunt|regress --level blind|hinted [--split dev|heldout] [--model name]`;
 
 class UsageError extends Error {}
@@ -219,6 +221,19 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
           out(`[${n}/${todo.length}] ${u.c.id} ${u.variant ?? 'regress'} #${u.repeat} ${ok ? 'ok' : 'INVALID'} findings ${found} ${fmtDuration(now() - t0)} $${cost.toFixed(2)}`);
         }
         return failed > 0 ? 1 : 0;
+      }
+      case 'suspect': {
+        const { values } = parseArgs({ args: rest, options: { split: { type: 'string' }, ids: { type: 'string' }, repeats: { type: 'string' } }, strict: true });
+        const split = oneOf('split', values.split, ['dev', 'heldout'] as const, false);
+        const repeats = posInt('repeats', values.repeats, 3, 1);
+        const ids = list(values.ids);
+        const manifest = loadManifest(join(benchDir, 'cases.yml'));
+        checkIds(ids, manifest);
+        const cases = manifest.filter((m) => (!split || m.split === split) && (!ids || ids.includes(m.id)));
+        const judge = (deps.createJudgeModel ?? ((e) => realCreateJudgeModel(e)))(env);
+        const bench = await (deps.loadBenchCases ?? realLoadBenchCases)(await fetchRoot());
+        await runSuspect({ cases, bench, repeats, cacheDir: join(benchDir, '.cache'), journal: join(resultsDir, 'suspects.jsonl'), judge, model: env.GREENPROOF_CODE_MODEL || env.GREENPROOF_LLM_MODEL || 'unknown', out });
+        return 0;
       }
       case 'judge': {
         parseArgs({ args: rest, options: {}, strict: true });
