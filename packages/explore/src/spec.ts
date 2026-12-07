@@ -46,7 +46,7 @@ export function fieldKeywords(locator: Locator): string[] {
   return [...new Set(words)];
 }
 
-function kindOf(file: string): SpecExcerpt['kind'] {
+export function specKindOf(file: string): SpecExcerpt['kind'] {
   const parts = file.split('/');
   const base = parts[parts.length - 1]!;
   const dirs = parts.slice(0, -1).map((p) => p.toLowerCase());
@@ -62,15 +62,15 @@ function kindOf(file: string): SpecExcerpt['kind'] {
 }
 
 /** Lines that assign a literal value to a password, secret, token or API key never leave the machine. */
-function maskSecrets(text: string): string {
+export function maskSecretLines(text: string): string {
   return text.split('\n').map((l) => (SECRET_LINE.test(l) ? MASKED : l)).join('\n');
 }
 
-function looksMinified(text: string): boolean {
+export function looksMinified(text: string): boolean {
   return text.slice(0, 8192).split('\n').some((l) => l.length > 1000);
 }
 
-async function listFiles(root: string, exclude: Set<string>, stateFile: string | undefined, max: number): Promise<{ files: string[]; capped: boolean }> {
+export async function listRepoFiles(root: string, exclude: Set<string>, stateFile: string | undefined, max: number): Promise<{ files: string[]; capped: boolean }> {
   const out: string[] = [];
   let capped = false;
   async function go(rel: string): Promise<void> {
@@ -215,7 +215,7 @@ export async function findSpecs(opts: {
   if (!fields.length) return { excerpts: [], truncated: [] };
   const exclude = new Set((opts.exclude ?? []).map((p) => (p.endsWith(sep) ? p.slice(0, -1) : p)));
   const state = opts.stateFile && opts.stateFile.startsWith(opts.root + sep) ? opts.stateFile.slice(opts.root.length + 1).split(sep).join('/') : undefined;
-  const listed = await listFiles(opts.root, exclude, state, opts.maxFiles ?? MAX_SCANNED_FILES);
+  const listed = await listRepoFiles(opts.root, exclude, state, opts.maxFiles ?? MAX_SCANNED_FILES);
   const files = listed.files;
   const notes: string[] = listed.capped ? [`spec search: scanned only the first ${opts.maxFiles ?? MAX_SCANNED_FILES} files of the repository`] : [];
 
@@ -236,7 +236,7 @@ export async function findSpecs(opts: {
           return;
         }
         if (looksMinified(text)) return;
-        const kind = kindOf(file);
+        const kind = specKindOf(file);
         // The implementation is what is under test, not a statement of what is right: a bug in it would become the rule.
         if (kind === 'code') return;
         const parts = file.split('/');
@@ -292,7 +292,7 @@ export async function findSpecs(opts: {
     } catch {
       continue;
     }
-    const text = maskSecrets(excerptOf(full, keywords));
+    const text = maskSecretLines(excerptOf(full, keywords));
     if (!text) continue;
     if (used + text.length > budget) {
       truncated.push(`${file}: spec excerpt for ${e.fields.join(', ')} did not fit (limit ${budget} characters)`);
