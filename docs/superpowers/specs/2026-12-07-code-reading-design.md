@@ -31,8 +31,8 @@ explore command start
 ```
 
 - The CLI starts the reader right after the config is loaded (before the walk), so it overlaps the walk, law drafting, the human gate on a first run, oracle round 1 and round 1. It passes the pending result to `runExplore` (`ExploreRunOptions.code?: Promise<CodeOutcome>`). `runExplore` starts the reader itself when none is passed and `explore.code.reader` is `agent`.
-- **Relations call** (background, after the first input+save story): awaits the reader for at most `code.wait_seconds` (default 240) counted from the moment the relations call wants it. Reader done → its evidence is used. Not done → the call runs on today's `findSpecs` excerpts (fallback) and the reader result is used only by round 2 (one more relations call for the fields it covers is **not** made in this stage).
-- **Round-2 goals**: suspicions are passed to `proposeGoals` (round 2) as `suspicions`; by then the reader has settled or is abandoned (round 2 awaits it with what is left of the same wait, then goes on without it).
+- **Relations call** (background, after the first input+save story): awaits the reader for at most `code.wait_seconds` (default 240) counted from the moment the relations call wants it. Reader done → its evidence is used. Not done, no facts, or no fact quotable from its file → the call runs on today's `findSpecs` excerpts (fallback) and the reader result is used only by round 2 (one more relations call for the fields it covers is **not** made in this stage).
+- **Round-2 goals**: suspicions are passed to `proposeGoals` (round 2) as `suspicions`; by then the reader has settled or is abandoned (round 2 awaits it with what is left of the same wait, then goes on without it). In agent mode suspicions alone open round 2 even with no new screens and no unprobed relations; suspicions that reach no round-2 goal print `Код: подозрения не проверены (второго раунда нет)`.
 - A reader that fails, times out or runs out of budget never fails `explore`: the report gets degraded `code-reading` and a progress line says why.
 
 ### 2. Harness: pi agent core with greenproof's own tools
@@ -43,7 +43,7 @@ We use the `Agent` loop of `pi-agent-core`, **not** `pi-coding-agent`: no built-
 
 Model: an OpenAI-completions provider of `pi-ai` built from `explore.model` (`base_url`, key from `api_key_env`, `id`, `headers`; `GREENPROOF_CODE_MODEL` overrides the id only, as `GREENPROOF_AGENT_MODEL` does for the agent). Reasoning: `explore.model.reasoning_effort`, else `low` (measured fine in the spike). OpenRouter: `usage.include` so the cost is known. Secrets (`o.secrets`) are masked in every request, as in `createAgentModel`.
 
-Budget: after every assistant message the usage is charged to the shared `ModelClient` (`charge({ inputTokens: input + cacheRead + cacheWrite, outputTokens, costUsd })`). `ModelBudgetError` aborts the reader (outcome `budget`). Own caps: `code.max_minutes` (default 8), `code.max_tool_calls` (default 250). Context growth: `transformContext` replaces tool results older than the last 40 tool calls with a one-line stub (path + line range), so long runs stay bounded without compaction calls.
+Budget (ruling 5): the reader has its own caps, `code.max_usd` (default 0.30) and `code.max_tokens` (default 5,000,000; tokens = input + cacheRead + cacheWrite + output); hitting one aborts the reader (outcome `budget`). After every assistant message its USD cost is added to the shared `ModelClient` with `chargeUsd(costUsd)`, which never throws; its tokens never count toward the shared `model_tokens`, so the reader cannot exhaust the budget of `draftLaws`, the oracle or the stories. A shared budget already spent at start skips the reader (outcome `budget`). Other caps: `code.max_minutes` (default 8), `code.max_tool_calls` (default 250). Context growth: `transformContext` replaces tool results older than the last 40 tool calls with a one-line stub (path + line range), so long runs stay bounded without compaction calls.
 
 ### 3. Tools (read-only, by construction)
 
@@ -100,7 +100,7 @@ The prompt (English, in `code-reader.ts`) asks for: the area's routes, forms, fi
 
 ### 6. Cache
 
-`greenproof/code/<area>.json`: `{ key, evidence, dropped, at }`. `key` = sha256 of: reader prompt version, model id, area entry and hints, and the repo state: `git rev-parse HEAD` plus `git status --porcelain` (hash of the index's paths+sizes+mtimes when the root is not a git work tree). Same key → no reader run, outcome `cached`. The file is written next to laws and oracle (committed by the user like them). `--replay` never reads it.
+`greenproof/code/<area>.json`: `{ key, evidence, dropped, at }`. `key` = sha256 of (ruling 7): reader prompt version, model id (`GREENPROOF_CODE_MODEL` wins), base URL, reasoning effort (explicit or `low`), area entry and hints, `git rev-parse HEAD` when the root is in git, and the hash of the index's paths+sizes+mtimes. No `git status`: greenproof's own writes (laws, findings) would change it on every run, and the index hash already sees every edit of an indexed file. Same key → no reader run, outcome `cached`. The file is written next to laws and oracle (committed by the user like them). `--replay` never reads it.
 
 ### 7. Config
 
@@ -111,13 +111,15 @@ explore:
     max_minutes: 8
     max_tool_calls: 250
     wait_seconds: 240
+    max_usd: 0.30        # the reader's own USD cap (also added to the shared spend)
+    max_tokens: 5000000  # the reader's own token cap (never counts toward model_tokens)
 ```
 
-Missing repo (empty index) → reader off with a progress line, no degraded flag. `GREENPROOF_MODEL_MODE=replay` (cassettes) without an injected reader → off.
+Missing repo (empty index) → reader off with a progress line, no degraded flag. `GREENPROOF_MODEL_MODE=replay` or `record` (cassettes) without an injected reader → off. `GREENPROOF_CODE_MODEL` replaces the model id for the reader only.
 
 ### 8. Report and progress
 
-Report section `code: { outcome: 'done' | 'cached' | 'off' | 'failed' | 'timeout' | 'budget' | 'no-answer' | 'late', seconds, toolCalls, blocked, costUsd, facts, suspicions, dropped }` (`late` = not done by the wait, result kept for cache/round 2 when it arrives). Progress: `Код: чтение исходников (фон)`, `Код: фактов N, подозрений M (T с, $X)`, `Код: не дождались, отношения по поиску спецификаций`, warnings for failures. Degraded `code-reading` on failed/timeout/budget/no-answer/missing module.
+Report section `code: { outcome: 'done' | 'cached' | 'off' | 'failed' | 'timeout' | 'budget' | 'no-answer' | 'late', seconds, toolCalls, blocked, costUsd, tokens, facts, suspicions, dropped }` (`late` = not done by the wait, result kept for cache/round 2 when it arrives). Progress: `Код: чтение исходников (фон)`, `Код: фактов N, подозрений M (T с, $X)`, `Код: не дождались, отношения по поиску спецификаций`, warnings for failures. Degraded `code-reading` on failed/timeout/budget/no-answer/missing module.
 
 ### 9. Testing
 
@@ -134,7 +136,7 @@ Report section `code: { outcome: 'done' | 'cached' | 'off' | 'failed' | 'timeout
 - **The reader feeds relations and round-2 goals only**, not fact-law drafting or the model oracle. Fact laws are drafted before the human gate and the oracle is rewritten only when laws change; touching them would change what a human reviews. Cost: fact bugs get only better-aimed goals, not new laws, in this stage.
 - **Wait 240 s, then fall back to `findSpecs`.** The relations call starts a few minutes into the run; the reader took 3-6 minutes in the spike. Cost: on a slow reader the first relations call misses its evidence; round 2 still uses the suspicions.
 - **Implementation code is the map, never the truth.** Facts must quote tests/docs/schemas/translations; suspicions without such a fact only steer goals. Cost: an app with no tests/docs gets no relation from the reader (as today).
-- **Cache in `greenproof/code/<area>.json`.** Saves 3-6 minutes and ~$0.05-0.15 per run on an unchanged repo. Cost: a stale cache if the repo state hash misses a change (untracked large edits are covered by `git status`).
+- **Cache in `greenproof/code/<area>.json`.** Saves 3-6 minutes and ~$0.05-0.15 per run on an unchanged repo. Cost: a stale cache if the repo state hash misses a change (every indexed file's size and mtime are in the key).
 - **No bench run in this stage** (owner). The success criterion below is checked later.
 
 ## Success criterion (checked in a later bench run)
