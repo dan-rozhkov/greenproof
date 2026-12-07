@@ -223,13 +223,16 @@ async function indexFingerprint(index: FileIndex): Promise<string> {
   return h.digest('hex');
 }
 
-export async function codeCacheKey(o: { modelId: string; entry: string; hints?: string; index: FileIndex }): Promise<string> {
-  // Porcelain lists only names, so a second edit of a dirty file would go unseen: the index fingerprint always joins in.
+/**
+ * The cache key of one area's reading: prompt version, model (id, base URL, reasoning effort), area entry and hints,
+ * HEAD when the root is in git, and the index fingerprint (paths, sizes, mtimes). No `git status`: greenproof's own
+ * writes (laws, findings) would change it on every run, and the fingerprint already sees every edit of an indexed file.
+ */
+export async function codeCacheKey(o: { modelId: string; baseUrl: string; effort: string; entry: string; hints?: string; index: FileIndex }): Promise<string> {
   const head = await git(o.index.root, ['rev-parse', 'HEAD']);
-  const porcelain = head === undefined ? '' : ((await git(o.index.root, ['status', '--porcelain'])) ?? '');
-  const state = `${head?.trim() ?? 'no-git'}\n${porcelain}\n${await indexFingerprint(o.index)}`;
+  const state = `${head?.trim() ?? 'no-git'}\n${await indexFingerprint(o.index)}`;
   return createHash('sha256')
-    .update(JSON.stringify([CODE_PROMPT_VERSION, o.modelId, o.entry, o.hints ?? '', state]))
+    .update(JSON.stringify([CODE_PROMPT_VERSION, o.modelId, o.baseUrl, o.effort, o.entry, o.hints ?? '', state]))
     .digest('hex');
 }
 

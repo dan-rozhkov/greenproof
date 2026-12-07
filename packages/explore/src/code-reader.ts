@@ -3,7 +3,7 @@ import type { AgentMessage, AgentTool } from '@earendil-works/pi-agent-core';
 import { submitSchema, validateEvidence, type CodeEvidence, type Dropped } from './code-evidence.js';
 import { makeCodeTools, type FileIndex, type ToolReply } from './code-tools.js';
 import type { ExploreConfig } from './config.js';
-import { ModelBudgetError, checkModelEnv, readModelEnv, type ModelClient } from './model.js';
+import { checkModelEnv, readModelEnv, type ModelClient } from './model.js';
 import { maskSecretValues } from './redact.js';
 
 export type CodeOutcomeKind = 'done' | 'cached' | 'off' | 'failed' | 'timeout' | 'budget' | 'no-answer' | 'late' | 'aborted';
@@ -16,6 +16,8 @@ export interface CodeOutcome {
   toolCalls: number;
   blocked: number;
   costUsd: number;
+  /** The reader's own tokens: input + cacheRead + cacheWrite + output. */
+  tokens: number;
   error?: string;
 }
 
@@ -29,6 +31,9 @@ export interface ReadCodeOptions {
   secrets: string[];
   maxMinutes: number;
   maxToolCalls: number;
+  /** The reader's own caps; hitting one ends the run with outcome `budget`. */
+  maxUsd: number;
+  maxTokens: number;
   signal?: AbortSignal;
   /** User-facing progress lines (Russian). */
   onProgress?: (line: string) => void;
@@ -55,7 +60,7 @@ const KEEP_RESULTS = 40;
 const ABORT_GRACE_MS = 2000;
 const PROGRESS_EVERY = 25;
 /** `reasoning` is on for every model; the effort comes from `explore.model.reasoning_effort`. */
-const DEFAULT_EFFORT = 'low';
+export const CODE_DEFAULT_EFFORT = 'low';
 
 /** Dynamic-import failure of an optional dependency. */
 const isMissingModule = (e: unknown): boolean => (e as { code?: string })?.code === 'ERR_MODULE_NOT_FOUND';
@@ -181,6 +186,7 @@ export async function readCode(o: ReadCodeOptions): Promise<CodeOutcome> {
   let toolCalls = 0;
   let blocked = 0;
   let costUsd = 0;
+  let tokens = 0;
   const secrets = [...o.secrets];
   const done = (outcome: CodeOutcomeKind, extra: { evidence?: CodeEvidence; dropped?: Dropped[]; error?: string } = {}): CodeOutcome => ({
     outcome,
@@ -190,11 +196,13 @@ export async function readCode(o: ReadCodeOptions): Promise<CodeOutcome> {
     toolCalls,
     blocked,
     costUsd,
+    tokens,
     ...(extra.error !== undefined ? { error: maskSecretValues(extra.error, secrets) } : {}),
   });
 
   try {
     if (o.signal?.aborted) return done('aborted');
+    if (o.client.exhausted()) return done('budget', { error: 'the shared model budget is already spent' });
     const env = readModelEnv(o.model);
     checkModelEnv(env);
     if (env.apiKey) secrets.push(env.apiKey);
@@ -239,7 +247,7 @@ export async function readCode(o: ReadCodeOptions): Promise<CodeOutcome> {
         systemPrompt: CODE_READER_SYSTEM_PROMPT,
         model: model as never,
         tools: buildTools({ index: o.index, secrets, onBlocked: () => void blocked++, onSubmit: (r) => void (submitted = r) }),
-        thinkingLevel: o.model.reasoning_effort ?? DEFAULT_EFFORT,
+        thinkingLevel: o.model.reasoning_effort ?? CODE_DEFAULT_EFFORT,
       },
       streamFn: streamFn as never,
       toolExecution: 'sequential',
@@ -285,15 +293,17 @@ export async function readCode(o: ReadCodeOptions): Promise<CodeOutcome> {
       const u = m.usage;
       const fromProvider = u.cost?.totalFromProvider === true && typeof u.cost.total === 'number' ? u.cost.total : undefined;
       const input = u.input + u.cacheRead + u.cacheWrite;
-      costUsd += fromProvider ?? (price ? (input * price.input + u.output * price.output) / 1_000_000 : 0);
-      try {
-        o.client.charge({ inputTokens: input, outputTokens: u.output, costUsd: fromProvider });
-      } catch (e) {
-        if (e instanceof ModelBudgetError) {
-          budgetHit = true;
-          lastError = e.message;
-          stop();
-        } else throw e;
+      const cost = fromProvider ?? (price ? (input * price.input + u.output * price.output) / 1_000_000 : undefined);
+      tokens += input + u.output;
+      if (cost !== undefined) {
+        costUsd += cost;
+        // The reader has its own caps: its USD joins the shared spend, its tokens never count toward model_tokens.
+        o.client.chargeUsd?.(cost);
+      }
+      if (!budgetHit && (costUsd >= o.maxUsd || tokens >= o.maxTokens)) {
+        budgetHit = true;
+        lastError = costUsd >= o.maxUsd ? `code reader budget reached: $${costUsd.toFixed(4)} of $${o.maxUsd}` : `code reader token limit reached: ${tokens} of ${o.maxTokens}`;
+        stop();
       }
     });
 

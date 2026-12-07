@@ -84,6 +84,15 @@ describe('createModelClient', () => {
     expect(c.spentUsd).toBeCloseTo(0.024, 6);
     await expect(c.generate({ purpose: 'p', system: 's', payload: {}, schema })).rejects.toBeInstanceOf(ModelBudgetError);
   });
+  it('chargeUsd adds to spent USD only: no tokens, never throws, even past the budget', () => {
+    const c = createModelClient({ model, budgetUsd: 0.5, budgetTokens: 100, secrets: [], transport: () => ok({ answer: 'a' }) });
+    expect(() => c.chargeUsd!(0.7)).not.toThrow();
+    expect(c.spentUsd).toBeCloseTo(0.7);
+    expect(c.spentTokens).toBe(0);
+    expect(c.costKnown).toBe(true);
+    // USD is shared: the next generate sees the spend
+    expect(c.exhausted()).toBe(true);
+  });
   it('нет модели или base_url -> ModelConfigError (наследник ModelAuthError)', () => {
     const saved = { u: process.env.GREENPROOF_LLM_BASE_URL, m: process.env.GREENPROOF_LLM_MODEL };
     delete process.env.GREENPROOF_LLM_BASE_URL; delete process.env.GREENPROOF_LLM_MODEL;

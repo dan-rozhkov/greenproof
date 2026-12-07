@@ -117,6 +117,8 @@ export const OracleReportSchema = z.object({
       toolCalls: z.number(),
       blocked: z.number(),
       costUsd: z.number(),
+      /** The reader's own tokens (input + cache + output); they never count toward budget.model_tokens. */
+      tokens: z.number().default(0),
       facts: z.number(),
       suspicions: z.number(),
       dropped: z.number(),

@@ -139,7 +139,7 @@ describe('code cache', () => {
       await run('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.'], { cwd: repo });
       await run('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'i'], { cwd: repo });
       const idx = await buildFileIndex({ root: repo });
-      const k = () => codeCacheKey({ modelId: 'm', entry: '/x', hints: 'h', index: idx });
+      const k = () => codeCacheKey({ modelId: 'm', baseUrl: 'u', effort: 'low', entry: '/x', hints: 'h', index: idx });
       const k1 = await k();
       expect(await k()).toBe(k1);
       const seen = new Set([k1]);
@@ -165,16 +165,41 @@ describe('code cache', () => {
       await changed();
       await edit('b.txt', 'nex');
       await changed();
-      expect(await codeCacheKey({ modelId: 'other', entry: '/x', hints: 'h', index: idx })).not.toBe(await k());
+      expect(await codeCacheKey({ modelId: 'other', baseUrl: 'u', effort: 'low', entry: '/x', hints: 'h', index: idx })).not.toBe(await k());
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('a write under greenproof/ keeps the key; a tracked source edit, base URL and effort change it', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 'code-key-gp-'));
+    try {
+      await put(repo, 'src/a.ts', 'export const a = 1;\n');
+      await run('git', ['init', '-q'], { cwd: repo });
+      await run('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '.'], { cwd: repo });
+      await run('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'i'], { cwd: repo });
+      const key = async (over: { baseUrl?: string; effort?: string } = {}) => {
+        const idx = await buildFileIndex({ root: repo, exclude: [join(repo, 'greenproof')] });
+        return codeCacheKey({ modelId: 'm', baseUrl: over.baseUrl ?? 'u', effort: over.effort ?? 'low', entry: '/x', index: idx });
+      };
+      const k1 = await key();
+      // greenproof's own output (laws, findings) is untracked and dirty in git, yet keeps the key
+      await put(repo, 'greenproof/laws/cart.yaml', 'laws: []\n');
+      await put(repo, 'greenproof/findings/cart.json', '{}\n');
+      expect(await key()).toBe(k1);
+      expect(await key({ baseUrl: 'v' })).not.toBe(k1);
+      expect(await key({ effort: 'high' })).not.toBe(k1);
+      await put(repo, 'src/a.ts', 'export const a = 22;\n');
+      expect(await key()).not.toBe(k1);
     } finally {
       await rm(repo, { recursive: true, force: true });
     }
   });
 
   it('key works outside a git work tree', async () => {
-    const k1 = await codeCacheKey({ modelId: 'm', entry: '/x', index });
+    const k1 = await codeCacheKey({ modelId: 'm', baseUrl: 'u', effort: 'low', entry: '/x', index });
     expect(k1).toMatch(/^[0-9a-f]{64}$/);
-    expect(await codeCacheKey({ modelId: 'm', entry: '/x', index })).toBe(k1);
+    expect(await codeCacheKey({ modelId: 'm', baseUrl: 'u', effort: 'low', entry: '/x', index })).toBe(k1);
   });
 
   it('round-trips, and a different key or a corrupt file gives undefined', async () => {

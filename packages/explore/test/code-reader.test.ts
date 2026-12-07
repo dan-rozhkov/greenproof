@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import { buildFileIndex, type FileIndex } from '../src/code-tools.js';
 import { CODE_READER_SYSTEM_PROMPT, readCode, type ReadCodeOptions } from '../src/code-reader.js';
-import { ModelBudgetError, type ModelClient } from '../src/model.js';
+import { createModelClient, type ModelClient } from '../src/model.js';
 
 let dir: string;
 let index: FileIndex;
@@ -66,6 +66,11 @@ function fake(script: Step[]) {
     const stream = createAssistantMessageEventStream();
     const msg = assistant(step, model);
     queueMicrotask(async () => {
+      // like a real provider stream: an already aborted request ends at once
+      if (options?.signal?.aborted) {
+        stream.push({ type: 'error', reason: 'aborted', error: { ...assistant({ text: '', usage: { input: 0, output: 0 } }, model), content: [], stopReason: 'aborted' } });
+        return;
+      }
       stream.push({ type: 'start', partial: msg });
       if (step.delayMs) {
         const aborted = await new Promise<boolean>((resolve) => {
@@ -84,14 +89,15 @@ function fake(script: Step[]) {
   return { streamFn, requests };
 }
 
-function client(opts: { throwOn?: number } = {}) {
-  const charges: { inputTokens: number; outputTokens: number; costUsd?: number }[] = [];
+/** A shared client that records the reader's USD charges; `charge` (shared tokens) must never be called by the reader. */
+function client(opts: { exhausted?: boolean } = {}) {
+  const charges: number[] = [];
   const c = {
-    charge: (u: { inputTokens: number; outputTokens: number; costUsd?: number }) => {
-      charges.push(u);
-      if (opts.throwOn !== undefined && charges.length >= opts.throwOn) throw new ModelBudgetError('budget gone');
+    charge: () => {
+      throw new Error('the reader must not charge shared tokens');
     },
-    exhausted: () => false,
+    chargeUsd: (usd: number) => void charges.push(usd),
+    exhausted: () => opts.exhausted === true,
   } as unknown as ModelClient;
   return { c, charges };
 }
@@ -99,7 +105,7 @@ function client(opts: { throwOn?: number } = {}) {
 const MODEL: ReadCodeOptions['model'] = { api_key_env: 'GP_TEST_NO_SUCH_KEY', structured: 'json_schema', base_url: 'http://127.0.0.1:9/v1', id: 'fake/model' };
 
 function opts(streamFn: unknown, c: ModelClient, extra: Partial<ReadCodeOptions> = {}): ReadCodeOptions {
-  return { index, area: 'timesheet', entry: '/timesheet', model: MODEL, client: c, secrets: [], maxMinutes: 5, maxToolCalls: 100, streamFn, ...extra };
+  return { index, area: 'timesheet', entry: '/timesheet', model: MODEL, client: c, secrets: [], maxMinutes: 5, maxToolCalls: 100, maxUsd: 0.3, maxTokens: 5_000_000, streamFn, ...extra };
 }
 
 const VALID = {
@@ -115,7 +121,7 @@ describe('readCode', () => {
     for (const w of ['submit', 'read-only', 'verbatim', 'tests', 'map']) expect(CODE_READER_SYSTEM_PROMPT).toContain(w);
   });
 
-  it('grep -> read -> submit finishes with validated evidence and charges every assistant message', async () => {
+  it('grep -> read -> submit finishes with validated evidence and charges the USD of every priced message', async () => {
     const f = fake([
       { calls: [{ name: 'grep', args: { pattern: 'parseDecimal' } }], usage: { input: 100, output: 7, cacheRead: 20, cacheWrite: 3, cost: 0.01 } },
       { calls: [{ name: 'read', args: { path: 'tests/Utils/DurationTest.php' } }] },
@@ -130,10 +136,10 @@ describe('readCode', () => {
     expect(r.evidence?.facts).toHaveLength(1);
     expect(r.dropped.map((d) => d.reason)).toEqual(['not-in-file']);
     expect(r.evidence?.suspicions).toHaveLength(1);
-    expect(charges).toHaveLength(3);
-    expect(charges[0]).toEqual({ inputTokens: 123, outputTokens: 7, costUsd: 0.01 });
-    expect(charges[1]!.costUsd).toBeUndefined();
+    // only the first message has a known cost (no price in the config): only it is charged
+    expect(charges).toEqual([0.01]);
     expect(r.costUsd).toBeCloseTo(0.01);
+    expect(r.tokens).toBe(123 + 7 + 15 + 15);
     expect(progress.length).toBeGreaterThan(0);
   });
 
@@ -189,11 +195,39 @@ describe('readCode', () => {
     expect(Date.now() - t0).toBeLessThan(3000);
   });
 
-  it('a budget error from charge gives budget', async () => {
-    const f = fake([{ calls: [{ name: 'ls', args: {} }] }, { calls: [{ name: 'submit', args: VALID }] }]);
-    const r = await readCode(opts(f.streamFn, client({ throwOn: 1 }).c));
+  it('the own max_usd cap gives budget', async () => {
+    const f = fake([{ calls: [{ name: 'ls', args: {} }], usage: { input: 10, output: 5, cost: 0.2 } }, { calls: [{ name: 'ls', args: {} }], usage: { input: 10, output: 5, cost: 0.2 } }, { calls: [{ name: 'submit', args: VALID }] }]);
+    const { c, charges } = client();
+    const r = await readCode(opts(f.streamFn, c, { maxUsd: 0.3 }));
     expect(r.outcome).toBe('budget');
+    expect(r.error).toMatch(/code reader budget/);
     expect(r.evidence).toBeUndefined();
+    expect(charges).toEqual([0.2, 0.2]);
+  });
+
+  it('a shared client already exhausted: budget at once, no model request', async () => {
+    const f = fake([{ calls: [{ name: 'submit', args: VALID }] }]);
+    const r = await readCode(opts(f.streamFn, client({ exhausted: true }).c));
+    expect(r.outcome).toBe('budget');
+    expect(f.requests).toHaveLength(0);
+  });
+
+  it('reader tokens never drain the shared model_tokens: a 2M-token reader leaves a 300k shared client untouched', async () => {
+    const shared = createModelClient({ model: { ...MODEL, price: { input: 0.01, output: 0.01 } }, budgetUsd: 5, budgetTokens: 300_000, secrets: [], transport: () => { throw new Error('no network'); } });
+    const big = { calls: [{ name: 'ls', args: {} }], usage: { input: 150_000, output: 50_000, cacheRead: 200_000, cacheWrite: 100_000 } };
+    const f = fake(Array.from({ length: 30 }, () => big));
+    const r = await readCode(opts(f.streamFn, shared, { maxTokens: 2_000_000, model: { ...MODEL, price: { input: 0.01, output: 0.01 } } }));
+    expect(r.outcome).toBe('budget');
+    expect(r.error).toMatch(/token limit/);
+    // stops at its own cap: 4 messages of 500k tokens each
+    expect(r.tokens).toBe(2_000_000);
+    // the fifth request, if any, ends aborted at once
+    expect(f.requests.length).toBeLessThanOrEqual(5);
+    expect(shared.exhausted()).toBe(false);
+    expect(shared.spentTokens).toBe(0);
+    // its USD joins the shared spend
+    expect(shared.spentUsd).toBeCloseTo(r.costUsd);
+    expect(r.costUsd).toBeCloseTo(0.02);
   });
 
   it('aborting the signal gives aborted', async () => {

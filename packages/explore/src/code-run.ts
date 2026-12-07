@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import { codeCacheKey, loadCodeCache, saveCodeCache } from './code-evidence.js';
-import { readCode, type CodeOutcome, type ReadCodeOptions } from './code-reader.js';
+import { CODE_DEFAULT_EFFORT, readCode, type CodeOutcome, type ReadCodeOptions } from './code-reader.js';
 import { buildFileIndex, type FileIndex } from './code-tools.js';
 import { CODE_DEFAULTS, type ExploreConfig } from './config.js';
 import { readModelEnv, type ModelClient } from './model.js';
@@ -40,11 +40,11 @@ export function codeExcludes(o: { dir: string; outDir?: string; cfg: ExploreConf
   };
 }
 
-const off = (extra: Partial<CodeOutcome> = {}): CodeOutcome => ({ outcome: 'off', dropped: [], seconds: 0, toolCalls: 0, blocked: 0, costUsd: 0, ...extra });
+const off = (extra: Partial<CodeOutcome> = {}): CodeOutcome => ({ outcome: 'off', dropped: [], seconds: 0, toolCalls: 0, blocked: 0, costUsd: 0, tokens: 0, ...extra });
 
 /**
  * Starts the code reader in the background (index, cache, reader). The result never rejects: every failure is an
- * outcome. Nothing runs when the reader is off in the config, or in model replay mode without an injected `read`.
+ * outcome. Nothing runs when the reader is off in the config, or in model replay or record mode without an injected `read`.
  */
 export function startCodeReading(o: StartCodeReadingOptions): CodeReading {
   const ac = new AbortController();
@@ -57,7 +57,9 @@ export function startCodeReading(o: StartCodeReadingOptions): CodeReading {
   };
 
   const code = o.cfg.code ?? CODE_DEFAULTS;
-  const disabled = code.reader === 'off' || (process.env.GREENPROOF_MODEL_MODE === 'replay' && !o.read);
+  // replay and record never reach a live reader: its calls are not on cassette, so a recording would not replay
+  const mode = process.env.GREENPROOF_MODEL_MODE;
+  const disabled = code.reader === 'off' || ((mode === 'replay' || mode === 'record') && !o.read);
   const read = o.read ?? readCode;
 
   const indexP: Promise<FileIndex | undefined> = disabled
@@ -82,10 +84,17 @@ export function startCodeReading(o: StartCodeReadingOptions): CodeReading {
     if (ac.signal.aborted) return off({ outcome: 'aborted' });
     let key: string | undefined;
     try {
-      const modelId = process.env.GREENPROOF_CODE_MODEL || readModelEnv(o.cfg.model).modelId || '';
-      key = await codeCacheKey({ modelId, entry: o.areaCfg.entry, ...(o.areaCfg.hints ? { hints: o.areaCfg.hints } : {}), index });
+      const env = readModelEnv(o.cfg.model);
+      key = await codeCacheKey({
+        modelId: process.env.GREENPROOF_CODE_MODEL || env.modelId || '',
+        baseUrl: env.baseUrl ?? '',
+        effort: o.cfg.model.reasoning_effort ?? CODE_DEFAULT_EFFORT,
+        entry: o.areaCfg.entry,
+        ...(o.areaCfg.hints ? { hints: o.areaCfg.hints } : {}),
+        index,
+      });
       const hit = await loadCodeCache(o.dir, o.area, key);
-      if (hit) return { outcome: 'cached', evidence: hit.evidence, dropped: hit.dropped, seconds: 0, toolCalls: 0, blocked: 0, costUsd: 0 };
+      if (hit) return { outcome: 'cached', evidence: hit.evidence, dropped: hit.dropped, seconds: 0, toolCalls: 0, blocked: 0, costUsd: 0, tokens: 0 };
     } catch {
       key = undefined;
     }
@@ -100,6 +109,8 @@ export function startCodeReading(o: StartCodeReadingOptions): CodeReading {
       secrets: o.secrets,
       maxMinutes: code.max_minutes,
       maxToolCalls: code.max_tool_calls,
+      maxUsd: code.max_usd ?? CODE_DEFAULTS.max_usd,
+      maxTokens: code.max_tokens ?? CODE_DEFAULTS.max_tokens,
       signal: ac.signal,
       ...(o.onProgress ? { onProgress: o.onProgress } : {}),
     });

@@ -582,8 +582,8 @@ async function runExploreInner(opts: ExploreRunOptions): Promise<OracleReport> {
       if (!o.code) return undefined;
       const r = codeOutcome;
       if (r) observeCode(r);
-      if (!r) return { outcome: 'late', seconds: 0, toolCalls: 0, blocked: 0, costUsd: 0, facts: 0, suspicions: 0, dropped: 0 };
-      return { outcome: r.outcome, seconds: r.seconds, toolCalls: r.toolCalls, blocked: r.blocked, costUsd: r.costUsd, facts: r.evidence?.facts.length ?? 0, suspicions: r.evidence?.suspicions.length ?? 0, dropped: r.dropped.length };
+      if (!r) return { outcome: 'late', seconds: 0, toolCalls: 0, blocked: 0, costUsd: 0, tokens: 0, facts: 0, suspicions: 0, dropped: 0 };
+      return { outcome: r.outcome, seconds: r.seconds, toolCalls: r.toolCalls, blocked: r.blocked, costUsd: r.costUsd, tokens: r.tokens, facts: r.evidence?.facts.length ?? 0, suspicions: r.evidence?.suspicions.length ?? 0, dropped: r.dropped.length };
     };
     const finish = (extra: Partial<OracleReport> & Pick<OracleReport, 'oracle' | 'blindLaws'>): OracleReport => {
       const code = codeSection();

@@ -42,6 +42,11 @@ export interface ModelClient {
   generate<T>(req: { purpose: string; system: string; payload: unknown; schema: z.ZodType<T>; maxTokens?: number; reasoningEffort?: 'low' | 'medium' | 'high'; fast?: true }): Promise<T>;
   /** Списывает чужой вызов (например, агента на AI SDK) с общего бюджета; бросает `ModelBudgetError`, если бюджет превышен. */
   charge(usage: { inputTokens: number; outputTokens: number; costUsd?: number }): void;
+  /**
+   * Adds a caller's own-budget spend (the code reader) to the spent USD only: its tokens do not count toward
+   * `model_tokens`, and it never throws. Optional so that hand-built test clients need not implement it.
+   */
+  chargeUsd?(costUsd: number): void;
   /** Бюджет ($ или токены) исчерпан: следующий вызов модели недопустим. */
   exhausted(): boolean;
   /** Потрачено $ (только по вызовам, где стоимость известна). */
@@ -356,6 +361,11 @@ export function createModelClient(opts: {
     charge(u) {
       account(u.inputTokens, u.outputTokens, u.costUsd);
       check();
+    },
+    chargeUsd(c) {
+      if (!Number.isFinite(c) || c < 0) return;
+      spent += c;
+      costKnown = true;
     },
     exhausted: () => (costKnown && spent >= opts.budgetUsd) || tokens >= budgetTokens,
     get spentUsd() {

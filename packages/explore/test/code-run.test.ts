@@ -10,7 +10,7 @@ import type { ModelClient } from '../src/model.js';
 const client: ModelClient = { generate: async () => ({}) as never, charge: () => undefined, exhausted: () => false, spentUsd: 0, spentTokens: 0, costKnown: false, warnings: [] };
 const cfgOf = (code?: Record<string, unknown>): ExploreConfig => loadExploreConfig({ areas: { cart: { entry: '/cart' } }, ...(code ? { code } : {}) });
 const EVIDENCE = { facts: [{ id: 'F1', about: 'a', says: 's', file: 'docs/a.md', line: 1, quote: 'q', kind: 'doc' as const }], suspicions: [] };
-const DONE: CodeOutcome = { outcome: 'done', evidence: EVIDENCE, dropped: [], seconds: 1, toolCalls: 3, blocked: 0, costUsd: 0.01 };
+const DONE: CodeOutcome = { outcome: 'done', evidence: EVIDENCE, dropped: [], seconds: 1, toolCalls: 3, blocked: 0, costUsd: 0.01, tokens: 100 };
 
 let dir: string;
 beforeEach(async () => {
@@ -41,6 +41,22 @@ describe('startCodeReading', () => {
     const out = await r.result;
     expect(out.outcome).toBe('off');
     expect(out.error).toBeUndefined();
+  });
+
+  it('is off in model record mode without an injected reader; an injected one still runs', async () => {
+    vi.stubEnv('GREENPROOF_MODEL_MODE', 'record');
+    const out = await start().result;
+    expect(out.outcome).toBe('off');
+    expect(out.error).toBeUndefined();
+    const read = vi.fn(async () => DONE);
+    expect((await start({ read }).result).outcome).toBe('done');
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes the reader its own caps from the config', async () => {
+    let seen: ReadCodeOptions | undefined;
+    await start({ cfg: cfgOf({ max_usd: 0.5, max_tokens: 1000 }), read: async (o) => ((seen = o), DONE) }).result;
+    expect(seen).toMatchObject({ maxUsd: 0.5, maxTokens: 1000 });
   });
 
   it('an empty repository is off with a progress line', async () => {

@@ -22,8 +22,10 @@ describe('loadExploreConfig', () => {
 
   it('code: defaults, partial override, strict', () => {
     const raw = { areas: { a: { entry: '/a' } } };
-    expect(loadExploreConfig(raw).code).toEqual({ reader: 'agent', max_minutes: 8, max_tool_calls: 250, wait_seconds: 240 });
-    expect(loadExploreConfig({ ...raw, code: { reader: 'off' } }).code).toEqual({ reader: 'off', max_minutes: 8, max_tool_calls: 250, wait_seconds: 240 });
+    expect(loadExploreConfig(raw).code).toEqual({ reader: 'agent', max_minutes: 8, max_tool_calls: 250, wait_seconds: 240, max_usd: 0.3, max_tokens: 5_000_000 });
+    expect(loadExploreConfig({ ...raw, code: { reader: 'off' } }).code).toEqual({ reader: 'off', max_minutes: 8, max_tool_calls: 250, wait_seconds: 240, max_usd: 0.3, max_tokens: 5_000_000 });
+    expect(loadExploreConfig({ ...raw, code: { max_usd: 1, max_tokens: 100 } }).code).toMatchObject({ max_usd: 1, max_tokens: 100 });
+    expect(() => loadExploreConfig({ ...raw, code: { max_usd: 0 } })).toThrow(/code\.max_usd/);
     expect(() => loadExploreConfig({ ...raw, code: { reader: 'x' } })).toThrow(/code\.reader/);
     expect(() => loadExploreConfig({ ...raw, code: { nope: 1 } })).toThrow(/code/);
   });
