@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -257,15 +257,59 @@ describe('readCode', () => {
     expect(JSON.stringify(f.requests)).not.toContain('s3cr3t');
   });
 
-  it('tool results older than the last 40 become one-line stubs', async () => {
+  it('old tool results become one-line stubs in batches of 8, keeping at least the newest 16 whole', async () => {
     const reads = Array.from({ length: 45 }, () => ({ calls: [{ name: 'read', args: { path: 'tests/Utils/DurationTest.php', from: 1, to: 3 } }] }));
     const f = fake([...reads, { calls: [{ name: 'submit', args: VALID }] }]);
     const r = await readCode(opts(f.streamFn, client().c));
     expect(r.outcome).toBe('done');
+    const stubbed = (req: number) => f.requests[req]!.filter((m) => m.role === 'toolResult' && m.text.includes('[old tool result: read tests/Utils/DurationTest.php lines 1-3]')).length;
+    // request n carries n tool results
+    expect(stubbed(23)).toBe(0);
+    expect(stubbed(24)).toBe(8);
+    expect(stubbed(31)).toBe(8);
+    expect(stubbed(32)).toBe(16);
     const results = f.requests[45]!.filter((m) => m.role === 'toolResult');
     expect(results).toHaveLength(45);
-    expect(results.slice(0, 5).every((m) => m.text.includes('[old tool result: read tests/Utils/DurationTest.php lines 1-3]'))).toBe(true);
-    expect(results.slice(5).some((m) => m.text.includes('old tool result'))).toBe(false);
+    expect(stubbed(45)).toBe(24);
+    expect(results.slice(24).some((m) => m.text.includes('old tool result'))).toBe(false);
     expect(results[44]!.text).toContain('class DurationTest');
+  });
+
+  it('near the USD cap only submit may run, and the run still returns its evidence', async () => {
+    const pricey = { calls: [{ name: 'ls', args: {} }], usage: { input: 10, output: 5, cost: 0.11 } };
+    // 0.11 + 0.11 = 0.22 >= 0.7 * 0.3: the third ls is blocked, then the model submits
+    const f = fake([pricey, pricey, { calls: [{ name: 'ls', args: {} }] }, { calls: [{ name: 'submit', args: VALID }] }]);
+    const lines: string[] = [];
+    const r = await readCode(opts(f.streamFn, client().c, { maxUsd: 0.3, onProgress: (l) => void lines.push(l) }));
+    expect(r.outcome).toBe('done');
+    expect(r.evidence?.facts).toHaveLength(1);
+    expect(JSON.stringify(f.requests[3])).toContain('reading budget is nearly spent');
+    expect(lines.some((l) => l.includes('завершаю'))).toBe(true);
+  });
+
+  it('near the tool-call limit only submit may run', async () => {
+    const ls = { calls: [{ name: 'ls', args: {} }] };
+    const f = fake([ls, ls, ls, ls, { calls: [{ name: 'submit', args: VALID }] }]);
+    const r = await readCode(opts(f.streamFn, client().c, { maxToolCalls: 5 }));
+    expect(r.outcome).toBe('done');
+    // the 4th call (80% of 5) starts the wrap-up: it is blocked, not run
+    expect(JSON.stringify(f.requests[4])).toContain('reading budget is nearly spent');
+  });
+
+  it('GREENPROOF_MODEL_LOG gets the masked reader transcript', async () => {
+    const logDir = join(dir, 'model-log');
+    process.env.GREENPROOF_MODEL_LOG = logDir;
+    try {
+      const f = fake([{ calls: [{ name: 'ls', args: {} }] }, { calls: [{ name: 'submit', args: VALID }] }]);
+      await readCode(opts(f.streamFn, client().c, { secrets: ['s3cr3t'], hints: 'password s3cr3t' }));
+    } finally {
+      delete process.env.GREENPROOF_MODEL_LOG;
+    }
+    const files = (await readdir(logDir)).filter((n) => n.endsWith('-code-reader.json'));
+    expect(files).toHaveLength(1);
+    const body = await readFile(join(logDir, files[0]!), 'utf8');
+    expect(body).toContain('"purpose": "code-reader"');
+    expect(body).toContain('submit');
+    expect(body).not.toContain('s3cr3t');
   });
 });

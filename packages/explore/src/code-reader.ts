@@ -1,3 +1,5 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { z } from 'zod';
 import type { AgentMessage, AgentTool } from '@earendil-works/pi-agent-core';
 import { submitSchema, validateEvidence, type CodeEvidence, type Dropped } from './code-evidence.js';
@@ -54,8 +56,19 @@ Work in few steps: find the area's code, read its tests and docs, then submit. A
 
 const NUDGE = 'You have not called submit. Finish now: call submit with the facts you quoted and your suspicions (empty arrays if there are none).';
 
-/** Tool results older than this many tool calls are replaced by a one-line stub. */
-const KEEP_RESULTS = 40;
+/** Reason shown for every non-submit call once the reader is wrapping up. */
+const WRAP_UP = 'The reading budget is nearly spent: no more reading. Call submit now with the facts you already quoted and your suspicions (empty arrays if there are none).';
+
+/** Share of each cap after which only submit may run, so a run near its cap still returns what it found. */
+export const WRAP_UP_AT = { usd: 0.7, tokens: 0.7, toolCalls: 0.8, time: 0.75 } as const;
+
+/** At least this many of the newest tool results stay whole. */
+const KEEP_RESULTS = 16;
+/**
+ * Old results are stubbed in batches of this size, so the request prefix stays the same for several calls in a row
+ * and the provider's prompt cache keeps working (stubbing one result per call would change the prefix every time).
+ */
+const STUB_STEP = 8;
 /** After an abort, how long to wait for the provider stream to wind down before giving up on it. */
 const ABORT_GRACE_MS = 2000;
 const PROGRESS_EVERY = 25;
@@ -149,13 +162,14 @@ function stubFor(call: { name: string; arguments: Record<string, unknown> } | un
   }
 }
 
-/** Keeps the last KEEP_RESULTS tool results whole and stubs the older ones. Never mutates its input. */
+/** Keeps the newest KEEP_RESULTS to KEEP_RESULTS + STUB_STEP - 1 tool results whole and stubs the older ones in batches. Never mutates its input. */
 export function stubOldToolResults(messages: AgentMessage[]): AgentMessage[] {
   const resultAt: number[] = [];
   messages.forEach((m, i) => {
     if ((m as { role?: string }).role === 'toolResult') resultAt.push(i);
   });
-  const old = new Set(resultAt.slice(0, Math.max(0, resultAt.length - KEEP_RESULTS)));
+  const over = resultAt.length - KEEP_RESULTS;
+  const old = new Set(resultAt.slice(0, over > 0 ? Math.floor(over / STUB_STEP) * STUB_STEP : 0));
   if (old.size === 0) return messages;
   const calls = new Map<string, { name: string; arguments: Record<string, unknown> }>();
   for (const m of messages) {
@@ -168,6 +182,18 @@ export function stubOldToolResults(messages: AgentMessage[]): AgentMessage[] {
     const r = m as { toolCallId: string };
     return { ...(m as object), content: text(stubFor(calls.get(r.toolCallId))) } as AgentMessage;
   });
+}
+
+/** GREENPROOF_MODEL_LOG: the reader's whole transcript (masked) in one file, like the other model calls. Never throws. */
+async function logTranscript(messages: AgentMessage[], secrets: string[]): Promise<void> {
+  const logDir = process.env.GREENPROOF_MODEL_LOG;
+  if (!logDir) return;
+  try {
+    await mkdir(logDir, { recursive: true });
+    await writeFile(join(logDir, `${Date.now()}-code-reader.json`), maskSecretValues(JSON.stringify({ purpose: 'code-reader', messages }, null, 2), secrets) + '\n');
+  } catch {
+    // a debug log must never break the reader
+  }
 }
 
 type AssistantLike = {
@@ -238,6 +264,7 @@ export async function readCode(o: ReadCodeOptions): Promise<CodeOutcome> {
     let submitted: { evidence: CodeEvidence; dropped: Dropped[] } | undefined;
     let budgetHit = false;
     let limitHit = false;
+    let wrapUp = false;
     let timedOut = false;
     let abortedByCaller = false;
     let lastError: string | undefined;
@@ -256,7 +283,11 @@ export async function readCode(o: ReadCodeOptions): Promise<CodeOutcome> {
       onPayload: (payload) => ({ ...env.extraBody, ...(payload as object) }),
       transformContext: async (messages) => maskSecretValues(stubOldToolResults(messages), secrets),
       // The count itself is taken from tool_execution_start (it also sees calls with invalid arguments); this only refuses to run the excess call.
-      beforeToolCall: async () => (limitHit ? { block: true, reason: `Tool-call limit (${o.maxToolCalls}) reached; the run is over.` } : undefined),
+      beforeToolCall: async (ctx) => {
+        if (limitHit) return { block: true, reason: `Tool-call limit (${o.maxToolCalls}) reached; the run is over.` };
+        if (wrapUp && ctx.toolCall.name !== 'submit') return { block: true, reason: WRAP_UP };
+        return undefined;
+      },
     });
 
     let wake: () => void = () => {};
@@ -265,10 +296,17 @@ export async function readCode(o: ReadCodeOptions): Promise<CodeOutcome> {
       agent.abort();
       wake();
     };
+    const startWrapUp = (why: string): void => {
+      if (wrapUp) return;
+      wrapUp = true;
+      o.onProgress?.(`Код: чтение исходников, завершаю (${why})`);
+    };
     const timer = setTimeout(() => {
       timedOut = true;
       stop();
     }, o.maxMinutes * 60_000);
+    const wrapTimer = setTimeout(() => startWrapUp('время'), o.maxMinutes * 60_000 * WRAP_UP_AT.time);
+    wrapTimer.unref?.();
     const onAbort = (): void => {
       abortedByCaller = true;
       stop();
@@ -283,6 +321,7 @@ export async function readCode(o: ReadCodeOptions): Promise<CodeOutcome> {
           return;
         }
         toolCalls++;
+        if (toolCalls >= o.maxToolCalls * WRAP_UP_AT.toolCalls) startWrapUp('вызовы инструментов');
         if (toolCalls === 1 || toolCalls % PROGRESS_EVERY === 0) o.onProgress?.(`Код: чтение исходников, вызовов инструментов ${toolCalls}`);
         return;
       }
@@ -300,6 +339,8 @@ export async function readCode(o: ReadCodeOptions): Promise<CodeOutcome> {
         // The reader has its own caps: its USD joins the shared spend, its tokens never count toward model_tokens.
         o.client.chargeUsd?.(cost);
       }
+      if (costUsd >= o.maxUsd * WRAP_UP_AT.usd) startWrapUp('бюджет $');
+      else if (tokens >= o.maxTokens * WRAP_UP_AT.tokens) startWrapUp('бюджет токенов');
       if (!budgetHit && (costUsd >= o.maxUsd || tokens >= o.maxTokens)) {
         budgetHit = true;
         lastError = costUsd >= o.maxUsd ? `code reader budget reached: $${costUsd.toFixed(4)} of $${o.maxUsd}` : `code reader token limit reached: ${tokens} of ${o.maxTokens}`;
@@ -323,8 +364,10 @@ export async function readCode(o: ReadCodeOptions): Promise<CodeOutcome> {
       await Promise.race([run, stopped.then(() => new Promise<void>((resolve) => setTimeout(resolve, ABORT_GRACE_MS).unref()))]);
     } finally {
       clearTimeout(timer);
+      clearTimeout(wrapTimer);
       o.signal?.removeEventListener('abort', onAbort);
     }
+    await logTranscript(agent.state.messages, secrets);
 
     if (submitted) return done('done', submitted);
     if (budgetHit) return done('budget', { error: lastError });
