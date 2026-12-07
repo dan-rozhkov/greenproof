@@ -100,7 +100,7 @@ The prompt (English, in `code-reader.ts`) asks for: the area's routes, forms, fi
 
 ### 6. Cache
 
-`greenproof/<area>/code.json`: `{ key, evidence, dropped, at }`. `key` = sha256 of: reader prompt version, model id, area entry and hints, and the repo state: `git rev-parse HEAD` plus `git status --porcelain` (hash of the index's paths+sizes+mtimes when the root is not a git work tree). Same key → no reader run, outcome `cached`. The file is written next to laws and oracle (committed by the user like them). `--replay` never reads it.
+`greenproof/code/<area>.json`: `{ key, evidence, dropped, at }`. `key` = sha256 of: reader prompt version, model id, area entry and hints, and the repo state: `git rev-parse HEAD` plus `git status --porcelain` (hash of the index's paths+sizes+mtimes when the root is not a git work tree). Same key → no reader run, outcome `cached`. The file is written next to laws and oracle (committed by the user like them). `--replay` never reads it.
 
 ### 7. Config
 
@@ -134,7 +134,7 @@ Report section `code: { outcome: 'done' | 'cached' | 'off' | 'failed' | 'timeout
 - **The reader feeds relations and round-2 goals only**, not fact-law drafting or the model oracle. Fact laws are drafted before the human gate and the oracle is rewritten only when laws change; touching them would change what a human reviews. Cost: fact bugs get only better-aimed goals, not new laws, in this stage.
 - **Wait 240 s, then fall back to `findSpecs`.** The relations call starts a few minutes into the run; the reader took 3-6 minutes in the spike. Cost: on a slow reader the first relations call misses its evidence; round 2 still uses the suspicions.
 - **Implementation code is the map, never the truth.** Facts must quote tests/docs/schemas/translations; suspicions without such a fact only steer goals. Cost: an app with no tests/docs gets no relation from the reader (as today).
-- **Cache in `greenproof/<area>/code.json`.** Saves 3-6 minutes and ~$0.05-0.15 per run on an unchanged repo. Cost: a stale cache if the repo state hash misses a change (untracked large edits are covered by `git status`).
+- **Cache in `greenproof/code/<area>.json`.** Saves 3-6 minutes and ~$0.05-0.15 per run on an unchanged repo. Cost: a stale cache if the repo state hash misses a change (untracked large edits are covered by `git status`).
 - **No bench run in this stage** (owner). The success criterion below is checked later.
 
 ## Success criterion (checked in a later bench run)
