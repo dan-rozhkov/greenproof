@@ -340,6 +340,24 @@ describe('draftRelations', () => {
       expect(r2.dropped).toEqual([{ text: 'Другое утверждение', reason: 'evidence-not-in-source' }]);
     });
 
+    it.each([
+      ['no facts at all', (e: CodeEvidence): CodeEvidence => ({ ...e, facts: [] })],
+      ['no fact quotable from its file', (e: CodeEvidence): CodeEvidence => ({ ...e, facts: e.facts.map((f) => ({ ...f, quote: 'this text is not in the file' })) })],
+    ])('%s: falls back to the spec search as without code', async (_name, edit) => {
+      const code = await setup();
+      const root = fileURLToPath(new URL('./fixtures/spec-repo', import.meta.url));
+      const c: AreaContext = { ...ctx, spec: undefined, repoRoot: root };
+      const cap: { payload?: any; calls?: number } = {};
+      const played = [rec('S1', '1.5', true, undefined, { kind: 'role', role: 'textbox', name: 'Duration' })];
+      await run([], played, [], cap, c, { ...code, evidence: edit(code.evidence) });
+      expect(cap.calls).toBe(1);
+      expect(c.spec![0]!.file).toBe('tests/Utils/DurationTest.php');
+      expect('code' in cap.payload).toBe(false);
+      expect(cap.payload.spec).toBe(c.spec);
+      expect(cap.payload.sources).toContain('tests/Utils/DurationTest.php');
+      expect(cap.payload.sources).not.toContain('hours.md');
+    });
+
     it('without code there is no code key in the payload', async () => {
       const cap: { payload?: any } = {};
       await run([], undefined, [], cap);

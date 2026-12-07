@@ -229,23 +229,23 @@ export async function draftRelations(
   model: ModelClient,
   area: string,
   secrets: string[],
-  code?: { evidence: CodeEvidence; index: FileIndex },
+  codeIn?: { evidence: CodeEvidence; index: FileIndex },
 ): Promise<{ drafts: Draft[]; dropped: { text: string; reason: string }[]; skipped?: 'no-spec' }> {
-  // with the reader's evidence the spec search is skipped: the cited facts are the spec
-  if (!code) await loadSpec(ctx, inputFields(played));
   // the text each named source can be quoted from
   const texts = new Map<string, string>();
   const addText = (file: string, text: string): void => void texts.set(file, `${texts.get(file) ?? ''}\n${text}`);
+  // with the reader's evidence the spec search is skipped: the cited facts are the spec
+  let code = codeIn;
   if (code) {
-    const byFile = new Map<string, string[]>();
-    for (const f of code.evidence.facts) byFile.set(f.file, [...(byFile.get(f.file) ?? []), f.quote]);
-    for (const [file, quotes] of byFile) {
-      for (const q of quotes) {
-        const around = await quoteContext(code.index, file, q);
-        if (around !== undefined) addText(file, around);
-      }
+    for (const f of code.evidence.facts) {
+      const around = await quoteContext(code.index, f.file, f.quote);
+      if (around !== undefined) addText(f.file, around);
     }
-  } else {
+    // no fact could be quoted from its file (it changed since): the evidence is no spec, search as without it
+    if (texts.size === 0) code = undefined;
+  }
+  if (!code) {
+    await loadSpec(ctx, inputFields(played));
     for (const e of ctx.spec ?? []) addText(e.file, e.text);
   }
   for (const t of ctx.tests) addText(t.file, t.text);

@@ -847,8 +847,10 @@ async function runExploreInner(opts: ExploreRunOptions): Promise<OracleReport> {
       const promise = (async () => {
         const r = await awaitCode();
         if (o.code && !r) progress('Код: не дождались, отношения по поиску спецификаций');
-        const index = r?.evidence ? await o.code!.index : undefined;
-        return draftRelations(context, allLaws, recs, model, o.area, o.secrets, r?.evidence && index ? { evidence: r.evidence, index } : undefined);
+        // evidence without facts is no spec: the relations fall back to the spec search
+        const evidence = r?.evidence && r.evidence.facts.length > 0 ? r.evidence : undefined;
+        const index = evidence ? await o.code!.index : undefined;
+        return draftRelations(context, allLaws, recs, model, o.area, o.secrets, evidence && index ? { evidence, index } : undefined);
       })().then(
         (result): RelOutcome => ({ ok: true, result, truncated: context.truncated.length > truncatedBefore }),
         (error: unknown): RelOutcome => ({ ok: false, error }),
@@ -1034,11 +1036,18 @@ async function runExploreInner(opts: ExploreRunOptions): Promise<OracleReport> {
         }
       }
     };
+    /** Round-2 goals were proposed with the reader's suspicions. */
+    let suspicionsUsed = false;
+    /** Round-2 goals were proposed at all (agent mode). */
+    let goals2Proposed = false;
+    /** Agent mode: the reader brought suspicions (waits for it within the common deadline). They alone justify round 2. */
+    const codeSuspicions = async (): Promise<boolean> => !!agentModel && !!o.code && ((await awaitCode())?.evidence?.suspicions.length ?? 0) > 0;
     try {
       if (sighted.size > 0 && budgetOk && !c.signal?.aborted && remaining > 0 && !c.degraded.has('model-budget')) {
         screens = newScreens(walk, played.map((p) => ({ story: p.story, recorded: p.res.recorded })), o.secrets);
-        // the model oracle refreshes on new screens only: relations are checked by code, so they never force a rewrite
-        if (screens.length > 0 || laws.some(isRelation)) {
+        // the model oracle refreshes on new screens only: relations are checked by code, so they never force a rewrite;
+        // the reader's suspicions alone also open round 2 (their goals), with the current oracle
+        if (screens.length > 0 || laws.some(isRelation) || (await codeSuspicions())) {
           if (!browserLeft()) {
             c.partial = true;
             c.degraded.add('browser-budget');
@@ -1047,7 +1056,7 @@ async function runExploreInner(opts: ExploreRunOptions): Promise<OracleReport> {
             modelRound2 = true;
             const hash = screensHash(screens);
             if (screens.length === 0) {
-              // only relations: they are checked by code, probes run with the current oracle
+              // only relations or suspicions: relations are checked by code, probes and goals run with the current oracle
               refreshedOk = true;
             } else if (reused && currentScreens === hash) {
               // the oracle file was already refreshed for these screens: no rewrite, round 2 uses the current oracle
@@ -1106,7 +1115,7 @@ async function runExploreInner(opts: ExploreRunOptions): Promise<OracleReport> {
         }
         sightedLaws = laws.filter((l) => sighted.has(l.id));
         const remaining2 = limit - stories.length;
-        if (modelRound2 && budgetOk && remaining2 > 0 && (screens.length > 0 || noProbes.length > 0)) {
+        if (modelRound2 && budgetOk && remaining2 > 0 && (screens.length > 0 || noProbes.length > 0 || (await codeSuspicions()))) {
           /** A failed round-2 proposal is not fatal: the report covers round 1. */
           const round2Failed = (e: unknown): void => {
             if (c.signal?.aborted || isFatalModelError(e)) throw e;
@@ -1124,6 +1133,8 @@ async function runExploreInner(opts: ExploreRunOptions): Promise<OracleReport> {
               const suspicions = (await awaitCode())?.evidence?.suspicions;
               progress(`Цели, раунд 2: модель предлагает (новых экранов ${screens.length})`);
               goals2 = await proposeGoals(sightedLaws.filter((l) => !(isRelation(l) && played.some((p) => p.story.probe?.law === l.id))), context, walk, model, o.area, Math.min(MAX_GOALS_PER_ROUND, remaining2), { screens, round: 2, ...(noProbes.length ? { probes: noProbes } : {}), ...(suspicions?.length ? { suspicions } : {}) });
+              goals2Proposed = true;
+              if (suspicions?.length) suspicionsUsed = true;
             } catch (e) {
               round2Failed(e);
             }
@@ -1151,6 +1162,8 @@ async function runExploreInner(opts: ExploreRunOptions): Promise<OracleReport> {
 
       // the refresh settles here, after probes and round 2 ran with the round-1 oracle
       if (refreshJob) await settleRefresh(refreshJob);
+      // suspicions that reached no round-2 goal (budget, model mode, no round 2): say so, they are not silently lost
+      if (!suspicionsUsed && !goals2Proposed && (codeOutcome?.evidence?.suspicions.length ?? 0) > 0) progress('Код: подозрения не проверены (второго раунда нет)');
     } catch (e) {
       // never leave the background refresh dangling: it settles without rejecting
       await refreshJob?.promise;
