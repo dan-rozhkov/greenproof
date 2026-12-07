@@ -1,0 +1,179 @@
+{
+ "observations": [
+  {
+   "path": "/cart",
+   "aria": "- heading \"Корзина\" [level=1]\n- paragraph:\n  - link \"Дашборд\":\n    - /url: /dashboard\n- button \"Добавить яблоко\"\n- button \"Добавить грушу\"\n- list \"Позиции\"\n- status \"Итог\": \"0\"\n- status \"Позиций\": \"0\"",
+   "net": [
+    {
+     "method": "GET",
+     "path": "/cart",
+     "status": 200
+    },
+    {
+     "method": "GET",
+     "path": "/api/cart",
+     "status": 200,
+     "json": {
+      "items": [],
+      "discount": 0,
+      "total": 0,
+      "count": 0
+     }
+    }
+   ]
+  },
+  {
+   "path": "/cart",
+   "aria": "- heading \"Корзина\" [level=1]\n- paragraph:\n  - link \"Дашборд\":\n    - /url: /dashboard\n- button \"Добавить яблоко\"\n- button \"Добавить грушу\"\n- list \"Позиции\":\n  - listitem:\n    - text: Груша 150\n    - button \"Удалить Груша\"\n- status \"Итог\": \"140\"\n- status \"Позиций\": \"1\"",
+   "net": [
+    {
+     "method": "POST",
+     "path": "/api/cart/items",
+     "status": 201,
+     "json": {
+      "items": [
+       {
+        "id": 1,
+        "sku": "pear",
+        "name": "Груша",
+        "price": 150
+       }
+      ],
+      "discount": 10,
+      "total": 140,
+      "count": 1
+     }
+    },
+    {
+     "method": "GET",
+     "path": "/api/cart",
+     "status": 200,
+     "json": {
+      "items": [
+       {
+        "id": 1,
+        "sku": "pear",
+        "name": "Груша",
+        "price": 150
+       }
+      ],
+      "discount": 10,
+      "total": 140,
+      "count": 1
+     }
+    }
+   ]
+  },
+  {
+   "path": "/cart",
+   "aria": "- heading \"Корзина\" [level=1]\n- paragraph:\n  - link \"Дашборд\":\n    - /url: /dashboard\n- button \"Добавить яблоко\"\n- button \"Добавить грушу\"\n- list \"Позиции\"\n- status \"Итог\": \"0\"\n- status \"Позиций\": \"0\"",
+   "net": [
+    {
+     "method": "DELETE",
+     "path": "/api/cart/items/1",
+     "status": 200,
+     "json": {
+      "items": [],
+      "discount": 0,
+      "total": 0,
+      "count": 0
+     }
+    },
+    {
+     "method": "GET",
+     "path": "/api/cart",
+     "status": 200,
+     "json": {
+      "items": [],
+      "discount": 0,
+      "total": 0,
+      "count": 0
+     }
+    }
+   ]
+  },
+  {
+   "path": "/cart",
+   "aria": "- heading \"Корзина\" [level=1]\n- paragraph:\n  - link \"Дашборд\":\n    - /url: /dashboard\n- button \"Добавить яблоко\"\n- button \"Добавить грушу\"\n- list \"Позиции\"\n- status \"Итог\": \"0\"\n- status \"Позиций\": \"0\"",
+   "net": []
+  },
+  {
+   "path": "/cart",
+   "aria": "- heading \"Корзина\" [level=1]\n- paragraph:\n  - link \"Дашборд\":\n    - /url: /dashboard\n- button \"Добавить яблоко\"\n- button \"Добавить грушу\"\n- list \"Позиции\"\n- status \"Итог\": \"0\"\n- status \"Позиций\": \"0\"",
+   "net": []
+  }
+ ],
+ "executed": 4,
+ "skipped": [
+  {
+   "index": 3,
+   "reason": "locator-not-found"
+  }
+ ],
+ "proxyLog": [
+  {
+   "method": "GET",
+   "host": "127.0.0.1:52467",
+   "hostKey": "127.0.0.1:52467",
+   "path": "/cart",
+   "status": 200,
+   "contentType": "text/html; charset=utf-8"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:52467",
+   "hostKey": "127.0.0.1:52467",
+   "path": "/api/cart",
+   "status": 200,
+   "contentType": "application/json"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:52467",
+   "hostKey": "127.0.0.1:52467",
+   "path": "/cart",
+   "status": 200,
+   "contentType": "text/html; charset=utf-8"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:52467",
+   "hostKey": "127.0.0.1:52467",
+   "path": "/api/cart",
+   "status": 200,
+   "contentType": "application/json"
+  },
+  {
+   "method": "POST",
+   "host": "127.0.0.1:52467",
+   "hostKey": "127.0.0.1:52467",
+   "path": "/api/cart/items",
+   "status": 201,
+   "contentType": "application/json"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:52467",
+   "hostKey": "127.0.0.1:52467",
+   "path": "/api/cart",
+   "status": 200,
+   "contentType": "application/json"
+  },
+  {
+   "method": "DELETE",
+   "host": "127.0.0.1:52467",
+   "hostKey": "127.0.0.1:52467",
+   "path": "/api/cart/items/1",
+   "status": 200,
+   "contentType": "application/json"
+  },
+  {
+   "method": "GET",
+   "host": "127.0.0.1:52467",
+   "hostKey": "127.0.0.1:52467",
+   "path": "/api/cart",
+   "status": 200,
+   "contentType": "application/json"
+  }
+ ]
+}

@@ -9,6 +9,8 @@ import { createHash } from 'node:crypto';
 import { oracleFingerprint } from '../src/explore.js';
 import { checkStories, checkStory, compileOracle, oraclePath, oracleSteps, RUN_BUDGET_MS } from '../src/oracle.js';
 import type { Observation, Step } from '../src/observe.js';
+import type { Law } from '../src/laws.js';
+import { withRelations } from '../src/relation-check.js';
 
 const honest = await readFile(fileURLToPath(new URL('./fixtures/oracles/cart-honest.ts', import.meta.url)), 'utf8');
 
@@ -329,5 +331,47 @@ describe('вид шагов для оракула', () => {
       .digest('hex')
       .slice(0, 16);
     expect(oracleFingerprint(laws, [])).not.toBe(old);
+  });
+});
+
+describe('relation laws checked by code', () => {
+  const loc = { kind: 'label', value: 'Hours' } as const;
+  const rel: Law = {
+    id: 'L5', text: 'Hours shown as h:mm', status: 'draft', kind: 'relation', endpoints: [], observes: [], source: 'relation',
+    input: { page: '/cart', locator: loc }, expect: [{ value: '8.2', shown: '8:12' }],
+  };
+  const run = {
+    steps: [{ kind: 'goto', path: '/cart' }, { kind: 'fill', locator: loc, value: '8.2' }, { kind: 'click', role: 'button', name: 'Save' }] as Step[],
+    observations: [cartObs([], 0), cartObs([], 0), { ...cartObs([], 0), aria: '- cell "8:11"', net: [{ method: 'POST', path: '/api/t', status: 201 }] }],
+  };
+
+  it('adds the code violation and drops a sandbox violation naming the relation; fact violations stay', async () => {
+    const src = `export default { initial() { return {}; }, apply(s: unknown) { return s; }, check() { return [
+      { law: 'L5', expected: 'x', actual: 'y', facts: [], evidence: [] },
+      { law: 'L1', expected: 'a', actual: 'b', facts: [], evidence: [] },
+    ]; } };`;
+    const o = withRelations(await compileOracle(src), [rel]);
+    const [res] = checkStories(o, [run]);
+    expect(res!.error).toBeUndefined();
+    expect([...new Set(res!.violations.map((v) => v.law))].sort()).toEqual(['L1', 'L5']);
+    expect(res!.violations.filter((v) => v.law === 'L5')).toHaveLength(1);
+    expect(res!.violations.find((v) => v.law === 'L5')).toMatchObject({ expected: '8:12', actual: '8:11', step: 2 });
+  });
+
+  it('keeps the code violation when the sandbox run errors', async () => {
+    const o = withRelations(await compileOracle(`export default { initial() { return {}; }, apply(s: unknown) { return s; }, check() { throw new Error('boom'); } };`), [rel]);
+    const [res] = checkStories(o, [run]);
+    expect(res!.error).toBeDefined();
+    expect(res!.violations.map((v) => v.law)).toEqual(['L5']);
+  });
+
+  it('drops sandbox violations of a relation without an expected-output table too', async () => {
+    const old: Law = { ...rel, id: 'L6', expect: undefined };
+    const src = `export default { initial() { return {}; }, apply(s: unknown) { return s; }, check() { return [
+      { law: 'L6', expected: 'x', actual: 'y', facts: [], evidence: [] },
+      { law: 'L1', expected: 'a', actual: 'b', facts: [], evidence: [] },
+    ]; } };`;
+    const [res] = checkStories(withRelations(await compileOracle(src), [old]), [run]);
+    expect([...new Set(res!.violations.map((v) => v.law))]).toEqual(['L1']);
   });
 });

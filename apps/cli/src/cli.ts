@@ -34,6 +34,7 @@ import {
 } from '@greenproof/engine';
 import { runCheck } from './check.js';
 import { runInit } from './init.js';
+import { progressReporter } from './progress.js';
 import { draftsNote, failOnHit, oracleSummary } from './oracle-summary.js';
 import { UserError, changedTestFiles, exploreWalkOptions, confirmEstimate, defaultBaseRef, gitBase, installStopHandlers, localSummaryLines, openReport, probeStand, shouldOpenReport, softStopAllowed, stopExitCode } from './local.js';
 import {
@@ -599,7 +600,7 @@ program
           workDir,
           ...(proxyPort !== undefined ? { proxyPort } : {}),
           ...(egressProxy ? { egressProxy } : {}),
-          onProgress: (line: string) => console.error(line),
+          onProgress: progressReporter(process.env, startedAt.getTime(), (line: string) => console.error(line)),
         };
         let oracleReport: OracleReport | undefined;
         try {

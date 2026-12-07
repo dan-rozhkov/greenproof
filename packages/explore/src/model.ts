@@ -39,7 +39,7 @@ export type Transport = (body: {
 }>;
 
 export interface ModelClient {
-  generate<T>(req: { purpose: string; system: string; payload: unknown; schema: z.ZodType<T>; maxTokens?: number }): Promise<T>;
+  generate<T>(req: { purpose: string; system: string; payload: unknown; schema: z.ZodType<T>; maxTokens?: number; reasoningEffort?: 'low' | 'medium' | 'high'; fast?: true }): Promise<T>;
   /** Списывает чужой вызов (например, агента на AI SDK) с общего бюджета; бросает `ModelBudgetError`, если бюджет превышен. */
   charge(usage: { inputTokens: number; outputTokens: number; costUsd?: number }): void;
   /** Бюджет ($ или токены) исчерпан: следующий вызов модели недопустим. */
@@ -370,7 +370,7 @@ export function createModelClient(opts: {
     get warnings() {
       return warnings;
     },
-    async generate<T>(req: { purpose: string; system: string; payload: unknown; schema: z.ZodType<T>; maxTokens?: number }): Promise<T> {
+    async generate<T>(req: { purpose: string; system: string; payload: unknown; schema: z.ZodType<T>; maxTokens?: number; reasoningEffort?: 'low' | 'medium' | 'high'; fast?: true }): Promise<T> {
       check();
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(req.purpose)) throw new Error(`Недопустимый purpose "${req.purpose}"`);
       const maxTokens = opts.model.max_output_tokens ?? req.maxTokens ?? 16000;
@@ -403,13 +403,16 @@ export function createModelClient(opts: {
           maxTokens,
           schema: req.schema as z.ZodType<unknown>,
           structured: opts.model.structured,
-          reasoningEffort: opts.model.reasoning_effort,
+          reasoningEffort: opts.model.reasoning_effort ?? req.reasoningEffort,
           price,
           headers: opts.model.headers,
           baseUrl,
           apiKeyEnv: opts.model.api_key_env,
           maxTokensParam,
-          extraBody,
+          extraBody:
+            req.fast && isOpenRouter(host) && !(opts.model.extra_body?.provider as { sort?: unknown } | undefined)?.sort
+              ? { ...extraBody, provider: { ...(extraBody.provider as Record<string, unknown> | undefined), sort: 'throughput' } }
+              : extraBody,
         });
         account(r.inputTokens, r.outputTokens, r.costUsd);
         if (opts.budgetUsdExplicit && !costKnown && warnings.length === 0) {
@@ -426,6 +429,9 @@ export function createModelClient(opts: {
           );
         }
         if (r.text !== undefined) {
+          if (r.text.trim() === '') {
+            throw new ModelOutputError('Модель вернула пустой ответ (всё ушло в рассуждения?); попробуйте reasoning_effort: low или другую модель');
+          }
           try {
             value = JSON.parse(r.text);
           } catch {

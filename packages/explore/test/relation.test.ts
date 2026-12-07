@@ -6,7 +6,7 @@ import { loadStories, saveStory } from '../src/explore.js';
 import type { Law } from '../src/laws.js';
 import type { Observation, Step } from '../src/observe.js';
 import type { Story } from '../src/player.js';
-import { MAX_PROBES_PER_LAW, inputCorruptions, inputFills, locatorKey, probeSeqSeed, probeStories, saveIndex } from '../src/relation.js';
+import { MAX_PROBES_PER_LAW, expectedShown, inputCorruptions, inputFills, locatorKey, probeSeqSeed, probeStories, saveIndex } from '../src/relation.js';
 
 const loc = { kind: 'label', value: 'Hours' } as const;
 const obs = (net: Observation['net'] = [], aria = ''): Observation => ({ path: '/hours', aria, net });
@@ -112,6 +112,23 @@ describe('relation helpers', () => {
     expect(a.length).toBeLessThanOrEqual(3);
     const b = inputCorruptions(law([]), r);
     expect((b[0]![1] as { value: string }).value).toBe('4.40');
+  });
+});
+
+describe('expect table', () => {
+  const r = rec();
+  const src = [{ story: story(r), recorded: r }];
+  it('probeStories plays only values with an entry when law.expect is set', () => {
+    const probes = [{ values: ['8.2', '0.1', '5'] }];
+    const withExpect = probeStories(law(probes, { expect: [{ value: '8.2', shown: '8:12' }, { value: ' 5 ', shown: '5:00' }] }), src, opts());
+    expect(withExpect.map((s) => s.probe!.value)).toEqual(['8.2', '5']);
+    expect(probeStories(law(probes), src, opts()).map((s) => s.probe!.value)).toEqual(['8.2', '0.1', '5']);
+  });
+  it('expectedShown matches trimmed values exactly', () => {
+    const l = law(undefined, { expect: [{ value: '8.2', shown: '8:12' }] });
+    expect(expectedShown(l, ' 8.2 ')).toBe('8:12');
+    expect(expectedShown(l, '8.20')).toBeUndefined();
+    expect(expectedShown(law(undefined), '8.2')).toBeUndefined();
   });
 });
 

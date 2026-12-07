@@ -29,18 +29,28 @@ function rec(id: string, value: string, withSave = true, agent?: string, locator
   };
 }
 
-const rel = (o: Record<string, unknown> = {}) => ({
-  text: 'Введённое время показывается как ч:мм',
-  input: { story: 'S1', step: 1 },
-  rule: 'десятичные часы в ч:мм',
-  output: 'столбец времени в списке',
-  probes: [{ same: ['3.40', '3:24'] }, { values: ['0', '0.1'] }],
-  examples: ['2.5 → 2:30'],
-  source: 'docs/hours.md',
-  evidence: 'Hours are entered as decimal hours (2.5) or as h:mm.',
-  conflicts: [],
-  ...o,
-});
+// Fake expected outputs: every probe value (one `shown` per `same` group) plus the story value 3.4.
+const expectFor = (probes: { same?: string[]; values?: string[] }[]) => [
+  { value: '3.4', shown: '3:24' },
+  ...probes.flatMap((p, i) => [...(p.same ?? []).map((v) => ({ value: v, shown: `g${i}` })), ...(p.values ?? []).map((v) => ({ value: v, shown: `v${v}` }))]),
+].filter((e, i, all) => all.findIndex((x) => x.value === e.value) === i);
+
+const rel = (o: Record<string, unknown> = {}) => {
+  const probes = (o.probes as { same?: string[]; values?: string[] }[] | undefined) ?? [{ same: ['3.40', '3:24'] }, { values: ['0', '0.1'] }];
+  return {
+    text: 'Введённое время показывается как ч:мм',
+    input: { story: 'S1', step: 1 },
+    rule: 'десятичные часы в ч:мм',
+    output: 'столбец времени в списке',
+    probes,
+    examples: ['2.5 → 2:30'],
+    expect: expectFor(probes),
+    source: 'docs/hours.md',
+    evidence: 'Hours are entered as decimal hours (2.5) or as h:mm.',
+    conflicts: [],
+    ...o,
+  };
+};
 
 function run(relations: unknown[], played = [rec('S1', '3.4'), rec('S2', '3.4'), rec('S3', 'x', false)], laws: Law[] = [], capture?: { payload?: any; system?: string; purpose?: string; calls?: number }, context: AreaContext = ctx) {
   const model: ModelClient = {
@@ -62,9 +72,36 @@ describe('isZero', () => {
 });
 
 describe('draftRelations', () => {
+  it('expect: keeps probe and story values, drops others; mismatch and empty tables drop the relation', async () => {
+    const expect_ = [
+      { value: '1.5', shown: '1:30' }, { value: '1,5', shown: '1:30' }, { value: '8.2', shown: '8:12' },
+      { value: '8.20', shown: '8:12' }, { value: '99', shown: '99:00' },
+    ];
+    const probes = [{ same: ['1.5', '1,5'] }, { values: ['8.2'] }];
+    const played = [rec('S1', '8.20'), rec('S2', '8.20')];
+    const ok = await run([rel({ probes, expect: expect_ })], played);
+    expect(ok.drafts[0]!.expect).toEqual(expect_.slice(0, 4));
+    const bad = await run([rel({ probes, expect: [{ value: '1.5', shown: '1:30' }, { value: '1,5', shown: '1:50' }] })], played);
+    expect(bad.drafts).toHaveLength(0);
+    expect(bad.dropped[0]!.reason).toBe('expect-mismatch');
+    const none = await run([rel({ probes, expect: [{ value: '99', shown: '99:00' }] })], played);
+    expect(none.dropped[0]!.reason).toBe('no-expect');
+  });
+
+  it('expect: of a story with several fills before the save only the last value is allowed', async () => {
+    const two = rec('S1', '8');
+    two.story.steps.splice(2, 0, { kind: 'fill', locator: hours, value: '8.2' } as Step);
+    two.recorded.steps.splice(2, 0, { kind: 'fill', locator: hours, value: '8.2' } as Step);
+    two.recorded.observations.splice(2, 0, obs('/tasks'));
+    const probes = [{ values: ['1.5'] }];
+    const r = await run([rel({ probes, expect: [{ value: '8', shown: '8:00' }, { value: '8.2', shown: '8:12' }, { value: '1.5', shown: '1:30' }] })], [two, rec('S2', '8.2')]);
+    expect(r.drafts[0]!.expect).toEqual([{ value: '8.2', shown: '8:12' }, { value: '1.5', shown: '1:30' }]);
+  });
+
   it('drops zero probes: zero often means "not set", the rule says nothing about it', async () => {
     const { drafts } = await run([rel({ probes: [{ same: ['0', '0:00'] }, { values: ['0.1', '0,00', '8.2'] }] })]);
     expect(drafts[0]!.probes).toEqual([{ values: ['0.1', '8.2'] }]);
+    expect(drafts[0]!.expect?.some((e) => e.value === '0' || e.value === '0:00')).toBe(false);
   });
   it('вход копируется из шага', async () => {
     const { drafts } = await run([rel()]);

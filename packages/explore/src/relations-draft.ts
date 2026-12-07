@@ -20,6 +20,7 @@ const responseSchema = z.object({
       output: z.string().min(1),
       probes: z.array(z.object({ same: z.array(z.string()).optional(), values: z.array(z.string()).optional() })),
       examples: z.array(z.string()),
+      expect: z.array(z.object({ value: z.string(), shown: z.string() })),
       source: z.string().min(1),
       evidence: z.string().min(1),
       conflicts: z.array(z.string()),
@@ -36,6 +37,7 @@ export const RELATIONS_SYSTEM_PROMPT = `Ты помогаешь описать �
 - source — имя файла источника из sources (или hints). evidence — дословная цитата (одна или несколько строк, без изменений) из этого источника, где сказано правило; цитата проверяется по тексту источника, пересказ отбрасывается.
 - Если наблюдение после сохранения (after, agent.answer) противоречит источнику, это кандидат в баг, а не повод поменять правило: правило не подгоняется под наблюдение. Не записывай наблюдённое значение как норму.
 - probes — значения для проверки ввода: группы same (один смысл в разных форматах, которые перечисляет источник; каждый перечисленный формат хотя бы раз, например запятая и точка у дробей) и values — значения, которых источник не пробовал: дроби, не представимые точно в двоичном виде (0.1, 0.2, 1.15, 8.2, 3.4), границы округления. Ноль и пустое значение не предлагай: у многих полей они значат «не задано» и меняют поведение формы, а не результат правила. Не больше 8 значений на закон.
+- expect — для каждого значения из probes и каждого значения, введённого в это поле в stories (fills), текст, который должен появиться на экране результата после сохранения (output), в том формате, в каком такие значения показаны в after; считай по rule точно, без усечения и ошибок плавающей точки. Значение, которое по источнику недопустимо, не включай.
 - examples — примеры для человека вида "2.5 → 2:30", не ожидания.
 - laws — уже известные законы (с id, видом и статусом): существующие отношения любого статуса (принятые, черновые, отклонённые) не предлагай повторно и не перефразируй; поле, по которому уже есть черновое отношение, пропусти. Законы-факты, которым отношение противоречит, перечисли своими id в conflicts (они не отключаются, а показываются как «под вопросом»).
 - Не обобщай свойства набора данных; без визуала, скорости и безопасности.`;
@@ -180,6 +182,9 @@ function inputFields(played: PlayedRec[]): { key: string; keywords: string[] }[]
   return [...out].map(([key, keywords]) => ({ key, keywords }));
 }
 
+/** Locator keys of the input fields of the played stories (what `draftRelations` would show the model). */
+export const inputKeys = (played: PlayedRec[]): Set<string> => new Set(inputFields(played).map((f) => f.key));
+
 /** Searches the app's repository for the fields and caches the excerpts on the context; searches again only for fields not covered yet. */
 export async function loadSpec(ctx: AreaContext, fields: { key: string; keywords: string[] }[]): Promise<void> {
   if (!ctx.repoRoot) {
@@ -289,6 +294,28 @@ export async function draftRelations(
     }
     const locator = stepLocator(step);
     const tmp: Law = { id: '', text: r.text, status: 'draft', endpoints: [], observes: [], source: r.source, kind: 'relation', input: { page: '', locator } };
+    // expected outputs: only for probe values and for values the stories typed into this field
+    const allowed = new Set<string>();
+    for (const p of r.probes) for (const v of [...(p.same ?? []), ...(p.values ?? [])]) allowed.add(v.trim());
+    for (const p of played) {
+      const f = inputFills(tmp, p.recorded);
+      // the app saves the last fill before the save: earlier fills never reach the screen
+      const last = f?.fills.at(-1);
+      if (last !== undefined) allowed.add((p.recorded.steps[last] as InputStep).value.trim());
+    }
+    const expectTable = r.expect
+      .map((e) => ({ value: e.value.trim(), shown: e.shown.trim() }))
+      .filter((e) => e.value !== '' && e.shown !== '' && !isZero(e.value) && allowed.has(e.value));
+    const shownOf = new Map(expectTable.map((e) => [e.value, e.shown]));
+    const mismatch = r.probes.some((p) => new Set((p.same ?? []).flatMap((v) => shownOf.get(v.trim()) ?? [])).size > 1);
+    if (mismatch) {
+      drop('expect-mismatch');
+      continue;
+    }
+    if (expectTable.length === 0) {
+      drop('no-expect');
+      continue;
+    }
     const own = inputFills(tmp, rec.recorded);
     if (!own) {
       drop('no-save');
@@ -320,6 +347,7 @@ export async function draftRelations(
       output: r.output,
       ...(probes.length ? { probes } : {}),
       ...(r.examples.length ? { examples: r.examples } : {}),
+      expect: expectTable,
       stories: played.filter((p) => inputFills(tmp, p.recorded)).map((p) => p.story.id),
       ...(r.conflicts.some((c) => facts.has(c)) ? { conflicts: r.conflicts.filter((c) => facts.has(c)) } : {}),
     });

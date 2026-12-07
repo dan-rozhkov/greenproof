@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { AREA_NAME_RE } from './config.js';
+import type { Law } from './laws.js';
 import type { Observation, Step } from './observe.js';
+import { relationViolations } from './relation-check.js';
 
 export type Fact =
   | { kind: 'net'; method: string; path: string; json: string; expected: unknown; actual: unknown }
@@ -31,6 +33,10 @@ export interface AreaOracle<S> {
 /** Скомпилированный (стёртые типы) оракул; выполняется только в дочернем процессе, см. `checkStory`. */
 export interface CompiledOracle {
   readonly script: string;
+  /** Relation laws checked by host code (`relationViolations`) instead of the sandboxed script. */
+  readonly relations?: Law[];
+  /** Ids of every relation law (also those without an expected-output table): sandbox violations naming them are dropped. */
+  readonly relationIds?: string[];
 }
 
 /** Wall-clock таймаут vm на один вызов initial/apply/check (разбор аргументов в него не входит). */
@@ -394,8 +400,12 @@ export function checkStories(
     if (opts.deadline !== undefined && Date.now() >= opts.deadline) replies.push(...chunk.map((): RunReply => ({ error: DEADLINE_ERROR })));
     else replies.push(...runChunk(oracle.script, chunk, opts.hardTimeoutMs ?? hardTimeoutMs));
   }
-  return replies.map((r): CheckResult => {
-    if ('error' in r) return { violations: [], error: oneLine(r.error) };
+  const rels = oracle.relations ?? [];
+  const relIds = new Set([...(oracle.relationIds ?? []), ...rels.map((l) => l.id)]);
+  return replies.map((r, i): CheckResult => {
+    // relation laws are checked by code on every run, whether or not the sandbox run succeeded
+    const code = rels.flatMap((l) => relationViolations(l, runs[i]!));
+    if ('error' in r) return { violations: code, error: oneLine(r.error) };
     try {
       const out: (Violation & { step: number })[] = [];
       for (const { v, step } of r.violations) {
@@ -403,11 +413,11 @@ export function checkStories(
         if (!res.success) {
           throw new OracleError(`Оракул: check вернул нарушения неверного вида: ${res.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`);
         }
-        out.push({ ...(res.data as Violation), step });
+        if (!relIds.has(res.data.law)) out.push({ ...(res.data as Violation), step });
       }
-      return { violations: out };
+      return { violations: [...out, ...code] };
     } catch (e) {
-      return { violations: [], error: oneLine(e) };
+      return { violations: code, error: oneLine(e) };
     }
   });
 }

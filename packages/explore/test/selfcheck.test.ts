@@ -5,6 +5,7 @@ import type { Law } from '../src/laws.js';
 import type { Observation, Step } from '../src/observe.js';
 import { checkStories, checkStory, compileOracle, isRetryableFailure } from '../src/oracle.js';
 import * as oracleMod from '../src/oracle.js';
+import { withRelations } from '../src/relation-check.js';
 import { corruptions, localCorruptions, MAX_LOCAL_CORRUPTIONS, selfCheck } from '../src/selfcheck.js';
 
 const src = (n: string) => readFile(fileURLToPath(new URL(`./fixtures/oracles/${n}.ts`, import.meta.url)), 'utf8');
@@ -405,5 +406,17 @@ describe('самопроверка законов-отношений', () => {
     expect(selfCheck(honest, [rel()], buggy)).toEqual([{ lawId: 'L1', sighted: true }]);
     const taut = await compileOracle(await src('hours-ignores-input'));
     expect(selfCheck(taut, [rel()], buggy)).toEqual([{ lawId: 'L1', sighted: false, reason: 'no-consistent-detected' }]);
+  });
+
+  it('relation with an expected-output table: sighted by code through input corruption', async () => {
+    const withTable = rel({ expect: [{ value: '3.4', shown: '3:24' }, { value: '2', shown: '2:00' }] });
+    const o = withRelations(await compileOracle(await src('cart-honest')), [withTable]);
+    expect(selfCheck(o, [withTable], hoursStory)).toEqual([{ lawId: 'L1', sighted: true }]);
+  });
+
+  it('relation stays sighted when the sandbox run throws: its violations come from code', async () => {
+    const withTable = rel({ expect: [{ value: '3.4', shown: '3:24' }, { value: '2', shown: '2:00' }] });
+    const o = withRelations(await compileOracle(`export default { initial() { return {}; }, apply(s: unknown) { return s; }, check() { throw new Error('boom'); } };`), [withTable]);
+    expect(selfCheck(o, [withTable], hoursStory)).toEqual([{ lawId: 'L1', sighted: true }]);
   });
 });
