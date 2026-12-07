@@ -28,6 +28,9 @@ import { playStory, type PlayOptions, type PlayResult, type Story } from './play
 import type { recordGoal } from './recorder.js';
 import { relationViolations, withRelations } from './relation-check.js';
 import { MAX_PROBES_PER_RUN, MAX_RELATIONS, probeSeqSeed, probeStories, saveIndex } from './relation.js';
+import { awaitWithin, codeExcludes, type CodeReading } from './code-run.js';
+import type { CodeOutcome } from './code-reader.js';
+import { CODE_DEFAULTS } from './config.js';
 import { draftRelations, inputKeys, type PlayedRec } from './relations-draft.js';
 import { FINAL_SELF_CHECK_BUDGET_MS, selfCheck, type BlindReason, type SelfCheckRow } from './selfcheck.js';
 import { checkSuite, type CheckSuiteOptions, type SuiteVerdict } from './suitecheck.js';
@@ -62,6 +65,8 @@ export interface ExploreRunOptions {
   play?: (o: PlayOptions) => Promise<PlayResult>;
   /** Проверка набора по находке; по умолчанию `checkSuite` (запускает набор клиента). Подменяется в тестах. */
   suite?: (o: CheckSuiteOptions) => Promise<SuiteVerdict>;
+  /** The code reader, started by the CLI before the walk (`startCodeReading`). `runExplore` never starts one itself. */
+  code?: CodeReading;
 }
 
 /** Целей в одном раунде не больше этого (и не больше остатка budget.stories). */
@@ -471,6 +476,18 @@ function clearAccepted(findings: Finding[], laws: Law[]): Finding[] {
 // ---- runExplore ------------------------------------------------------------
 
 export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport> {
+  // the reader is background work of this run: it never outlives it
+  const stop = (): void => opts.code?.abort();
+  opts.signal?.addEventListener('abort', stop, { once: true });
+  try {
+    return await runExploreInner(opts);
+  } finally {
+    opts.signal?.removeEventListener('abort', stop);
+    stop();
+  }
+}
+
+async function runExploreInner(opts: ExploreRunOptions): Promise<OracleReport> {
   const model = opts.model;
   if (!model) throw new Error('runExplore требует модель: она пишет оракул и истории');
   const started = new Date();
@@ -489,8 +506,9 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     const context = o.context ?? (await collectContext({ dir: o.dir, area: o.area, areaCfg: o.areaCfg, walk, ...(o.cfg.login ? { login: o.cfg.login } : {}) }));
     context.repoRoot ??= resolve(o.dir, o.cfg.repo ?? '.');
     // greenproof's own output (laws, oracles, stories, findings, reports) is not the app's specification
-    context.specExclude ??= [join(o.dir, 'greenproof'), join(o.dir, '.greenproof'), ...(o.outDir ? [resolve(o.outDir)] : [])];
-    if (o.cfg.login && !('form' in o.cfg.login)) context.specStateFile ??= resolve(o.dir, o.cfg.login.storage_state);
+    const excludes = codeExcludes({ dir: o.dir, ...(o.outDir ? { outDir: o.outDir } : {}), cfg: o.cfg });
+    context.specExclude ??= excludes.exclude;
+    if (excludes.stateFile) context.specStateFile ??= excludes.stateFile;
     if (context.truncated.length > 0) degraded.add('context-truncated');
     const recorded = walkObservations(walk);
 
@@ -526,18 +544,62 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       };
     };
     const emptyStories = { total: 0, played: 0, notExecuted: [], oracleErrors: [] };
-    const finish = (extra: Partial<OracleReport> & Pick<OracleReport, 'oracle' | 'blindLaws'>): OracleReport =>
-      OracleReportSchema.parse({
+
+    // ---- code reader (background, started by the CLI): consulted by the relations call and by round 2
+    const codeWaitMs = (o.cfg.code?.wait_seconds ?? CODE_DEFAULTS.wait_seconds) * 1000;
+    let codeDeadline: number | undefined;
+    let codeOutcome: CodeOutcome | undefined;
+    let codeSeen = false;
+    void o.code?.result.then((r) => {
+      codeOutcome = r;
+    });
+    /** Reports the reader's outcome once: progress line and degraded flag. */
+    const observeCode = (r: CodeOutcome): void => {
+      if (codeSeen) return;
+      codeSeen = true;
+      codeOutcome = r;
+      if (r.outcome === 'done' || r.outcome === 'cached') {
+        const ev = r.evidence;
+        progress(`Код: фактов ${ev?.facts.length ?? 0}, подозрений ${ev?.suspicions.length ?? 0} (${Math.round(r.seconds)} с, $${r.costUsd.toFixed(2)})${r.outcome === 'cached' ? ' из кэша' : ''}`);
+      } else if (r.outcome === 'off' && r.error) {
+        degraded.add('code-reading');
+        progress(`Предупреждение: чтение исходников недоступно (${r.error})`);
+      } else if (r.outcome === 'failed' || r.outcome === 'timeout' || r.outcome === 'budget' || r.outcome === 'no-answer') {
+        degraded.add('code-reading');
+        progress(`Предупреждение: чтение исходников не удалось (${r.outcome}${r.error ? `: ${r.error}` : ''})`);
+      }
+    };
+    /** The reader's result, waiting at most until the common deadline (counted from the first call); undefined when it is not ready. */
+    const awaitCode = async (): Promise<CodeOutcome | undefined> => {
+      if (!o.code) return undefined;
+      codeDeadline ??= Date.now() + codeWaitMs;
+      const r = await awaitWithin(o.code.result, codeDeadline - Date.now(), o.signal);
+      if (r === 'late') return undefined;
+      observeCode(r);
+      return r;
+    };
+    const codeSection = (): OracleReport['code'] => {
+      if (!o.code) return undefined;
+      const r = codeOutcome;
+      if (r) observeCode(r);
+      if (!r) return { outcome: 'late', seconds: 0, toolCalls: 0, blocked: 0, costUsd: 0, facts: 0, suspicions: 0, dropped: 0 };
+      return { outcome: r.outcome, seconds: r.seconds, toolCalls: r.toolCalls, blocked: r.blocked, costUsd: r.costUsd, facts: r.evidence?.facts.length ?? 0, suspicions: r.evidence?.suspicions.length ?? 0, dropped: r.dropped.length };
+    };
+    const finish = (extra: Partial<OracleReport> & Pick<OracleReport, 'oracle' | 'blindLaws'>): OracleReport => {
+      const code = codeSection();
+      return OracleReportSchema.parse({
         ...base(),
         model: modelSection(o),
         partial,
-        degraded: [...degraded],
         stories: emptyStories,
         findings: [],
         fixedFindings: [],
         counts: { known: 0, fixed: 0, regressed: 0 },
         ...extra,
+        degraded: [...degraded],
+        ...(code ? { code } : {}),
       });
+    };
 
     // 3. оракул
     progress('Оракул: модель области');
@@ -782,7 +844,12 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
       progress('Отношения: модель предлагает');
       const recs = playedRecs();
       const truncatedBefore = context.truncated.length;
-      const promise = draftRelations(context, allLaws, recs, model, o.area, o.secrets).then(
+      const promise = (async () => {
+        const r = await awaitCode();
+        if (o.code && !r) progress('Код: не дождались, отношения по поиску спецификаций');
+        const index = r?.evidence ? await o.code!.index : undefined;
+        return draftRelations(context, allLaws, recs, model, o.area, o.secrets, r?.evidence && index ? { evidence: r.evidence, index } : undefined);
+      })().then(
         (result): RelOutcome => ({ ok: true, result, truncated: context.truncated.length > truncatedBefore }),
         (error: unknown): RelOutcome => ({ ok: false, error }),
       );
@@ -1054,8 +1121,9 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
           if (agentModel) {
             let goals2: { goal: string; laws: string[] }[] = [];
             try {
+              const suspicions = (await awaitCode())?.evidence?.suspicions;
               progress(`Цели, раунд 2: модель предлагает (новых экранов ${screens.length})`);
-              goals2 = await proposeGoals(sightedLaws.filter((l) => !(isRelation(l) && played.some((p) => p.story.probe?.law === l.id))), context, walk, model, o.area, Math.min(MAX_GOALS_PER_ROUND, remaining2), { screens, round: 2, ...(noProbes.length ? { probes: noProbes } : {}) });
+              goals2 = await proposeGoals(sightedLaws.filter((l) => !(isRelation(l) && played.some((p) => p.story.probe?.law === l.id))), context, walk, model, o.area, Math.min(MAX_GOALS_PER_ROUND, remaining2), { screens, round: 2, ...(noProbes.length ? { probes: noProbes } : {}), ...(suspicions?.length ? { suspicions } : {}) });
             } catch (e) {
               round2Failed(e);
             }

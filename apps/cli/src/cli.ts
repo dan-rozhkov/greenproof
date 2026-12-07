@@ -43,6 +43,7 @@ import {
   ModelBudgetError,
   ModelOutputError,
   ModelRefusalError,
+  codeExcludes,
   collectContext,
   createModelClient,
   draftLaws,
@@ -56,10 +57,12 @@ import {
   runLawMap,
   runReplay,
   saveLaws,
+  startCodeReading,
   walkArea,
   writeExploreReport,
   writeOracleReport,
   suiteText,
+  type CodeReading,
   type DroppedObserve,
   type ExploreReport,
   type LawMapRow,
@@ -521,7 +524,18 @@ program
     // один клиент модели на весь прогон: бюджет общий для законов, оракула и историй
     let sharedModel: ReturnType<typeof createModelClient> | undefined;
     const modelClient = () => (sharedModel ??= createModelClient({ model: cfg.model, budgetUsd: cfg.budget.model_usd, budgetTokens: cfg.budget.model_tokens, budgetUsdExplicit: cfg.model_usd_explicit, secrets }));
+    const progress = progressReporter(process.env, startedAt.getTime(), (line: string) => console.error(line));
+    // the code reader works in the background from here on (overlaps the walk, law drafting, the gate and round 1);
+    // `--replay` and `--laws-only` never run it
+    let code: CodeReading | undefined;
     try {
+      if (!o.replay && !o.lawsOnly && (cfg.code?.reader ?? 'agent') === 'agent') {
+        try {
+          code = startCodeReading({ dir, area, areaCfg, cfg, client: modelClient(), secrets, ...codeExcludes({ dir, outDir: resolve(o.out), cfg }), signal: ac.signal, onProgress: progress });
+        } catch {
+          // a model configuration error is reported by the first real model call below
+        }
+      }
       const walk: WalkResult | undefined = o.replay ? undefined : await walkArea(exploreWalkOptions(config, { dir, baseUrl: url, entry: areaCfg.entry, ...(cfg.login ? { login: cfg.login } : {}), forbid: cfg.forbid, secrets, ...(egressProxy ? { egressProxy } : {}) })).catch((e: unknown) => {
         if (e instanceof LoginError) throw e;
         throw new UserError(`Не удалось обойти область ${area}: ${String((e as Error)?.message ?? e).split('\n')[0]!.slice(0, 300)}. Если не установлен браузер: npx playwright install chromium`);
@@ -600,7 +614,7 @@ program
           workDir,
           ...(proxyPort !== undefined ? { proxyPort } : {}),
           ...(egressProxy ? { egressProxy } : {}),
-          onProgress: progressReporter(process.env, startedAt.getTime(), (line: string) => console.error(line)),
+          onProgress: progress,
         };
         let oracleReport: OracleReport | undefined;
         try {
@@ -616,7 +630,7 @@ program
             if (mode && !process.env.GREENPROOF_MODEL_CASSETTE) throw new UserError('GREENPROOF_MODEL_CASSETTE не задан для режима кассеты');
             const model = modelClient();
             const ctx = await collectContext({ dir, area, areaCfg, walk: walk!, ...(cfg.login ? { login: cfg.login } : {}) });
-            oracleReport = await runExplore({ ...common, model, walk: walk!, context: ctx, outDir: resolve(o.out) });
+            oracleReport = await runExplore({ ...common, model, walk: walk!, context: ctx, outDir: resolve(o.out), ...(code ? { code } : {}) });
           }
         } catch (e) {
           if (killedBy) {
@@ -706,6 +720,8 @@ program
       }
       throw e;
     } finally {
+      // every path that did not reach `runExplore` (laws only, exit code 4, errors) must not hang on the reader
+      code?.abort();
       process.off('SIGINT', onInt);
       process.off('SIGTERM', onTerm);
       if (workDir) await rm(workDir, { recursive: true, force: true });
