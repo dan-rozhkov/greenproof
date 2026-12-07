@@ -35,6 +35,26 @@ describe('createModelClient', () => {
     expect(await run({ reasoning_effort: 'high' }, 'low')).toBe('high');
     expect(await run({})).toBeUndefined();
   });
+  it('fast asks OpenRouter for the throughput-sorted provider unless the config sets a sort', async () => {
+    const run = async (cfg: Record<string, unknown>, fast?: true) => {
+      const spy = vi.fn<Transport>(() => ok({ answer: 'a' }));
+      const c = createModelClient({ model: { ...model, ...cfg }, budgetUsd: 5, secrets: [], transport: spy });
+      await c.generate({ purpose: 'p', system: 's', payload: {}, schema, ...(fast ? { fast } : {}) });
+      return spy.mock.calls[0]![0].extraBody;
+    };
+    const or = { base_url: 'https://openrouter.ai/api/v1' };
+    expect((await run(or, true))?.provider).toEqual({ require_parameters: true, sort: 'throughput' });
+    expect((await run({ ...or, extra_body: { provider: { sort: 'price' } } }, true))?.provider).toMatchObject({ sort: 'price' });
+    expect((await run({}, true))).not.toHaveProperty('provider');
+    expect((await run(or))?.provider).toEqual({ require_parameters: true });
+  });
+  it('an empty answer text is reported as an empty answer', async () => {
+    const t: Transport = () => Promise.resolve({ text: '', inputTokens: 1, outputTokens: 1, stop: 'end_turn' });
+    const c = createModelClient({ model, budgetUsd: 5, secrets: [], transport: t });
+    const p = c.generate({ purpose: 'p', system: 's', payload: {}, schema });
+    await expect(p).rejects.toBeInstanceOf(ModelOutputError);
+    await expect(p).rejects.toThrow(/пустой ответ/);
+  });
   it('маскирует payload перед транспортом и сериализует с отступом 2', async () => {
     const spy = vi.fn<Transport>(() => ok({ answer: 'a' }));
     const c = createModelClient({ model, budgetUsd: 5, secrets: ['hunter2'], transport: spy });

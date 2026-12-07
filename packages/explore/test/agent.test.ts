@@ -42,6 +42,13 @@ describe('writeOracle', () => {
     expect(calls.some(([p]) => /^oracle2-/.test(p as string))).toBe(true);
     for (const [, r] of calls) expect(r).toBe('low');
   });
+  it('writeOracle asks for the fastest provider', async () => {
+    const { model: m } = client([{ source: honest }]);
+    const gen = vi.spyOn(m, 'generate');
+    await writeOracle(ctx, laws, [obs(0)], m, 'cart');
+    expect(gen.mock.calls.length).toBeGreaterThan(0);
+    for (const c of gen.mock.calls) expect(c[0].fast).toBe(true);
+  });
   it('оракул с исключением переписывается: 2 вызова, attempts 2, ошибка идёт в следующий запрос', async () => {
     const { spy, model: m } = client([{ source: throwing }, { source: honest }]);
     const r = await writeOracle(ctx, laws, [obs(0)], m, 'cart');
