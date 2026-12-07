@@ -33,9 +33,14 @@ export interface ExploreConfig {
     /** Максимум токенов ответа для всех вызовов модели; перекрывает и умолчание 16000, и 48000 оракула/историй. По умолчанию GREENPROOF_LLM_MAX_OUTPUT_TOKENS. */
     max_output_tokens?: number;
   };
+  /** Code reader settings. Optional in the type; the loader always fills the defaults (`CODE_DEFAULTS`). */
+  code?: { reader: 'agent' | 'off'; max_minutes: number; max_tool_calls: number; wait_seconds: number };
   /** `budget.model_usd` явно задан в конфиге (иначе действует умолчание). */
   model_usd_explicit: boolean;
 }
+
+/** Defaults of `explore.code`; consumers use them when `ExploreConfig.code` is absent (hand-built configs). */
+export const CODE_DEFAULTS = { reader: 'agent', max_minutes: 8, max_tool_calls: 250, wait_seconds: 240 } as const;
 
 export const AREA_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
@@ -90,6 +95,15 @@ const schema = z
       })
       .strict()
       .default({ model_usd: 5, model_tokens: 300000, browser_minutes: 30, stories: 120 }),
+    code: z
+      .object({
+        reader: z.enum(['agent', 'off']).default(CODE_DEFAULTS.reader),
+        max_minutes: z.number().positive().default(CODE_DEFAULTS.max_minutes),
+        max_tool_calls: z.number().int().positive().default(CODE_DEFAULTS.max_tool_calls),
+        wait_seconds: z.number().nonnegative().default(CODE_DEFAULTS.wait_seconds),
+      })
+      .strict()
+      .prefault({}),
     model: z
       .object({
         base_url: z.string().url().optional(),

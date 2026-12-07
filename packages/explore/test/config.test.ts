@@ -20,6 +20,14 @@ describe('loadExploreConfig', () => {
     expect(() => loadExploreConfig({ ...raw, repo: '' })).toThrow();
   });
 
+  it('code: defaults, partial override, strict', () => {
+    const raw = { areas: { a: { entry: '/a' } } };
+    expect(loadExploreConfig(raw).code).toEqual({ reader: 'agent', max_minutes: 8, max_tool_calls: 250, wait_seconds: 240 });
+    expect(loadExploreConfig({ ...raw, code: { reader: 'off' } }).code).toEqual({ reader: 'off', max_minutes: 8, max_tool_calls: 250, wait_seconds: 240 });
+    expect(() => loadExploreConfig({ ...raw, code: { reader: 'x' } })).toThrow(/code\.reader/);
+    expect(() => loadExploreConfig({ ...raw, code: { nope: 1 } })).toThrow(/code/);
+  });
+
   it('defaults', () => {
     const c = loadExploreConfig({ areas: { billing: { entry: '/billing' } } });
     expect(c.forbid).toEqual([]);
