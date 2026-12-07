@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { CodeEvidence } from './code-evidence.js';
 import type { AreaContext } from './context.js';
 import { activeLaws, isRelation, type Law, type RelationInput } from './laws.js';
 import { ModelAuthError, ModelConfigError, ModelOutputError, type ModelClient } from './model.js';
@@ -278,6 +279,7 @@ export const GOALS_SYSTEM_PROMPT = `Ты предлагаешь цели для 
 - Бери предельные значения: дробные числа, ноль, очень длинный текст, одно и то же действие дважды подряд. Ошибки обычно прячутся там.
 - Если в payload есть hints, первая цель повторяет его по смыслу.
 - Если цель вводит значение в поле, у которого есть закон-отношение (kind 'relation'), назови в цели ожидаемый результат, выведенный из закона, hints или смысла поля (например, «в списке должно быть время 3:24»). Если передан probes, можно взять значения оттуда: это форматы ввода, которые стоит проверить.
+- Если передан suspicions (подозрения из чтения исходников): каждое подозрение со steps — отдельная цель, воспроизводящая его; цель заканчивается на экране, где был бы виден expected; такие цели идут первыми.
 - Не предлагай выход из аккаунта, удаление аккаунта, оплату и другие необратимые действия вне области.
 - Цели короткие: до 300 символов каждая, на языке интерфейса приложения (по тексту aria страниц и тестов).
 - Опирайся на законы, tests, source и страницы обхода (пути и aria); не выдумывай кнопки и страницы, которых там нет. Если есть screens, цели могут начинаться с этих экранов.
@@ -295,7 +297,7 @@ export async function proposeGoals(
   model: ModelClient,
   area: string,
   limit: number,
-  opts: { screens?: Screen[]; round?: 1 | 2; probes?: { law: string; input: RelationInput; values: string[] }[] } = {},
+  opts: { screens?: Screen[]; round?: 1 | 2; probes?: { law: string; input: RelationInput; values: string[] }[]; suspicions?: CodeEvidence['suspicions'] } = {},
 ): Promise<{ goal: string; laws: string[] }[]> {
   const accepted = activeLaws(laws);
   const known = new Set(accepted.map((l) => l.id));
@@ -309,6 +311,18 @@ export async function proposeGoals(
     pages: walk.pages.map((p) => ({ path: p.path, aria: p.aria })),
     ...(opts.screens ? { screens: opts.screens } : {}),
     ...(opts.probes?.length ? { probes: opts.probes } : {}),
+    ...(opts.suspicions?.length
+      ? {
+          suspicions: opts.suspicions.map((x) => ({
+            id: x.id,
+            title: x.title,
+            ...(x.field !== undefined ? { field: x.field } : {}),
+            ...(x.input !== undefined ? { input: x.input } : {}),
+            ...(x.expected !== undefined ? { expected: x.expected } : {}),
+            steps: x.steps,
+          })),
+        }
+      : {}),
     limit,
   };
   const res = await model.generate({ purpose: `goals-${area}-${round}`, system: GOALS_SYSTEM_PROMPT, payload, schema: goalsSchema, maxTokens: AGENT_MAX_TOKENS });
