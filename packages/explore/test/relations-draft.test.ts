@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildFileIndex } from '../src/code-tools.js';
+import type { CodeEvidence } from '../src/code-evidence.js';
 import type { z } from 'zod';
 import type { AreaContext } from '../src/context.js';
 import type { Law } from '../src/laws.js';
@@ -52,7 +57,7 @@ const rel = (o: Record<string, unknown> = {}) => {
   };
 };
 
-function run(relations: unknown[], played = [rec('S1', '3.4'), rec('S2', '3.4'), rec('S3', 'x', false)], laws: Law[] = [], capture?: { payload?: any; system?: string; purpose?: string; calls?: number }, context: AreaContext = ctx) {
+function run(relations: unknown[], played = [rec('S1', '3.4'), rec('S2', '3.4'), rec('S3', 'x', false)], laws: Law[] = [], capture?: { payload?: any; system?: string; purpose?: string; calls?: number }, context: AreaContext = ctx, code?: Parameters<typeof draftRelations>[6]) {
   const model: ModelClient = {
     spentUsd: 0, charge() {}, exhausted: () => false,
     async generate<T>(req: { schema: z.ZodType<T>; payload: unknown; system: string; purpose: string }) {
@@ -61,7 +66,7 @@ function run(relations: unknown[], played = [rec('S1', '3.4'), rec('S2', '3.4'),
       return req.schema.parse({ relations });
     },
   };
-  return draftRelations(context, laws, played, model, 'tasks', ['sekret']);
+  return draftRelations(context, laws, played, model, 'tasks', ['sekret'], code);
 }
 
 describe('isZero', () => {
@@ -293,7 +298,55 @@ describe('draftRelations', () => {
     await run([], [r], [], cap);
     expect(JSON.stringify(cap.payload.stories)).not.toContain('sekret');
   });
+  describe('with the code reader\'s evidence', () => {
+    const lines = Array.from({ length: 60 }, (_, i) => `line number ${i + 1} of the hours doc`);
+    async function setup() {
+      const root = await mkdtemp(join(tmpdir(), 'gp-code-'));
+      await writeFile(join(root, 'hours.md'), lines.join('\n'));
+      const index = await buildFileIndex({ root });
+      const evidence: CodeEvidence = {
+        facts: [{ id: 'F1', about: 'hours', says: 'decimal', file: 'hours.md', line: 30, quote: lines[29]!, kind: 'doc' }],
+        suspicions: [
+          { id: 'S1', title: 'proven', where: 'x', field: 'Hours', input: '8.2', expected: '8:12', truth: ['F1'], steps: 's', confidence: 0.9 },
+          { id: 'S2', title: 'unproven', where: 'x', truth: [], steps: 's', confidence: 0.1, unproven: true },
+        ],
+      };
+      return { index, evidence };
+    }
+    const spec = [{ file: 'docs/other.md', kind: 'doc' as const, fields: ['hours'], text: DOC }];
+
+    it('sends code facts and proven suspicions, takes no spec, and cites the fact file', async () => {
+      const code = await setup();
+      const root = fileURLToPath(new URL('./fixtures/spec-repo', import.meta.url));
+      const c: AreaContext = { ...ctx, spec: undefined, repoRoot: root };
+      const cap: { payload?: any } = {};
+      const played = [rec('S1', '1.5', true, undefined, { kind: 'role', role: 'textbox', name: 'Duration' })];
+      await run([], played, [], cap, c, code);
+      expect(c.spec).toBeUndefined();
+      expect(cap.payload.code.facts).toEqual(code.evidence.facts);
+      expect(cap.payload.code.suspicions.map((s: { id: string }) => s.id)).toEqual(['S1']);
+      expect(cap.payload.sources).toContain('hours.md');
+      expect(cap.payload.sources).not.toContain('tests/Utils/DurationTest.php');
+    });
+
+    it('evidence within 6 lines of a fact quote is kept, one 20 lines away is dropped', async () => {
+      const code = await setup();
+      const c: AreaContext = { ...ctx, spec };
+      const near = rel({ source: 'hours.md', evidence: lines[33]! });
+      const far = rel({ source: 'hours.md', evidence: lines[49]!, text: 'Другое утверждение', rule: 'другое правило' });
+      const r1 = await run([near], undefined, [], undefined, c, code);
+      expect(r1.drafts.map((d) => d.source)).toEqual(['hours.md']);
+      const r2 = await run([far], undefined, [], undefined, c, code);
+      expect(r2.dropped).toEqual([{ text: 'Другое утверждение', reason: 'evidence-not-in-source' }]);
+    });
+
+    it('without code there is no code key in the payload', async () => {
+      const cap: { payload?: any } = {};
+      await run([], undefined, [], cap);
+      expect('code' in cap.payload).toBe(false);
+    });
+  });
   it('промпт', () => {
-    for (const s of ['функция ввода', 'evidence', 'дословная цитата', 'не подгоняется', '8.2', 'которых источник не пробовал', 'любого статуса (принятые, черновые, отклонённые) не предлагай повторно и не перефразируй']) expect(RELATIONS_SYSTEM_PROMPT).toContain(s);
+    for (const s of ['функция ввода', 'code.facts — выдержки', 'input — в probes.values', 'evidence', 'дословная цитата', 'не подгоняется', '8.2', 'которых источник не пробовал', 'любого статуса (принятые, черновые, отклонённые) не предлагай повторно и не перефразируй']) expect(RELATIONS_SYSTEM_PROMPT).toContain(s);
   });
 });
