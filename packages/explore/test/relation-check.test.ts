@@ -87,4 +87,15 @@ describe('withRelations', () => {
     expect(o.relations?.map((l) => l.id)).toEqual(['L7']);
     expect(withRelations(o, []).relations).toBeUndefined();
   });
+
+  it('checks the value of the last fill before the save, not the first', () => {
+    const r = rec('8', '- row "x"', '- gridcell "8:12"');
+    r.steps.splice(2, 0, { kind: 'fill', locator: loc, value: '8.2' } as Step);
+    r.observations.splice(2, 0, obs('- row "x"'));
+    const l = law({ expect: [{ value: '8', shown: '8:00' }, { value: '8.2', shown: '8:12' }] });
+    expect(relationViolations(l, r)).toEqual([]);
+    // the first fill's text on screen is not enough: the saved value is the last one
+    r.observations[3] = obs('- gridcell "8:00"', POST);
+    expect(relationViolations(l, r)).toHaveLength(1);
+  });
 });

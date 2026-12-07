@@ -35,6 +35,8 @@ export interface CompiledOracle {
   readonly script: string;
   /** Relation laws checked by host code (`relationViolations`) instead of the sandboxed script. */
   readonly relations?: Law[];
+  /** Ids of every relation law (also those without an expected-output table): sandbox violations naming them are dropped. */
+  readonly relationIds?: string[];
 }
 
 /** Wall-clock таймаут vm на один вызов initial/apply/check (разбор аргументов в него не входит). */
@@ -399,7 +401,7 @@ export function checkStories(
     else replies.push(...runChunk(oracle.script, chunk, opts.hardTimeoutMs ?? hardTimeoutMs));
   }
   const rels = oracle.relations ?? [];
-  const relIds = new Set(rels.map((l) => l.id));
+  const relIds = new Set([...(oracle.relationIds ?? []), ...rels.map((l) => l.id)]);
   return replies.map((r, i): CheckResult => {
     // relation laws are checked by code on every run, whether or not the sandbox run succeeded
     const code = rels.flatMap((l) => relationViolations(l, runs[i]!));

@@ -26,7 +26,7 @@ import { ORACLE_STEP_FORMAT, OracleError, checkStory, compileOracle, oraclePath,
 import { OracleReportSchema, stepSchema, type OracleReport, type ReportFinding } from './oracle-report.js';
 import { playStory, type PlayOptions, type PlayResult, type Story } from './player.js';
 import type { recordGoal } from './recorder.js';
-import { withRelations } from './relation-check.js';
+import { relationViolations, withRelations } from './relation-check.js';
 import { MAX_PROBES_PER_RUN, MAX_RELATIONS, probeSeqSeed, probeStories, saveIndex } from './relation.js';
 import { draftRelations, inputKeys, type PlayedRec } from './relations-draft.js';
 import { FINAL_SELF_CHECK_BUDGET_MS, selfCheck, type BlindReason, type SelfCheckRow } from './selfcheck.js';
@@ -880,6 +880,8 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
           // the code check sees them from now on: probes and self-check use the re-wrapped oracle
           c.oracle = withRelations(c.oracle, laws);
           rows.push(...selfCheck(c.oracle, freshActive, recorded));
+          // stories played in round 1 were checked before these relations existed: check them now (blind relations are filtered by the final self-check)
+          for (const l of freshActive) for (const { story, res } of played) for (const v of relationViolations(l, res.recorded)) addCandidate(story, v);
         }
         if (!skipped) progress(`Отношения: ${kept} (отброшено ${dropped.length + drafts.length - kept})`);
       };

@@ -88,6 +88,16 @@ describe('draftRelations', () => {
     expect(none.dropped[0]!.reason).toBe('no-expect');
   });
 
+  it('expect: of a story with several fills before the save only the last value is allowed', async () => {
+    const two = rec('S1', '8');
+    two.story.steps.splice(2, 0, { kind: 'fill', locator: hours, value: '8.2' } as Step);
+    two.recorded.steps.splice(2, 0, { kind: 'fill', locator: hours, value: '8.2' } as Step);
+    two.recorded.observations.splice(2, 0, obs('/tasks'));
+    const probes = [{ values: ['1.5'] }];
+    const r = await run([rel({ probes, expect: [{ value: '8', shown: '8:00' }, { value: '8.2', shown: '8:12' }, { value: '1.5', shown: '1:30' }] })], [two, rec('S2', '8.2')]);
+    expect(r.drafts[0]!.expect).toEqual([{ value: '8.2', shown: '8:12' }, { value: '1.5', shown: '1:30' }]);
+  });
+
   it('drops zero probes: zero often means "not set", the rule says nothing about it', async () => {
     const { drafts } = await run([rel({ probes: [{ same: ['0', '0:00'] }, { values: ['0.1', '0,00', '8.2'] }] })]);
     expect(drafts[0]!.probes).toEqual([{ values: ['0.1', '8.2'] }]);

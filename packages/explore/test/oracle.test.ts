@@ -364,4 +364,14 @@ describe('relation laws checked by code', () => {
     expect(res!.error).toBeDefined();
     expect(res!.violations.map((v) => v.law)).toEqual(['L5']);
   });
+
+  it('drops sandbox violations of a relation without an expected-output table too', async () => {
+    const old: Law = { ...rel, id: 'L6', expect: undefined };
+    const src = `export default { initial() { return {}; }, apply(s: unknown) { return s; }, check() { return [
+      { law: 'L6', expected: 'x', actual: 'y', facts: [], evidence: [] },
+      { law: 'L1', expected: 'a', actual: 'b', facts: [], evidence: [] },
+    ]; } };`;
+    const [res] = checkStories(withRelations(await compileOracle(src), [old]), [run]);
+    expect([...new Set(res!.violations.map((v) => v.law))]).toEqual(['L1']);
+  });
 });

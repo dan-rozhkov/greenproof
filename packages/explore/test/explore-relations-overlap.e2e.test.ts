@@ -169,4 +169,45 @@ describe('explore: relations are drafted while the agent records the rest', () =
     expect(s.relCalls, s.lines.join('\n')).toHaveLength(1);
     expect(settledAtExit).toBe(true);
   });
+
+  it('round-1 story that breaks a fresh relation yields a finding without probes or an adopted refresh', { timeout: 900_000 }, async () => {
+    const s: Setup = { lines: [], relCalls: [] };
+    const base = fakeModel(s, Promise.resolve(), 0, {
+      stories: { stories: ['1.15', '3:24', '5:00'].map((t) => ({ laws: ['L1'], steps: [{ kind: 'goto', path: '/hours' }, { kind: 'fill', role: 'textbox', name: 'Hours', value: t }, { kind: 'click', role: 'button', name: 'Save' }] })) },
+    });
+    // the relation is drafted over the 1.15 story (the demo app shows it wrong); its only probe value is the story's own: no probe runs.
+    // The round-2 oracle never builds, so no adopted refresh re-checks the played stories.
+    const model: ModelClient = {
+      ...base,
+      generate: async (req) => {
+        if (req.purpose.startsWith('oracle2')) throw new ModelOutputError('bad json');
+        if (!req.purpose.startsWith('relations')) return base.generate(req);
+        const story = (req.payload as any).stories.find((x: any) => x.fills.some((f: any) => f.value === '1.15'));
+        const fill = story.fills.find((f: any) => f.value === '1.15');
+        return req.schema.parse({
+          relations: [{
+            text: 'Введённые часы показываются в таблице как ч:мм того же значения',
+            input: { story: story.id, step: fill.step },
+            rule: 'десятичные часы d → ч:мм от round(d·60) минут; ч:мм → то же; целое n → n:00',
+            output: 'последняя строка таблицы Entries, столбец Time',
+            probes: [{ values: ['1.15'] }],
+            expect: [{ value: '1.15', shown: '1:09' }, { value: '3:24', shown: '3:24' }, { value: '5:00', shown: '5:00' }],
+            examples: ['2.5 → 2:30'],
+            source: 'docs/hours.md',
+            evidence: 'The saved entry is shown in the Entries table as h:mm, rounded to the nearest minute.',
+            conflicts: [],
+          }],
+        });
+      },
+    };
+    const e = await hoursEnv(await suiteCopy(), await start([1, 2, 3]), 'model');
+    const report = await runExplore(opts(e, { area: 'hours', areaCfg: e.cfg.areas.hours!, laws: [FACT], model, onProgress: (l) => s.lines.push(l) }));
+    const msg = JSON.stringify({ findings: report.findings, blind: report.blindLaws, degraded: report.degraded, lines: s.lines });
+    expect(s.lines, msg).toContain('Отношения: 1 (отброшено 0)');
+    expect(s.lines, msg).not.toContain('Пробы: 1');
+    const f = report.findings.find((x) => x.law === 'L2');
+    expect(f, msg).toBeDefined();
+    expect(f!.provisional).toBe(true);
+    expect(f!.expected).toContain('1:09');
+  });
 });

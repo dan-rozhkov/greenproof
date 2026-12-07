@@ -24,7 +24,7 @@ const tally = (xs: string[]): Map<string, number> => {
 };
 
 /**
- * Checks a relation law by code: the first fill of the input names a value, the law's expected-output table says what must be
+ * Checks a relation law by code: the last fill of the input before the save names a value, the law's expected-output table says what must be
  * shown after the save. The expected text has to be on the screen more often after the save than before the fill. Otherwise
  * a violation names what grew in its place (same shape, e.g. `1:18` for `1:30`) or that nothing did.
  */
@@ -32,7 +32,8 @@ export function relationViolations(law: Law, rec: Rec): (Violation & { step: num
   if (!isRelation(law) || !law.expect?.length) return [];
   const found = inputFills(law, rec);
   if (!found) return [];
-  const fill = rec.steps[found.fills[0]!];
+  // the app saves what the field held last, so the last fill before the save names the value
+  const fill = rec.steps[found.fills.at(-1)!];
   if (!fill || (fill.kind !== 'fill' && fill.kind !== 'select')) return [];
   const shown = expectedShown(law, fill.value);
   if (shown === undefined || shown === '') return [];
@@ -93,5 +94,6 @@ export function relationViolations(law: Law, rec: Rec): (Violation & { step: num
 /** The oracle with the active relation laws that carry an expected-output table: `checkStories` checks them by code. Replaces an earlier attached list. */
 export function withRelations(oracle: CompiledOracle, laws: Law[]): CompiledOracle {
   const relations = laws.filter((l) => isRelation(l) && l.input && l.expect?.length);
-  return { script: oracle.script, ...(relations.length > 0 ? { relations } : {}) };
+  const relationIds = laws.filter(isRelation).map((l) => l.id);
+  return { script: oracle.script, ...(relations.length > 0 ? { relations } : {}), ...(relationIds.length > 0 ? { relationIds } : {}) };
 }

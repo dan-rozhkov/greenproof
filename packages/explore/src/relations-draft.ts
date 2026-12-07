@@ -299,7 +299,9 @@ export async function draftRelations(
     for (const p of r.probes) for (const v of [...(p.same ?? []), ...(p.values ?? [])]) allowed.add(v.trim());
     for (const p of played) {
       const f = inputFills(tmp, p.recorded);
-      for (const i of f?.fills ?? []) allowed.add((p.recorded.steps[i] as InputStep).value.trim());
+      // the app saves the last fill before the save: earlier fills never reach the screen
+      const last = f?.fills.at(-1);
+      if (last !== undefined) allowed.add((p.recorded.steps[last] as InputStep).value.trim());
     }
     const expectTable = r.expect
       .map((e) => ({ value: e.value.trim(), shown: e.shown.trim() }))
