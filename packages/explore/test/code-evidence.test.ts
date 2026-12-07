@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -54,6 +54,11 @@ describe('validateEvidence', () => {
     expect(dropped).toEqual([]);
     expect(evidence.facts).toHaveLength(1);
     expect(evidence.facts[0]).toMatchObject({ id: 'F1', kind: 'test', file: 'tests/Utils/DurationTest.php' });
+  });
+
+  it('replaces a wrong line with the real 1-based line of the quote', async () => {
+    const { evidence } = await validateEvidence(raw([fact('tests/Utils/DurationTest.php', TEST_LINES[9]!, { line: 999 })]), index);
+    expect(evidence.facts[0]!.line).toBe(10);
   });
 
   it('matches across CRLF line ends and doubled spaces', async () => {
@@ -113,6 +118,12 @@ describe('quoteContext', () => {
     const head = (await quoteContext(index, 'tests/Utils/DurationTest.php', '// line 2'))!;
     expect(head.split('\n')).toEqual(TEST_LINES.slice(0, 8));
   });
+  it('maps lines correctly after astral characters', async () => {
+    await put(dir, 'tests/EmojiTest.php', ['\u{1F600}\u{1F600}\u{1F600} one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'].join('\n'));
+    const idx = await buildFileIndex({ root: dir });
+    const ctx = (await quoteContext(idx, 'tests/EmojiTest.php', 'ten', 2))!;
+    expect(ctx.split('\n')).toEqual(['eight', 'nine', 'ten']);
+  });
   it('is undefined for an unknown file or quote', async () => {
     expect(await quoteContext(index, 'nope.txt', 'x')).toBeUndefined();
     expect(await quoteContext(index, 'tests/Utils/DurationTest.php', 'nothing')).toBeUndefined();
@@ -131,11 +142,29 @@ describe('code cache', () => {
       const k = () => codeCacheKey({ modelId: 'm', entry: '/x', hints: 'h', index: idx });
       const k1 = await k();
       expect(await k()).toBe(k1);
-      await put(repo, 'a.txt', 'two!');
-      const k2 = await k();
-      expect(k2).not.toBe(k1);
-      await put(repo, 'b.txt', 'new');
-      expect(await k()).not.toBe(k2);
+      const seen = new Set([k1]);
+      const changed = async (): Promise<void> => {
+        const key = await k();
+        expect(seen.has(key)).toBe(false);
+        seen.add(key);
+      };
+      // same-size rewrites differ by mtime only
+      let t = 1_700_000_000;
+      const edit = async (rel: string, content: string): Promise<void> => {
+        await put(repo, rel, content);
+        await utimes(join(repo, rel), t, t);
+        t += 100;
+        const i = await buildFileIndex({ root: repo });
+        idx.files = i.files;
+      };
+      await edit('a.txt', 'two!');
+      await changed();
+      await edit('a.txt', 'tw0!');
+      await changed();
+      await edit('b.txt', 'new');
+      await changed();
+      await edit('b.txt', 'nex');
+      await changed();
       expect(await codeCacheKey({ modelId: 'other', entry: '/x', hints: 'h', index: idx })).not.toBe(await k());
     } finally {
       await rm(repo, { recursive: true, force: true });

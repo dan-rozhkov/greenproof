@@ -114,8 +114,8 @@ export async function validateEvidence(raw: z.infer<typeof submitSchema>, index:
     }
     if (!cache.has(rel)) cache.set(rel, await readIndexed(index, rel));
     const text = cache.get(rel);
-    const quote = collapse(f.quote);
-    if (text === undefined || quote === '' || !collapse(text).includes(quote)) {
+    const hit = text === undefined ? undefined : locateQuote(text, f.quote);
+    if (!hit) {
       dropped.push({ item: describeFact(id, rel), reason: 'not-in-file' });
       continue;
     }
@@ -123,7 +123,7 @@ export async function validateEvidence(raw: z.infer<typeof submitSchema>, index:
       dropped.push({ item: describeFact(id, rel), reason: 'cap' });
       continue;
     }
-    kept.push({ id, about: f.about, says: f.says, file: rel, line: f.line, quote: f.quote, kind });
+    kept.push({ id, about: f.about, says: f.says, file: rel, line: hit.first + 1, quote: f.quote, kind });
     keptIds.add(id);
   }
 
@@ -154,23 +154,18 @@ export async function validateEvidence(raw: z.infer<typeof submitSchema>, index:
   return { evidence: { facts: kept, suspicions }, dropped };
 }
 
-/** The quote's lines from the file with `lines` lines before and after; undefined when the file or the quote is not there. */
-export async function quoteContext(index: FileIndex, file: string, quote: string, lines = CONTEXT_LINES): Promise<string | undefined> {
-  const rel = index.resolve(file);
-  if (rel === undefined) return undefined;
-  const text = await readIndexed(index, rel);
-  if (text === undefined) return undefined;
+/** Finds the whitespace-collapsed quote in the text; returns the 0-based first and last line it covers and the split lines. */
+function locateQuote(text: string, quote: string): { first: number; last: number; src: string[] } | undefined {
   const q = collapse(quote);
   if (q === '') return undefined;
-
-  // Whitespace-collapsed text, each character remembering the line it came from.
+  // Whitespace-collapsed text; lineOf has one entry per UTF-16 unit of `flat`.
   const src = text.split(/\r\n|\n|\r/);
   let flat = '';
   const lineOf: number[] = [];
   let pendingSpace = false;
   src.forEach((line, n) => {
-    for (const ch of line) {
-      if (/\s/.test(ch)) {
+    for (let k = 0; k < line.length; k++) {
+      if (/\s/.test(line[k]!)) {
         pendingSpace = flat !== '';
         continue;
       }
@@ -179,16 +174,25 @@ export async function quoteContext(index: FileIndex, file: string, quote: string
         lineOf.push(n);
         pendingSpace = false;
       }
-      flat += ch;
+      flat += line[k]!;
       lineOf.push(n);
     }
     pendingSpace = flat !== '';
   });
   const at = flat.indexOf(q);
   if (at < 0) return undefined;
-  const first = lineOf[at]!;
-  const last = lineOf[at + q.length - 1]!;
-  return src.slice(Math.max(0, first - lines), Math.min(src.length, last + lines + 1)).join('\n');
+  return { first: lineOf[at]!, last: lineOf[at + q.length - 1]!, src };
+}
+
+/** The quote's lines from the file with `lines` lines before and after; undefined when the file or the quote is not there. */
+export async function quoteContext(index: FileIndex, file: string, quote: string, lines = CONTEXT_LINES): Promise<string | undefined> {
+  const rel = index.resolve(file);
+  if (rel === undefined) return undefined;
+  const text = await readIndexed(index, rel);
+  if (text === undefined) return undefined;
+  const hit = locateQuote(text, quote);
+  if (!hit) return undefined;
+  return hit.src.slice(Math.max(0, hit.first - lines), Math.min(hit.src.length, hit.last + lines + 1)).join('\n');
 }
 
 async function git(root: string, args: string[]): Promise<string | undefined> {
@@ -220,11 +224,10 @@ async function indexFingerprint(index: FileIndex): Promise<string> {
 }
 
 export async function codeCacheKey(o: { modelId: string; entry: string; hints?: string; index: FileIndex }): Promise<string> {
+  // Porcelain lists only names, so a second edit of a dirty file would go unseen: the index fingerprint always joins in.
   const head = await git(o.index.root, ['rev-parse', 'HEAD']);
-  const state =
-    head === undefined
-      ? `files:${await indexFingerprint(o.index)}`
-      : `git:${head.trim()}\n${(await git(o.index.root, ['status', '--porcelain'])) ?? (await indexFingerprint(o.index))}`;
+  const porcelain = head === undefined ? '' : ((await git(o.index.root, ['status', '--porcelain'])) ?? '');
+  const state = `${head?.trim() ?? 'no-git'}\n${porcelain}\n${await indexFingerprint(o.index)}`;
   return createHash('sha256')
     .update(JSON.stringify([CODE_PROMPT_VERSION, o.modelId, o.entry, o.hints ?? '', state]))
     .digest('hex');
