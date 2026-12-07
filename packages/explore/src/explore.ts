@@ -396,6 +396,9 @@ interface Candidate { story: Story; finding: Finding }
 /** Result of a relations call settled into a value: a background call must never reject unobserved. */
 type RelOutcome = { ok: true; result: Awaited<ReturnType<typeof draftRelations>>; truncated: boolean } | { ok: false; error: unknown };
 
+/** Result of the oracle refresh settled into a value: the background call must never reject unobserved. */
+type RefreshOutcome = { ok: true; res: Awaited<ReturnType<typeof writeOracle>> } | { ok: false; error: unknown };
+
 /** Находки, которые нельзя показывать: ложные тревоги человека. */
 const hidden = (file: FindingsFile | null, f: Finding): boolean =>
   !!file?.findings.some((x) => x.status === 'false_alarm' && findingKey(x) === findingKey(f));
@@ -921,142 +924,167 @@ export async function runExplore(opts: ExploreRunOptions): Promise<OracleReport>
     let refreshedOk = false;
     /** Model calls of round 2 are allowed (goals / stories). */
     let modelRound2 = false;
-    if (sighted.size > 0 && budgetOk && !c.signal?.aborted && remaining > 0 && !c.degraded.has('model-budget')) {
-      screens = newScreens(walk, played.map((p) => ({ story: p.story, recorded: p.res.recorded })), o.secrets);
-      // the model oracle refreshes on new screens only: relations are checked by code, so they never force a rewrite
-      if (screens.length > 0 || laws.some(isRelation)) {
-        if (!browserLeft()) {
-          c.partial = true;
-          c.degraded.add('browser-budget');
-          budgetOk = false;
+    /** The oracle refresh over new screens, started in the background; settles, never rejects. */
+    let refreshJob: { promise: Promise<RefreshOutcome>; hash: string } | undefined;
+    /** Awaits the refresh and adopts the new oracle; fatal errors and abort are rethrown, the rest only degrade the report (round 2 already ran with the round-1 oracle). */
+    const settleRefresh = async (job: NonNullable<typeof refreshJob>): Promise<void> => {
+      const out = await job.promise;
+      try {
+        if (!out.ok) throw out.error;
+        if (c.signal?.aborted) throw new Error('aborted');
+        const res = out.res;
+        if (!res.built) {
+          c.degraded.add('oracle-round2');
+          progress('Предупреждение: оракул не обновлён (не собрался за 3 попытки); оракул первого раунда');
+          return;
+        }
+        const next = await compileOracle(res.source);
+        // the "fewer sighted" refusal counts facts on the walk only: relations are blind on the walk by construction
+        const facts = laws.filter((l) => !isRelation(l));
+        const factIds = new Set(facts.map((l) => l.id));
+        const nextSighted = selfCheck(next, facts, recorded).filter((x) => x.sighted).length;
+        const prevSighted = rows.filter((x) => x.sighted && factIds.has(x.lawId)).length;
+        if (nextSighted < prevSighted) {
+          c.degraded.add('oracle-round2');
+          progress(`Предупреждение: обновлённый оракул отвергнут (зрячих законов на обходе ${nextSighted} вместо ${prevSighted}); оракул первого раунда`);
+          return;
+        }
+        source = res.source;
+        await saveOracle(source, job.hash);
+        adoptOracle(next);
+        sightedLaws = laws.filter((l) => sighted.has(l.id));
+        refreshed = true;
+        reused = false;
+      } catch (e) {
+        if (c.signal?.aborted || isFatalModelError(e)) throw e;
+        if (e instanceof ModelBudgetError) {
+          c.degraded.add('model-budget');
         } else {
-          modelRound2 = true;
-          const hash = screensHash(screens);
-          if (screens.length === 0) {
-            // only relations: they are checked by code, probes run with the current oracle
-            refreshedOk = true;
-          } else if (reused && currentScreens === hash) {
-            // the oracle file was already refreshed for these screens: no rewrite, round 2 uses the current oracle
-            progress('Оракул, раунд 2: уже учитывает эти экраны, обновление пропущено');
-            refreshedOk = true;
+          c.degraded.add('oracle-round2');
+          progress(`Предупреждение: оракул не обновлён (${firstLine(e)}); оракул первого раунда`);
+        }
+      }
+    };
+    try {
+      if (sighted.size > 0 && budgetOk && !c.signal?.aborted && remaining > 0 && !c.degraded.has('model-budget')) {
+        screens = newScreens(walk, played.map((p) => ({ story: p.story, recorded: p.res.recorded })), o.secrets);
+        // the model oracle refreshes on new screens only: relations are checked by code, so they never force a rewrite
+        if (screens.length > 0 || laws.some(isRelation)) {
+          if (!browserLeft()) {
+            c.partial = true;
+            c.degraded.add('browser-budget');
+            budgetOk = false;
           } else {
-            try {
+            modelRound2 = true;
+            const hash = screensHash(screens);
+            if (screens.length === 0) {
+              // only relations: they are checked by code, probes run with the current oracle
+              refreshedOk = true;
+            } else if (reused && currentScreens === hash) {
+              // the oracle file was already refreshed for these screens: no rewrite, round 2 uses the current oracle
+              progress('Оракул, раунд 2: уже учитывает эти экраны, обновление пропущено');
+              refreshedOk = true;
+            } else {
+              // the refresh runs in the background: probes and round 2 use the round-1 oracle meanwhile
               progress(`Оракул, раунд 2: обновление по новым экранам (${screens.length})`);
-              const res = await writeOracle(context, laws, recorded.observations, model, o.area, {
+              const promise = writeOracle(context, laws, recorded.observations, model, o.area, {
                 current: source,
                 screens,
                 purposePrefix: 'oracle2',
                 validate: played.map((p) => ({ steps: p.res.recorded.steps, observations: p.res.recorded.observations })),
                 ...(falseAlarms.length ? { falseAlarms } : {}),
-              });
-              if (!res.built) {
-                c.degraded.add('oracle-round2');
-                progress('Предупреждение: оракул не обновлён (не собрался за 3 попытки); второй раунд историй пропущен, оракул первого раунда');
-              } else {
-                const next = await compileOracle(res.source);
-                // the "fewer sighted" refusal counts facts on the walk only: relations are blind on the walk by construction
-                const facts = laws.filter((l) => !isRelation(l));
-                const factIds = new Set(facts.map((l) => l.id));
-                const nextSighted = selfCheck(next, facts, recorded).filter((x) => x.sighted).length;
-                const prevSighted = rows.filter((x) => x.sighted && factIds.has(x.lawId)).length;
-                if (nextSighted < prevSighted) {
-                  c.degraded.add('oracle-round2');
-                  progress(`Предупреждение: обновлённый оракул отвергнут (зрячих законов на обходе ${nextSighted} вместо ${prevSighted}); второй раунд историй пропущен, оракул первого раунда`);
-                } else {
-                  source = res.source;
-                  await saveOracle(source, hash);
-                  adoptOracle(next);
-                  sightedLaws = laws.filter((l) => sighted.has(l.id));
-                  refreshed = true;
-                  reused = false;
-                  refreshedOk = true;
-                }
-              }
-            } catch (e) {
-              if (c.signal?.aborted || isFatalModelError(e)) throw e;
-              if (e instanceof ModelBudgetError) {
-                c.degraded.add('model-budget');
-              } else {
-                c.degraded.add('oracle-round2');
-                progress(`Предупреждение: оракул не обновлён (${firstLine(e)}); второй раунд историй пропущен, оракул первого раунда`);
-              }
+              }).then(
+                (res): RefreshOutcome => ({ ok: true, res }),
+                (error: unknown): RefreshOutcome => ({ ok: false, error }),
+              );
+              refreshJob = { promise, hash };
+              refreshedOk = true;
             }
           }
         }
+      } else if (budgetOk && !c.signal?.aborted && remaining > 0 && laws.some(isRelation) && browserLeft()) {
+        // the model is out (or round 2 is gated off): probes need no model, they run with the current oracle
+        refreshedOk = true;
       }
-    } else if (budgetOk && !c.signal?.aborted && remaining > 0 && laws.some(isRelation) && browserLeft()) {
-      // the model is out (or round 2 is gated off): probes need no model, they run with the current oracle
-      refreshedOk = true;
-    }
 
-    if (refreshedOk && sighted.size > 0) {
-      // probes: the recorded story with the input value substituted, no model
-      const noProbes: { law: string; input: RelationInput; values: string[] }[] = [];
-      const sources = playedRecs().filter((p) => !p.story.probe);
-      let room = Math.min(MAX_PROBES_PER_RUN, limit - stories.length);
-      // the suffix counter continues past probes already in the corpus: a stand without reset keeps the records unique
-      let seq = probeSeqSeed(corpus);
-      const nextSeq = (): number => ++seq;
-      const probes: Story[] = [];
-      for (const law of laws.filter(isRelation)) {
-        const seen = sighted.has(law.id) && relationRowsOnPlayed(c.oracle).get(law.id)?.sighted === true;
-        const built = seen && room > 0 ? probeStories(law, sources, { reset: !!o.cfg.reset, nextId: () => '', max: room, nextSeq }) : [];
-        const adopted = adopt(built);
-        room -= adopted.length;
-        probes.push(...adopted);
-        if (adopted.length === 0 && law.input) {
-          const values = [...new Set((law.probes ?? []).flatMap((p) => [...(p.same ?? []), ...(p.values ?? [])]))];
-          noProbes.push({ law: law.id, input: law.input, values });
-          // the agent may still bring the field in a round-2 goal: its violations are kept until the final self-check
-          sighted.add(law.id);
+      if (refreshedOk && sighted.size > 0) {
+        // probes: the recorded story with the input value substituted, no model
+        const noProbes: { law: string; input: RelationInput; values: string[] }[] = [];
+        const sources = playedRecs().filter((p) => !p.story.probe);
+        let room = Math.min(MAX_PROBES_PER_RUN, limit - stories.length);
+        // the suffix counter continues past probes already in the corpus: a stand without reset keeps the records unique
+        let seq = probeSeqSeed(corpus);
+        const nextSeq = (): number => ++seq;
+        const probes: Story[] = [];
+        for (const law of laws.filter(isRelation)) {
+          // relations are checked by code, so they are sighted on the played recordings whether or not the oracle was refreshed yet
+          const seen = relationRowsOnPlayed(c.oracle).get(law.id)?.sighted === true;
+          if (seen) sighted.add(law.id);
+          const built = seen && room > 0 ? probeStories(law, sources, { reset: !!o.cfg.reset, nextId: () => '', max: room, nextSeq }) : [];
+          const adopted = adopt(built);
+          room -= adopted.length;
+          probes.push(...adopted);
+          if (adopted.length === 0 && law.input) {
+            const values = [...new Set((law.probes ?? []).flatMap((p) => [...(p.same ?? []), ...(p.values ?? [])]))];
+            noProbes.push({ law: law.id, input: law.input, values });
+            // the agent may still bring the field in a round-2 goal: its violations are kept until the final self-check
+            sighted.add(law.id);
+          }
+        }
+        if (probes.length > 0) {
+          progress(`Пробы: ${probes.length}`);
+          budgetOk = await playAll(probes);
+        }
+        sightedLaws = laws.filter((l) => sighted.has(l.id));
+        const remaining2 = limit - stories.length;
+        if (modelRound2 && budgetOk && remaining2 > 0 && (screens.length > 0 || noProbes.length > 0)) {
+          /** A failed round-2 proposal is not fatal: the report covers round 1. */
+          const round2Failed = (e: unknown): void => {
+            if (c.signal?.aborted || isFatalModelError(e)) throw e;
+            if (e instanceof ModelBudgetError) {
+              c.degraded.add('model-budget');
+            } else {
+              c.degraded.add('stories-round2');
+              progress(`Предупреждение: второй раунд историй пропущен (${firstLine(e)}); отчёт по историям первого раунда`);
+            }
+          };
+          let round2: Story[] = [];
+          if (agentModel) {
+            let goals2: { goal: string; laws: string[] }[] = [];
+            try {
+              progress(`Цели, раунд 2: модель предлагает (новых экранов ${screens.length})`);
+              goals2 = await proposeGoals(sightedLaws.filter((l) => !(isRelation(l) && played.some((p) => p.story.probe?.law === l.id))), context, walk, model, o.area, Math.min(MAX_GOALS_PER_ROUND, remaining2), { screens, round: 2, ...(noProbes.length ? { probes: noProbes } : {}) });
+            } catch (e) {
+              round2Failed(e);
+            }
+            const rec = await recordGoals(goals2);
+            if (rec.budget) c.degraded.add('model-budget');
+            round2 = rec.adopted;
+          } else if (screens.length > 0) {
+            let proposed2: Story[] = [];
+            try {
+              progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
+              proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining2 + 1, { screens, round: 2, ...(context.hints ? { hints: context.hints } : {}), signal: c.signal, onRetryError: retryFailed(2) });
+            } catch (e) {
+              round2Failed(e);
+            }
+            if (proposed2.length > remaining2) {
+              c.degraded.add('stories-budget');
+              proposed2 = proposed2.slice(0, remaining2);
+            }
+            round2 = adopt(proposed2);
+          }
+          if (screens.length > 0) round2.push(...adoptBaseline(screens, remaining2 - round2.length));
+          budgetOk = await playAll(round2);
         }
       }
-      if (probes.length > 0) {
-        progress(`Пробы: ${probes.length}`);
-        budgetOk = await playAll(probes);
-      }
-      sightedLaws = laws.filter((l) => sighted.has(l.id));
-      const remaining2 = limit - stories.length;
-      if (modelRound2 && budgetOk && remaining2 > 0 && (screens.length > 0 || noProbes.length > 0)) {
-        /** A failed round-2 proposal is not fatal: the report covers round 1. */
-        const round2Failed = (e: unknown): void => {
-          if (c.signal?.aborted || isFatalModelError(e)) throw e;
-          if (e instanceof ModelBudgetError) {
-            c.degraded.add('model-budget');
-          } else {
-            c.degraded.add('stories-round2');
-            progress(`Предупреждение: второй раунд историй пропущен (${firstLine(e)}); отчёт по историям первого раунда`);
-          }
-        };
-        let round2: Story[] = [];
-        if (agentModel) {
-          let goals2: { goal: string; laws: string[] }[] = [];
-          try {
-            progress(`Цели, раунд 2: модель предлагает (новых экранов ${screens.length})`);
-            goals2 = await proposeGoals(sightedLaws, context, walk, model, o.area, Math.min(MAX_GOALS_PER_ROUND, remaining2), { screens, round: 2, ...(noProbes.length ? { probes: noProbes } : {}) });
-          } catch (e) {
-            round2Failed(e);
-          }
-          const rec = await recordGoals(goals2);
-          if (rec.budget) c.degraded.add('model-budget');
-          round2 = rec.adopted;
-        } else if (screens.length > 0) {
-          let proposed2: Story[] = [];
-          try {
-            progress(`Истории, раунд 2: модель предлагает (новых экранов ${screens.length})`);
-            proposed2 = await proposeStories(sightedLaws, source, walk, model, o.area, remaining2 + 1, { screens, round: 2, ...(context.hints ? { hints: context.hints } : {}), signal: c.signal, onRetryError: retryFailed(2) });
-          } catch (e) {
-            round2Failed(e);
-          }
-          if (proposed2.length > remaining2) {
-            c.degraded.add('stories-budget');
-            proposed2 = proposed2.slice(0, remaining2);
-          }
-          round2 = adopt(proposed2);
-        }
-        if (screens.length > 0) round2.push(...adoptBaseline(screens, remaining2 - round2.length));
-        budgetOk = await playAll(round2);
-      }
+
+      // the refresh settles here, after probes and round 2 ran with the round-1 oracle
+      if (refreshJob) await settleRefresh(refreshJob);
+    } catch (e) {
+      // never leave the background refresh dangling: it settles without rejecting
+      await refreshJob?.promise;
+      throw e;
     }
 
     // окончательная зрячесть: по обходу и по исполненным историям; слепые законы находок не дают

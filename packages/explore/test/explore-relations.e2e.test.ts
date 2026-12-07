@@ -100,7 +100,7 @@ describe('explore: законы-отношения и пробы на стран
     const r = await runExplore(hoursOpts(e, [FACT], calls, lines));
 
     expect(lines, lines.join('\n')).toContain('Отношения: 1 (отброшено 0)');
-    expect(lines).toContain('Пробы: 1');
+    expect(lines, lines.join('\n')).toContain('Пробы: 1');
     const laws = await fileLaws(dir);
     const rel = laws.find((l) => l.kind === 'relation')!;
     expect(rel).toMatchObject({ id: 'L2', status: 'draft', text: RELATION_TEXT, source: 'docs/hours.md', evidence: expect.stringContaining('rounded to the nearest minute') });
@@ -108,6 +108,11 @@ describe('explore: законы-отношения и пробы на стран
     const oracleCalls = calls.filter((c) => c.purpose.startsWith('oracle'));
     expect(oracleCalls.length).toBeGreaterThan(0);
     expect(oracleCalls.every((c) => !c.payload.relations && !c.payload.laws.some((l: any) => l.kind === 'relation'))).toBe(true);
+
+    // round-2 goals skip the relation whose probes were played
+    const goals2 = calls.find((c) => c.purpose === 'goals-hours-2');
+    expect(goals2).toBeDefined();
+    expect(goals2!.payload.laws.map((l: { id: string }) => l.id)).not.toContain('L2');
 
     const f = r.findings.find((x) => x.law === 'L2' && x.repeat === 'confirmed');
     expect(f, JSON.stringify({ findings: r.findings, blind: r.blindLaws, lines })).toBeDefined();

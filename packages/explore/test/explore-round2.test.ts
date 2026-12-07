@@ -26,9 +26,9 @@ describe('explore: обновление оракула перед вторым �
     const q = reqs.find((x) => x.purpose === 'oracle2-cart-1')!;
     expect(typeof q.payload!.current).toBe('string');
     expect(JSON.stringify(q.payload!.screens)).toContain('Удалить Яблоко');
-    // истории раунда 2 получают обновлённый оракул
+    // the refresh runs in the background: round-2 stories are proposed with the round-1 oracle
     const s2 = reqs.find((x) => x.purpose === 'stories-cart-2')!;
-    expect(String(s2.payload!.oracle)).toContain('обновлён по экранам');
+    expect(String(s2.payload!.oracle)).not.toContain('обновлён по экранам');
     expect(r.oracle.refreshed).toBe(true);
     expect(r.degraded).not.toContain('oracle-round2');
     expect(await readFile(oraclePath(dir, 'cart'), 'utf8')).toContain('обновлён по экранам');
@@ -82,7 +82,7 @@ describe('explore: обновление оракула перед вторым �
     expect(await readFile(oraclePath(dir, 'cart'), 'utf8')).toContain('if (false) {');
   });
 
-  it('обновление не удалось (ModelOutputError): degraded oracle-round2, истории раунда 2 не запрашиваются, прогон успешен', { timeout: 900_000 }, async () => {
+  it('обновление не удалось (ModelOutputError): degraded oracle-round2, раунд 2 всё равно идёт с оракулом первого раунда, прогон успешен', { timeout: 900_000 }, async () => {
     const dir = await suiteCopy();
     const app = await start([]);
     const e = await env(dir, app);
@@ -99,15 +99,16 @@ describe('explore: обновление оракула перед вторым �
     expect(r.degraded).not.toContain('stories-round2');
     expect(r.partial).toBe(false);
     expect(r.oracle).toMatchObject({ built: true, refreshed: false });
-    expect(purposes).not.toContain('stories-cart-2');
-    expect(r.stories.total).toBe(12); // 4 истории кассеты + 8 базовых (две кнопки × 4 приёма)
+    expect(purposes).toContain('stories-cart-2');
+    expect(r.stories.total).toBeGreaterThan(12); // 4 истории кассеты + 8 базовых + раунд 2
     expect(Object.keys(byLaw(r)).sort()).toEqual(['L1', 'L2', 'L3']);
     const warn = lines.find((l) => l.includes('оракул не обновлён'));
     expect(warn).toContain('Ответ модели обрезан');
     expect(warn).not.toContain('вторая строка');
+    expect(warn).not.toContain('второй раунд историй пропущен');
   });
 
-  it('бюджет модели исчерпан на обновлении: degraded model-budget, раунд 2 пропущен, не partial', { timeout: 900_000 }, async () => {
+  it('бюджет модели исчерпан на обновлении: degraded model-budget, раунд 2 идёт с оракулом первого раунда, не partial', { timeout: 900_000 }, async () => {
     const dir = await suiteCopy();
     const app = await start([]);
     const e = await env(dir, app);
@@ -123,8 +124,26 @@ describe('explore: обновление оракула перед вторым �
     expect(r.degraded).not.toContain('oracle-round2');
     expect(r.partial).toBe(false);
     expect(r.oracle.refreshed).toBe(false);
-    expect(purposes).not.toContain('stories-cart-2');
+    expect(purposes).toContain('stories-cart-2');
     expect(r.findings.length).toBeGreaterThan(0);
+  });
+
+  it('браузерный бюджет кончается, пока обновление оракула в полёте: прогон завершается browser-budget, обновление дожидается, необработанных отказов нет', { timeout: 900_000 }, async () => {
+    const dir = await suiteCopy();
+    const app = await start([]);
+    const e = await env(dir, app);
+    const model = cassetteModel(e, 'oracle-cart', {
+      spy: (req) => {
+        if ((req as { purpose: string }).purpose.startsWith('oracle2-cart-')) {
+          e.cfg.budget.browser_minutes = 0;
+          throw new ModelOutputError('сбой обновления');
+        }
+      },
+    });
+    const r = await runExplore(await withBrowserCassette('round2-6', opts(e, { model })));
+    expect(r.degraded).toContain('browser-budget');
+    expect(r.degraded).toContain('oracle-round2');
+    expect(r.oracle.refreshed).toBe(false);
   });
 
   it('ModelConfigError (контекст слишком длинный) на обновлении не убивает прогон: degraded oracle-round2 с первой строкой, находки первого раунда есть', { timeout: 900_000 }, async () => {
@@ -145,6 +164,7 @@ describe('explore: обновление оракула перед вторым �
     const warn = lines.find((l) => l.includes('оракул не обновлён'));
     expect(warn).toContain('maximum context length exceeded');
     expect(warn).not.toContain('вторая строка');
+    expect(warn).not.toContain('второй раунд историй пропущен');
   });
 
   it('политика ошибок модели: фатальна только ModelAuthError, но не ModelConfigError; сырые ошибки провайдера не фатальны', () => {
@@ -169,7 +189,7 @@ describe('explore: обновление оракула перед вторым �
     expect(r.findings.length).toBeGreaterThan(0);
   });
 
-  it('обновлённый оракул ослеп на законе L1 (зрячих на обходе меньше): отвергнут, прежний оракул остаётся, раунд 2 пропущен', { timeout: 900_000 }, async () => {
+  it('обновлённый оракул ослеп на законе L1 (зрячих на обходе меньше): отвергнут, прежний оракул остаётся, раунд 2 идёт с ним', { timeout: 900_000 }, async () => {
     const dir = await suiteCopy();
     const app = await start([]);
     const e = await env(dir, app);
@@ -178,7 +198,7 @@ describe('explore: обновление оракула перед вторым �
     const r = await runExplore(await withBrowserCassette('round2-10', opts(e, { model: modelFromDir(e, cassette, (req) => purposes.push((req as { purpose: string }).purpose)) })));
     expect(r.degraded).toContain('oracle-round2');
     expect(r.oracle.refreshed).toBe(false);
-    expect(purposes).not.toContain('stories-cart-2');
+    expect(purposes).toContain('stories-cart-2');
     expect(await readFile(oraclePath(dir, 'cart'), 'utf8')).not.toContain('if (false) {');
     expect(Object.keys(byLaw(r)).sort()).toEqual(['L1', 'L2', 'L3']);
   });
