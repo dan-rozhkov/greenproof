@@ -335,8 +335,8 @@ describe('proposeGoals', () => {
 describe('proposeGoals suspicions', () => {
   const gctx: AreaContext = { ...ctx, tests: [], source: [] };
   const susp = [
-    { id: 'S1', title: 'Rounding', where: 'a.ts:1', field: 'Hours', input: '1.5', expected: '1:30', truth: 'code', steps: ['open /hours', 'fill'], confidence: 'high' as const },
-    { id: 'S2', title: 'Bare', where: 'b.ts:2', field: '', truth: 'code', steps: ['open /x'], confidence: 'low' as const, unproven: true },
+    { id: 'S1', title: 'Rounding', where: 'a.ts:1', field: 'Hours', input: '1.5', expected: '1:30', truth: ['F1'], steps: 'open /hours; fill', confidence: 0.9 },
+    { id: 'S2', title: 'Bare', where: 'b.ts:2', field: '', truth: ['F1'], steps: 'open /x', confidence: 0.2, unproven: true as const },
   ];
   it('round 2 passes suspicions with only the allowed keys; absent otherwise', async () => {
     const { spy, model: m } = client([{ goals: [] }, { goals: [] }]);
@@ -344,8 +344,8 @@ describe('proposeGoals suspicions', () => {
     const user = spy.mock.calls[0]![0].user as string;
     const payload = JSON.parse(user.slice(user.indexOf('{')));
     expect(payload.suspicions).toEqual([
-      { id: 'S1', title: 'Rounding', field: 'Hours', input: '1.5', expected: '1:30', steps: ['open /hours', 'fill'] },
-      { id: 'S2', title: 'Bare', steps: ['open /x'] },
+      { id: 'S1', title: 'Rounding', field: 'Hours', input: '1.5', expected: '1:30', steps: 'open /hours; fill' },
+      { id: 'S2', title: 'Bare', steps: 'open /x' },
     ]);
     await proposeGoals(laws, gctx, walk, m, 'case', 2, { round: 2 });
     expect(spy.mock.calls[1]![0].user).not.toContain('suspicions');
