@@ -24,6 +24,8 @@
     "zod": "^4.6.7"
   },
   "optionalDependencies": {
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
     "@sideform/browser-agent": "file:../../vendor/sideform-browser-agent-0.4.12.tgz"
   }
 }

@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { AGENT_MAX_TOKENS } from './agent.js';
+import { quoteContext, type CodeEvidence } from './code-evidence.js';
+import type { FileIndex } from './code-tools.js';
 import type { AreaContext } from './context.js';
 import type { Law, Probe } from './laws.js';
 import { isRelation } from './laws.js';
@@ -39,6 +41,7 @@ export const RELATIONS_SYSTEM_PROMPT = `Ты помогаешь описать �
 - probes — значения для проверки ввода: группы same (один смысл в разных форматах, которые перечисляет источник; каждый перечисленный формат хотя бы раз, например запятая и точка у дробей) и values — значения, которых источник не пробовал: дроби, не представимые точно в двоичном виде (0.1, 0.2, 1.15, 8.2, 3.4), границы округления. Ноль и пустое значение не предлагай: у многих полей они значат «не задано» и меняют поведение формы, а не результат правила. Не больше 8 значений на закон.
 - expect — для каждого значения из probes и каждого значения, введённого в это поле в stories (fills), текст, который должен появиться на экране результата после сохранения (output), в том формате, в каком такие значения показаны в after; считай по rule точно, без усечения и ошибок плавающей точки. Значение, которое по источнику недопустимо, не включай.
 - examples — примеры для человека вида "2.5 → 2:30", не ожидания.
+- code.facts — выдержки из тестов, документации, схем и переводов, найденные чтением исходников: источник — их file. code.suspicions с field, input и expected — кандидаты в отношения: input — в probes.values, expected — в expect, если факт из truth это подтверждает.
 - laws — уже известные законы (с id, видом и статусом): существующие отношения любого статуса (принятые, черновые, отклонённые) не предлагай повторно и не перефразируй; поле, по которому уже есть черновое отношение, пропусти. Законы-факты, которым отношение противоречит, перечисли своими id в conflicts (они не отключаются, а показываются как «под вопросом»).
 - Не обобщай свойства набора данных; без визуала, скорости и безопасности.`;
 
@@ -226,12 +229,25 @@ export async function draftRelations(
   model: ModelClient,
   area: string,
   secrets: string[],
+  codeIn?: { evidence: CodeEvidence; index: FileIndex },
 ): Promise<{ drafts: Draft[]; dropped: { text: string; reason: string }[]; skipped?: 'no-spec' }> {
-  await loadSpec(ctx, inputFields(played));
   // the text each named source can be quoted from
   const texts = new Map<string, string>();
   const addText = (file: string, text: string): void => void texts.set(file, `${texts.get(file) ?? ''}\n${text}`);
-  for (const e of ctx.spec ?? []) addText(e.file, e.text);
+  // with the reader's evidence the spec search is skipped: the cited facts are the spec
+  let code = codeIn;
+  if (code) {
+    for (const f of code.evidence.facts) {
+      const around = await quoteContext(code.index, f.file, f.quote);
+      if (around !== undefined) addText(f.file, around);
+    }
+    // no fact could be quoted from its file (it changed since): the evidence is no spec, search as without it
+    if (texts.size === 0) code = undefined;
+  }
+  if (!code) {
+    await loadSpec(ctx, inputFields(played));
+    for (const e of ctx.spec ?? []) addText(e.file, e.text);
+  }
   for (const t of ctx.tests) addText(t.file, t.text);
   // ctx.source (implementation files) is not a source of truth for relations: it is what the relation checks.
   if (ctx.hints) addText('hints', ctx.hints);
@@ -250,7 +266,7 @@ export async function draftRelations(
       laws: laws.filter((l) => l.status === 'accepted' || isRelation(l)).map((l) => ({
         id: l.id, kind: isRelation(l) ? 'relation' : 'fact', status: l.status, text: l.text, ...(l.rule ? { rule: l.rule } : {}),
       })),
-      spec: ctx.spec,
+      ...(code ? { code: { facts: code.evidence.facts, suspicions: code.evidence.suspicions.filter((x) => !x.unproven) } } : { spec: ctx.spec }),
       openapi: ctx.openapi,
       hints: ctx.hints,
       tests: ctx.tests,

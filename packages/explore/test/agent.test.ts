@@ -332,6 +332,32 @@ describe('proposeGoals', () => {
   });
 });
 
+describe('proposeGoals suspicions', () => {
+  const gctx: AreaContext = { ...ctx, tests: [], source: [] };
+  const susp = [
+    { id: 'S1', title: 'Rounding', where: 'a.ts:1', field: 'Hours', input: '1.5', expected: '1:30', truth: ['F1'], steps: 'open /hours; fill', confidence: 0.9 },
+    { id: 'S2', title: 'Bare', where: 'b.ts:2', field: '', truth: ['F1'], steps: 'open /x', confidence: 0.2, unproven: true as const },
+  ];
+  it('round 2 passes suspicions with only the allowed keys; absent otherwise', async () => {
+    const { spy, model: m } = client([{ goals: [] }, { goals: [] }]);
+    await proposeGoals(laws, gctx, walk, m, 'case', 2, { round: 2, suspicions: susp });
+    const user = spy.mock.calls[0]![0].user as string;
+    const payload = JSON.parse(user.slice(user.indexOf('{')));
+    expect(payload.suspicions).toEqual([
+      { id: 'S1', title: 'Rounding', field: 'Hours', input: '1.5', expected: '1:30', steps: 'open /hours; fill' },
+      { id: 'S2', title: 'Bare', steps: 'open /x' },
+    ]);
+    await proposeGoals(laws, gctx, walk, m, 'case', 2, { round: 2 });
+    expect(spy.mock.calls[1]![0].user).not.toContain('suspicions');
+    expect(GOALS_SYSTEM_PROMPT).toContain('suspicions');
+  });
+  it('suspicion goal with a known law is kept in order; one with no laws is dropped', async () => {
+    const { model: m } = client([{ goals: [{ goal: 'Подозрение', laws: ['L1'] }, { goal: 'Без закона', laws: [] }, { goal: 'Другая', laws: ['L1'] }] }]);
+    const g = await proposeGoals(laws, gctx, walk, m, 'case', 5, { round: 2, suspicions: susp });
+    expect(g.map((x) => x.goal)).toEqual(['Подозрение', 'Другая']);
+  });
+});
+
 describe('relation laws in prompts', () => {
   const loc = { kind: 'label', value: 'Hours' } as const;
   const rel: Law = {

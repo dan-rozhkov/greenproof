@@ -20,7 +20,14 @@ const MAX_CONTENT_SCORE = 10;
 const GAP_LINE = '...';
 export const MAX_SCANNED_FILES = 20_000;
 const MASKED = '<masked>';
-const SECRET_LINE = /(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+/i;
+/** A secret-looking key, an optional closing quote, then `:`, `=` or `=>` and a value: `"password": "x"`, `'DB_PASSWORD' => 'x'`, `APP_KEY=x`. */
+const SECRET_ASSIGN = /(password|passwd|secret|token|api[_-]?key|private[_-]?key|client[_-]?secret|app[_-]?key|access[_-]?key|auth)["'`]?\s*(=>|:|=)\s*\S/i;
+/** A connection URL with credentials: `scheme://user:pass@host`. */
+const SECRET_URL = /\w+:\/\/[^:\s/]+:[^@\s]+@/;
+/** Well-known token shapes: Stripe, GitHub, Slack, AWS access key ids. */
+const SECRET_TOKEN = /sk_live_|sk_test_|ghp_|xox[bp]-|AKIA[0-9A-Z]{16}/;
+const PEM_BEGIN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const PEM_END = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
 
 const SKIP_DIRS = new Set([
   'node_modules', 'vendor', '.git', 'dist', 'build', 'var', 'cache', '.cache', 'coverage', '.venv', 'venv', '__pycache__',
@@ -46,7 +53,7 @@ export function fieldKeywords(locator: Locator): string[] {
   return [...new Set(words)];
 }
 
-function kindOf(file: string): SpecExcerpt['kind'] {
+export function specKindOf(file: string): SpecExcerpt['kind'] {
   const parts = file.split('/');
   const base = parts[parts.length - 1]!;
   const dirs = parts.slice(0, -1).map((p) => p.toLowerCase());
@@ -61,16 +68,35 @@ function kindOf(file: string): SpecExcerpt['kind'] {
   return 'code';
 }
 
-/** Lines that assign a literal value to a password, secret, token or API key never leave the machine. */
-function maskSecrets(text: string): string {
-  return text.split('\n').map((l) => (SECRET_LINE.test(l) ? MASKED : l)).join('\n');
+/** A line that alone gives a secret away: a secret key with a value, a URL with credentials, a known token shape. */
+export function isSecretLine(line: string): boolean {
+  return SECRET_ASSIGN.test(line) || SECRET_URL.test(line) || SECRET_TOKEN.test(line);
 }
 
-function looksMinified(text: string): boolean {
+/**
+ * Secret lines never leave the machine: each is replaced by `<masked>`, and so is every line of a PEM private key
+ * block, from its BEGIN line through its END line. Mask a whole file before cutting it: a block cut in half is not
+ * recognised.
+ */
+export function maskSecretLines(text: string): string {
+  let pem = false;
+  return text
+    .split('\n')
+    .map((l) => {
+      if (pem || PEM_BEGIN.test(l)) {
+        pem = !PEM_END.test(l);
+        return MASKED;
+      }
+      return isSecretLine(l) ? MASKED : l;
+    })
+    .join('\n');
+}
+
+export function looksMinified(text: string): boolean {
   return text.slice(0, 8192).split('\n').some((l) => l.length > 1000);
 }
 
-async function listFiles(root: string, exclude: Set<string>, stateFile: string | undefined, max: number): Promise<{ files: string[]; capped: boolean }> {
+export async function listRepoFiles(root: string, exclude: Set<string>, stateFile: string | undefined, max: number): Promise<{ files: string[]; capped: boolean }> {
   const out: string[] = [];
   let capped = false;
   async function go(rel: string): Promise<void> {
@@ -215,7 +241,7 @@ export async function findSpecs(opts: {
   if (!fields.length) return { excerpts: [], truncated: [] };
   const exclude = new Set((opts.exclude ?? []).map((p) => (p.endsWith(sep) ? p.slice(0, -1) : p)));
   const state = opts.stateFile && opts.stateFile.startsWith(opts.root + sep) ? opts.stateFile.slice(opts.root.length + 1).split(sep).join('/') : undefined;
-  const listed = await listFiles(opts.root, exclude, state, opts.maxFiles ?? MAX_SCANNED_FILES);
+  const listed = await listRepoFiles(opts.root, exclude, state, opts.maxFiles ?? MAX_SCANNED_FILES);
   const files = listed.files;
   const notes: string[] = listed.capped ? [`spec search: scanned only the first ${opts.maxFiles ?? MAX_SCANNED_FILES} files of the repository`] : [];
 
@@ -236,7 +262,7 @@ export async function findSpecs(opts: {
           return;
         }
         if (looksMinified(text)) return;
-        const kind = kindOf(file);
+        const kind = specKindOf(file);
         // The implementation is what is under test, not a statement of what is right: a bug in it would become the rule.
         if (kind === 'code') return;
         const parts = file.split('/');
@@ -292,7 +318,7 @@ export async function findSpecs(opts: {
     } catch {
       continue;
     }
-    const text = maskSecrets(excerptOf(full, keywords));
+    const text = excerptOf(maskSecretLines(full), keywords);
     if (!text) continue;
     if (used + text.length > budget) {
       truncated.push(`${file}: spec excerpt for ${e.fields.join(', ')} did not fit (limit ${budget} characters)`);

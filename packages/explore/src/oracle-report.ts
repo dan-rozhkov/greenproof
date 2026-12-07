@@ -91,7 +91,7 @@ export const OracleReportSchema = z.object({
     warnings: z.array(z.string()),
   }),
   partial: z.boolean(),
-  degraded: z.array(z.enum(['model-budget', 'no-reset', 'browser-budget', 'stories-budget', 'stories-round2', 'oracle-round2', 'context-truncated', 'oracle-not-built', 'agent-unavailable', 'relations'])),
+  degraded: z.array(z.enum(['model-budget', 'no-reset', 'browser-budget', 'stories-budget', 'stories-round2', 'oracle-round2', 'context-truncated', 'oracle-not-built', 'agent-unavailable', 'relations', 'code-reading'])),
   laws: z.array(law),
   oracle: z.object({ built: z.boolean(), attempts: z.number(), reused: z.boolean(),
     /** Оракул обновлён перед вторым раундом историй (по экранам, появившимся после действий) и использован дальше. */
@@ -109,6 +109,21 @@ export const OracleReportSchema = z.object({
   /** `--replay`: починенные находки (были `new`/`confirmed`, расхождения больше нет). */
   fixedFindings: z.array(z.object({ id: z.string(), law: z.string(), expected: z.string(), actual: z.string() })),
   counts: z.object({ known: z.number(), fixed: z.number(), regressed: z.number() }),
+  /** Code reader (explore.code): how it ended and what it brought. `late` = not ready by the wait. */
+  code: z
+    .object({
+      outcome: z.enum(['done', 'cached', 'off', 'failed', 'timeout', 'budget', 'no-answer', 'late', 'aborted']),
+      seconds: z.number(),
+      toolCalls: z.number(),
+      blocked: z.number(),
+      costUsd: z.number(),
+      /** The reader's own tokens (input + cache + output); they never count toward budget.model_tokens. */
+      tokens: z.number().default(0),
+      facts: z.number(),
+      suspicions: z.number(),
+      dropped: z.number(),
+    })
+    .optional(),
   context: z.object({ truncated: z.array(z.string()) }),
 });
 export type OracleReport = z.input<typeof OracleReportSchema>;
@@ -141,6 +156,7 @@ const DEGRADED_RU: Record<OracleReport['degraded'][number], string> = {
   'context-truncated': 'контекст урезан',
   'oracle-not-built': 'оракул не построен за 3 попытки',
   'agent-unavailable': 'модель браузерного агента недоступна: истории написала модель области (explore.stories: model)',
+  'code-reading': 'чтение исходников не удалось или недоступно: отношения и цели строились без него',
   relations: 'новые законы-отношения в этом прогоне не составлены (ошибка модели); прежние черновые отношения и их пробы могли проиграться',
 };
 

@@ -16,3 +16,4 @@ export * from './suitecheck.js';
 export * from './agent.js';
 export * from './oracle-report.js';
 export * from './explore.js';
+export * from './code-run.js';

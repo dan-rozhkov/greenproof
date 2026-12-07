@@ -159,6 +159,32 @@ npm run greenproof -- explore dashboard fixtures/suite-playwright --base-url htt
 или провайдер её сообщает); `budget.model_tokens` (300000) — лимит токенов всегда.
 Исчерпан бюджет — отчёт получает `partial: true`, файл законов не меняется.
 
+### Code reader (`explore.code`)
+
+Before the walk, `explore` starts a read-only code reader in the background (an agent on
+`@earendil-works/pi-agent-core` with ls, find, grep and read over the repository). It returns
+cited facts from the app's tests, docs, schemas and translations, and suspicions (an input and
+the expected visible output); the relations call uses the facts, round-2 goals reproduce the
+suspicions. The live app still decides what is a bug.
+
+```yaml
+explore:
+  code:
+    reader: agent        # agent | off (default agent)
+    max_minutes: 8       # time limit of the reader
+    max_tool_calls: 250  # tool-call limit
+    wait_seconds: 240    # how long the relations call waits for the reader
+    max_usd: 0.30        # the reader's own USD cap
+    max_tokens: 5000000  # the reader's own token cap (input, cache and output)
+```
+
+The reader's USD joins the shared spend (`budget.model_usd`); its tokens never count toward
+`budget.model_tokens`. `GREENPROOF_CODE_MODEL` (optional) sets a separate model id for the
+reader; base URL and key are those of the area model. `--replay` and cassettes
+(`GREENPROOF_MODEL_MODE=replay` or `record`) never run it. The packages
+`@earendil-works/pi-agent-core` and `@earendil-works/pi-ai` are optional (without them the reader
+is off); they pull in the model providers' SDKs.
+
 OpenRouter:
 
 ```yaml
